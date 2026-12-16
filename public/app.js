@@ -763,7 +763,8 @@ async function renderVolunteer(createdKey = null) {
       <strong>New key for ${escape(createdKey.label)} (shown once — copy now):</strong>
       <label class="field"><span>Windows (PowerShell — no admin needed)</span><div class="copy-row"><input type="text" readonly value="${escape(winCmd)}"><button type="button" data-action="copy-text" data-copy="${escape(winCmd)}">Copy</button></div></label>
       <label class="field"><span>Linux (Bash — no root needed)</span><div class="copy-row"><input type="text" readonly value="${escape(linCmd)}"><button type="button" data-action="copy-text" data-copy="${escape(linCmd)}">Copy</button></div></label>
-      <p class="muted">Prefer a file? Copy token <code>${escape(createdKey.token)}</code> and run <a href="https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/SpurgeonWorker.bat" download>SpurgeonWorker.bat</a>.</p>
+      <div class="actions"><button type="button" data-action="download-colab" data-token="${escape(createdKey.token)}" data-label="${escape(createdKey.label)}">Download linked Colab (.ipynb)</button><a class="button" href="https://colab.research.google.com/github/DWAA1660/spurgeon-sermons/blob/main/colab/spurgeon_worker.ipynb" target="_blank" rel="noopener">Open in Google Colab →</a></div>
+      <p class="muted">Prefer a Windows file? Copy token <code>${escape(createdKey.token)}</code> and run <a href="https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/SpurgeonWorker.bat" download>SpurgeonWorker.bat</a>.</p>
     </div>` : '';
     const keyList = info.keys.length ? `<div class="volunteer-keys"><h3>Your active machines</h3>${info.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong><small class="muted">${k.sermons_done} ${k.sermons_done === 1 ? 'sermon' : 'sermons'} rendered · Created ${dateString(k.created_at)}${k.last_seen_at ? ` · Last active ${dateString(k.last_seen_at)}` : ''}</small></div><button type="button" class="quiet" data-action="revoke-volunteer" data-id="${k.id}">Revoke</button></div>`).join('')}</div>` : '';
     accountBody.innerHTML = `<div class="stack">
@@ -782,6 +783,115 @@ async function renderVolunteer(createdKey = null) {
   } catch (error) {
     accountBody.innerHTML = `<h2 id="account-title">Volunteer your machine</h2><p class="message">${escape(error.message || 'Unable to load volunteer status.')}</p>`;
   }
+}
+
+function buildLinkedColabNotebook(token, label) {
+  const safeLabel = (label || 'COLAB').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'COLAB';
+  return JSON.stringify({
+    nbformat: 4,
+    nbformat_minor: 0,
+    metadata: {
+      colab: { provenance: [], gpuType: 'A100' },
+      kernelspec: { name: 'python3', display_name: 'Python 3' },
+      accelerator: 'GPU',
+    },
+    cells: [
+      {
+        cell_type: 'markdown',
+        metadata: {},
+        source: [
+          `# Spurgeon's Sermons — Linked Colab GPU Worker (${label || 'Volunteer'})\n\n`,
+          'This notebook is pre-linked to your account on `https://spurgeon.faithcentral.app`.\n',
+          '1. Select **Runtime → Change runtime type → GPU** (T4, L4, or A100).\n',
+          '2. Click **Runtime → Run all**. (Keep this file private — it contains your personal volunteer key, which you can revoke anytime on the website.)\n',
+        ],
+      },
+      {
+        cell_type: 'code',
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source: [
+          '# Cell 1: Clone repo and install Qwen3-TTS dependencies\n',
+          '!rm -rf /content/spurgeon-sermons\n',
+          '!git clone --depth 1 https://github.com/DWAA1660/spurgeon-sermons.git /content/spurgeon-sermons\n',
+          '!pip install -q -r /content/spurgeon-sermons/requirements-audio.txt\n',
+          '!nvidia-smi --query-gpu=name,memory.total --format=csv,noheader\n',
+        ],
+      },
+      {
+        cell_type: 'code',
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source: [
+          '# Cell 2: Launch parallel GPU workers linked to your account\n',
+          'import os, subprocess, time, urllib.request\n',
+          'import torch\n\n',
+          `token = ${JSON.stringify(token)}\n`,
+          `worker_prefix = ${JSON.stringify(safeLabel)}\n`,
+          "server = 'https://spurgeon.faithcentral.app'\n",
+          'vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)\n',
+          'gpu_name = torch.cuda.get_device_name(0)\n\n',
+          'if vram_gb >= 70:\n',
+          '    workers, batch_size = 6, 6\n',
+          'elif vram_gb >= 35:\n',
+          '    workers, batch_size = 5, 4\n',
+          'elif vram_gb >= 20:\n',
+          '    workers, batch_size = 3, 4\n',
+          'else:\n',
+          '    workers, batch_size = 2, 4\n\n',
+          "print(f'Detected {gpu_name} ({vram_gb:.1f} GiB VRAM) -> launching {workers} parallel workers (batch_size={batch_size})')\n\n",
+          "os.makedirs('/content/library', exist_ok=True)\n",
+          'for path, dest in [\n',
+          "    ('/library/catalog.json', '/content/library/catalog.json'),\n",
+          "    ('/api/worker/reference.wav', '/content/narrator-reference.wav'),\n",
+          ']:\n',
+          '    if not os.path.exists(dest):\n',
+          "        req = urllib.request.Request(server + path, headers={'Authorization': f'Bearer {token}'})\n",
+          "        with urllib.request.urlopen(req, timeout=60) as r, open(dest, 'wb') as f:\n",
+          '            f.write(r.read())\n\n',
+          'env = os.environ.copy()\n',
+          "env['SPURGEON_WORKER_TOKEN'] = token\n",
+          "env['PYTHONUNBUFFERED'] = '1'\n",
+          "env['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'\n\n",
+          'procs = []\n',
+          'for i in range(1, workers + 1):\n',
+          "    os.makedirs(f'/content/work-{i}', exist_ok=True)\n",
+          "    log = open(f'/content/worker-{i}.log', 'w')\n",
+          '    cmd = [\n',
+          "        'python', '-u', '/content/spurgeon-sermons/scripts/narrate.py',\n",
+          "        '--all', '--shuffle', '--stream-drafts', '--clean-work',\n",
+          "        '--batch-size', str(batch_size),\n",
+          "        '--server', server,\n",
+          "        '--library-dir', '/content/library',\n",
+          "        '--reference', '/content/narrator-reference.wav',\n",
+          "        '--work-dir', f'/content/work-{i}',\n",
+          "        '--worker-name', f'{worker_prefix}-{i}',\n",
+          '    ]\n',
+          '    procs.append((i, subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT), log))\n',
+          '    time.sleep(2)\n\n',
+          'offsets = {i: 0 for i, _, _ in procs}\n',
+          'try:\n',
+          '    while any(p.poll() is None for _, p, _ in procs):\n',
+          '        for i, _, _ in procs:\n',
+          "            with open(f'/content/worker-{i}.log', 'r', errors='replace') as f:\n",
+          '                f.seek(offsets[i])\n',
+          '                chunk = f.read()\n',
+          '                offsets[i] = f.tell()\n',
+          '                for line in chunk.splitlines():\n',
+          "                    if any(k in line for k in ('segment', 'Published', 'Already', 'Loading', 'needs retry')):\n",
+          "                        print(f'[W{i}] {line}', flush=True)\n",
+          '        time.sleep(5)\n',
+          'finally:\n',
+          '    for _, p, log in procs:\n',
+          '        if p.poll() is None:\n',
+          '            p.terminate()\n',
+          '        log.close()\n',
+        ],
+      },
+    ],
+  }, null, 2);
 }
 
 async function renderAdmin() {
@@ -966,6 +1076,11 @@ document.addEventListener('click', async event => {
     else if (action === 'copy-text') {
       await navigator.clipboard.writeText(button.dataset.copy || '');
       notify('Copied to clipboard');
+    } else if (action === 'download-colab') {
+      const nb = buildLinkedColabNotebook(button.dataset.token || '', button.dataset.label || 'COLAB');
+      const slug = (button.dataset.label || 'worker').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'worker';
+      await saveFile(new Blob([nb], { type: 'application/x-ipynb+json' }), `spurgeon-colab-${slug}.ipynb`);
+      notify('Downloaded linked Colab notebook');
     } else if (action === 'revoke-volunteer') {
       await request('/api/volunteer/revoke', { id: Number(id) });
       notify('Volunteer key revoked');
