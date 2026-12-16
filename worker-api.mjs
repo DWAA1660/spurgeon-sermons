@@ -156,8 +156,10 @@ export function createWorkerApi({ root, narrationWork, token }) {
             hasher.update(chunk);
             if (!output.write(chunk)) {
               await new Promise((resolve, reject) => {
-                output.once('drain', resolve);
-                output.once('error', reject);
+                const onDrain = () => { output.off('error', onError); resolve(); };
+                const onError = (err) => { output.off('drain', onDrain); reject(err); };
+                output.once('drain', onDrain);
+                output.once('error', onError);
               });
             }
           }
