@@ -562,6 +562,23 @@ textarea {
 .narration-progress p {
   font-size: 0.875rem;
 }
+.narration-workers {
+  display: grid;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+.narration-worker-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: 0.85rem;
+}
+.narration-worker progress {
+  height: 7px;
+  margin: 4px 0 0;
+}
 button.card {
   text-align: left;
 }

@@ -14,7 +14,7 @@ const catalogKey = 'spurgeon-catalog';
 const selected = { q: '', volume: '', order: 'printed', page: 0, fullText: false, hits: null };
 const pageSize = 24;
 const localMobile = Boolean(window.Capacitor?.isNativePlatform() && !apiOrigin);
-const localNarration = !localMobile && !apiOrigin && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+const localNarration = !localMobile;
 let items = [];
 let byId = new Map();
 let email = localStorage.getItem('spurgeon-profile') || null;
@@ -207,6 +207,7 @@ function narrationPanel() {
     <progress id="narration-total-bar" aria-label="Sermons with completed audio" hidden></progress>
     <p id="narration-current" class="muted"></p>
     <progress id="narration-current-bar" aria-label="Segments finished for the current sermon" hidden></progress>
+    <div id="narration-workers" class="narration-workers" hidden></div>
     <p id="narration-timing" class="muted"></p>
   </section>`;
 }
@@ -218,7 +219,8 @@ async function refreshNarration() {
     const status = await request('/api/narration-status');
     if (!panel.isConnected) return;
     const count = panel.querySelector('#narration-count');
-    const label = `${status.done.toLocaleString()} of ${status.total.toLocaleString()} finished`;
+    const pct = status.total ? ((status.done / status.total) * 100).toFixed(1) : '0.0';
+    const label = `${status.done.toLocaleString()} of ${status.total.toLocaleString()} finished (${pct}%)`;
     if (count.textContent !== label) count.textContent = label;
     const total = panel.querySelector('#narration-total-bar');
     total.max = status.total;
@@ -227,26 +229,41 @@ async function refreshNarration() {
 
     const current = panel.querySelector('#narration-current');
     const bar = panel.querySelector('#narration-current-bar');
-    if (status.current) {
+    const workersEl = panel.querySelector('#narration-workers');
+    if (Array.isArray(status.workers) && status.workers.length) {
+      current.textContent = `${status.workers.length} active narration ${status.workers.length === 1 ? 'worker' : 'workers'}:`;
+      bar.hidden = true;
+      workersEl.innerHTML = status.workers.map(w => {
+        const vol = w.volume ? `Vol. ${w.volume} · ` : '';
+        const wPct = w.total ? Math.round((w.done / w.total) * 100) : 0;
+        return `<div class="narration-worker">
+          <div class="narration-worker-row"><strong>${escape(w.worker)}</strong><span>${vol}${escape(w.title)} · ${w.done} / ${w.total} segments (${wPct}%)</span></div>
+          <progress max="${w.total}" value="${w.done}" aria-label="${escape(w.worker)} progress"></progress>
+        </div>`;
+      }).join('');
+      workersEl.hidden = false;
+    } else if (status.current) {
       const sermon = status.current;
       current.textContent = `Rendering ${sermon.title} · ${sermon.done} of ${sermon.total} segments finished`;
       bar.max = sermon.total;
       bar.value = sermon.done;
       bar.hidden = false;
+      workersEl.hidden = true;
     } else {
       current.textContent = {
         complete: 'All recordings are available.',
         running: 'Qwen is preparing the next sermon.',
         stopped: 'The narration worker is stopped.',
-        idle: 'The narration worker has not started.',
+        idle: 'No narration worker is currently active.',
       }[status.state];
       bar.hidden = true;
+      workersEl.hidden = true;
     }
     const timing = [];
     if (status.elapsedSeconds != null) timing.push(`Queue running ${durationLabel(status.elapsedSeconds)}`);
     if (status.paceSecondsPerSegment) timing.push(`Recent pace ${clockLabel(status.paceSecondsPerSegment)} per segment`);
     if (status.estimatedSecondsRemaining != null) timing.push(`Rough estimate at this pace ${durationLabel(status.estimatedSecondsRemaining)} remaining`);
-    else if (status.state === 'running') timing.push('Waiting for enough completed segments to estimate the remaining time');
+    else if (status.state === 'running' && !status.workers?.length) timing.push('Waiting for enough completed segments to estimate the remaining time');
     panel.querySelector('#narration-timing').textContent = timing.join(' · ');
   } catch {
     if (panel.isConnected) panel.querySelector('#narration-timing').textContent = 'Live status unavailable. Retrying automatically.';
