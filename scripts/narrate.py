@@ -179,7 +179,10 @@ class RemoteHub:
 
     def completed_slugs(self):
         _, _, payload = self._request("GET", "/api/worker/completed", timeout=60)
-        return set(json.loads(payload.decode("utf-8")).get("completed", []))
+        data = json.loads(payload.decode("utf-8"))
+        done = set(data.get("completed", []))
+        busy = {w["slug"] for w in data.get("workers", []) if w.get("worker") != self.worker_name and w.get("slug")}
+        return done | busy
 
     def heartbeat(self, slug, done, total):
         try:
