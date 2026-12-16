@@ -143,7 +143,8 @@ export function createWorkerApi({ root, narrationWork, token, db = null }) {
       if (!worker || !slugPattern.test(slug) || !Number.isSafeInteger(done) || done < 0 || !Number.isSafeInteger(total) || total < 1) {
         return json(response, 400, { error: 'Invalid heartbeat payload' });
       }
-      const key = rawInstance || (auth.kind === 'volunteer' ? `${worker}#v${auth.id}` : worker);
+      const ip = String(request.headers['x-forwarded-for'] || request.socket.remoteAddress || '').split(',')[0].trim();
+      const key = rawInstance || (auth.kind === 'volunteer' ? `${worker}#v${auth.id}@${ip}` : `${worker}@${ip}`);
       heartbeats.set(key, { worker, slug, done: Math.min(done, total), total, updatedAt: Date.now() });
       if (auth.kind === 'volunteer') touchVolunteer?.run(Date.now(), auth.id);
       return json(response, 200, { ok: true });
