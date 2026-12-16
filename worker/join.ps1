@@ -15,7 +15,7 @@ $EnvPath = Join-Path $Base '.env'
 New-Item -ItemType Directory -Force -Path $Base, "$Base\bin", "$Base\python", "$Base\uv-cache", "$Base\hf-cache", "$Base\work", "$Base\library" | Out-Null
 
 Write-Host ''
-Write-Host "Spurgeon's Sermons — Volunteer Narration Worker" -ForegroundColor Cyan
+Write-Host "Spurgeon's Sermons - Volunteer Narration Worker" -ForegroundColor Cyan
 Write-Host "Install folder: $Base"
 Write-Host ''
 
