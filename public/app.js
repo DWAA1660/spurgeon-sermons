@@ -771,7 +771,8 @@ async function renderVolunteer(createdKey = null) {
       <div><h2 id="account-title">Volunteer your machine</h2><p class="muted">Signed in as <strong>${escape(info.email)}</strong> · <strong>${info.sermonsDone.toLocaleString()}</strong> ${info.sermonsDone === 1 ? 'sermon' : 'sermons'} contributed</p></div>
       <p>Run our lightweight worker on Windows or Linux (6+ GiB NVIDIA GPU or 10+ GiB RAM). It works in the background at low priority and uploads finished sermons straight to the library.</p>
       ${keyBox}
-      <form id="volunteer-form" class="volunteer-form"><label class="field"><span>Machine name</span><input name="label" maxlength="64" placeholder="e.g. Home PC or Gaming GPU" required></label><button type="submit" class="primary">Generate volunteer key</button></form>
+      <form id="volunteer-form" class="volunteer-form"><label class="field"><span>Machine name</span><input name="label" maxlength="64" placeholder="e.g. Home PC or Colab GPU" required></label><button type="submit" class="primary">Generate volunteer key</button></form>
+      <div class="actions"><button type="button" data-action="quick-colab">Download linked Colab (.ipynb)</button><a class="button quiet" href="https://colab.research.google.com/github/DWAA1660/spurgeon-sermons/blob/main/colab/spurgeon_worker.ipynb" target="_blank" rel="noopener">Open in Google Colab →</a></div>
       ${keyList}
     </div>`;
     document.querySelector('#volunteer-form')?.addEventListener('submit', async event => {
@@ -1081,6 +1082,15 @@ document.addEventListener('click', async event => {
       const slug = (button.dataset.label || 'worker').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'worker';
       await saveFile(new Blob([nb], { type: 'application/x-ipynb+json' }), `spurgeon-colab-${slug}.ipynb`);
       notify('Downloaded linked Colab notebook');
+    } else if (action === 'quick-colab') {
+      const inputLabel = document.querySelector('#volunteer-form input[name="label"]')?.value.trim();
+      const label = inputLabel || 'Colab GPU';
+      const created = await request('/api/volunteer/token', { label });
+      const nb = buildLinkedColabNotebook(created.token, created.label);
+      const slug = created.label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'colab-gpu';
+      await saveFile(new Blob([nb], { type: 'application/x-ipynb+json' }), `spurgeon-colab-${slug}.ipynb`);
+      notify('Created key and downloaded linked Colab notebook');
+      await renderVolunteer(created);
     } else if (action === 'revoke-volunteer') {
       await request('/api/volunteer/revoke', { id: Number(id) });
       notify('Volunteer key revoked');
