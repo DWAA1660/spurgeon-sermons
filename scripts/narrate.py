@@ -63,6 +63,8 @@ def arguments():
     parser.add_argument("--env-file", type=Path, help="Read SPURGEON_WORKER_TOKEN from a local KEY=VALUE file")
     parser.add_argument("--worker-name", default=socket.gethostname(), help="Worker label reported to --server")
     parser.add_argument("--cpu-threads", type=int, help="Maximum PyTorch CPU threads when running on CPU")
+    parser.add_argument("--reverse", action="store_true", help="Process selected catalog titles in reverse order")
+    parser.add_argument("--clean-work", action="store_true", help="Delete local WAV checkpoints for a sermon after remote publish succeeds")
     parser.add_argument("--segments", type=int, nargs="+", help="One-based segment numbers to repair")
     parser.add_argument("--take", type=int, default=1, help="Choose an alternate deterministic repair take")
     args = parser.parse_args()
@@ -394,6 +396,8 @@ def ordered_sermons(args, hub=None):
     if args.shard:
         part, total = args.shard
         titles = titles[part - 1::total]
+    if args.reverse:
+        titles = list(reversed(titles))
     return titles[:args.limit] if args.limit else titles
 
 
@@ -514,9 +518,11 @@ def main():
         if not re.fullmatch(r"[a-z0-9-]+", slug):
             raise ValueError(f"Invalid sermon slug: {slug}")
         try:
-            if hub and args.stream_drafts and slug in remote_done:
-                print(f"Already on server: {slug}", flush=True)
-                continue
+            if hub and args.stream_drafts:
+                remote_done = hub.completed_slugs()
+                if slug in remote_done:
+                    print(f"Already on server: {slug}", flush=True)
+                    continue
             path = hub.ensure_sermon(args.library_dir, slug) if hub else (args.library_dir / "sermons" / f"{slug}.json")
             if not hub and args.stream_drafts and already_streaming(slug, path, reference_sha, args.audio_dir):
                 print(f"Already available: {slug}", flush=True)
@@ -528,6 +534,8 @@ def main():
                 if hub:
                     hub.publish_remote(manifest, args.library_dir, draft=True)
                     remote_done.add(slug)
+                    if args.clean_work:
+                        shutil.rmtree(manifest.parent, ignore_errors=True)
                 else:
                     publish(manifest, args.library_dir, args.audio_dir, draft=True)
         except Exception as error:
