@@ -757,22 +757,35 @@ async function renderVolunteer(createdKey = null) {
   dialog.showModal();
   try {
     const info = await request('/api/volunteer/status');
-    const winCmd = createdKey ? `$env:SPURGEON_WORKER_TOKEN='${createdKey.token}'; irm 'https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/join.ps1' | iex` : '';
-    const linCmd = createdKey ? `SPURGEON_WORKER_TOKEN='${createdKey.token}' curl -LsSf https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/join.sh | bash` : '';
+    const handle = (info.email || 'volunteer').split('@')[0].replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 20) || 'volunteer';
+    const workerTag = createdKey ? `${handle}-${(createdKey.label || 'pc').replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 20)}` : '';
+    const winCmd = createdKey ? `$env:SPURGEON_WORKER_TOKEN='${createdKey.token}'; $env:SPURGEON_WORKER_NAME='${workerTag}'; irm 'https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/join.ps1' | iex` : '';
+    const linCmd = createdKey ? `SPURGEON_WORKER_TOKEN='${createdKey.token}' SPURGEON_WORKER_NAME='${workerTag}' curl -LsSf https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/join.sh | bash` : '';
     const keyBox = createdKey ? `<div class="volunteer-new-key">
-      <strong>New key for ${escape(createdKey.label)} (shown once — copy now):</strong>
+      <strong>Personal key created for ${escape(createdKey.label)} (linked to ${escape(info.email)} — shown once):</strong>
       <label class="field"><span>Windows (PowerShell — no admin needed)</span><div class="copy-row"><input type="text" readonly value="${escape(winCmd)}"><button type="button" data-action="copy-text" data-copy="${escape(winCmd)}">Copy</button></div></label>
       <label class="field"><span>Linux (Bash — no root needed)</span><div class="copy-row"><input type="text" readonly value="${escape(linCmd)}"><button type="button" data-action="copy-text" data-copy="${escape(linCmd)}">Copy</button></div></label>
-      <div class="actions"><button type="button" data-action="download-colab" data-token="${escape(createdKey.token)}" data-label="${escape(createdKey.label)}">Download linked Colab (.ipynb)</button><a class="button" href="https://colab.research.google.com/github/DWAA1660/spurgeon-sermons/blob/main/colab/spurgeon_worker.ipynb" target="_blank" rel="noopener">Open in Google Colab →</a></div>
+      <div class="actions"><button type="button" data-action="download-colab" data-token="${escape(createdKey.token)}" data-label="${escape(createdKey.label)}">Download linked Colab (.ipynb)</button></div>
       <p class="muted">Prefer a Windows file? Copy token <code>${escape(createdKey.token)}</code> and run <a href="https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/SpurgeonWorker.bat" download>SpurgeonWorker.bat</a>.</p>
     </div>` : '';
-    const keyList = info.keys.length ? `<div class="volunteer-keys"><h3>Your active machines</h3>${info.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong><small class="muted">${k.sermons_done} ${k.sermons_done === 1 ? 'sermon' : 'sermons'} rendered · Created ${dateString(k.created_at)}${k.last_seen_at ? ` · Last active ${dateString(k.last_seen_at)}` : ''}</small></div><button type="button" class="quiet" data-action="revoke-volunteer" data-id="${k.id}">Revoke</button></div>`).join('')}</div>` : '';
+    const keyList = info.keys.length ? `<div class="volunteer-keys"><h3>Your linked machines</h3>${info.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong><small class="muted">${k.sermons_done} ${k.sermons_done === 1 ? 'sermon' : 'sermons'} rendered · Created ${dateString(k.created_at)}${k.last_seen_at ? ` · Last active ${dateString(k.last_seen_at)}` : ''}</small></div><button type="button" class="quiet" data-action="revoke-volunteer" data-id="${k.id}">Revoke</button></div>`).join('')}</div>` : '';
     accountBody.innerHTML = `<div class="stack">
       <div><h2 id="account-title">Volunteer your machine</h2><p class="muted">Signed in as <strong>${escape(info.email)}</strong> · <strong>${info.sermonsDone.toLocaleString()}</strong> ${info.sermonsDone === 1 ? 'sermon' : 'sermons'} contributed</p></div>
-      <p>Run our lightweight worker on Windows or Linux (6+ GiB NVIDIA GPU or 10+ GiB RAM). It works in the background at low priority and uploads finished sermons straight to the library.</p>
       ${keyBox}
-      <form id="volunteer-form" class="volunteer-form"><label class="field"><span>Machine name</span><input name="label" maxlength="64" placeholder="e.g. Home PC or Colab GPU" required></label><button type="submit" class="primary">Generate volunteer key</button></form>
-      <div class="actions"><button type="button" data-action="quick-colab">Download linked Colab (.ipynb)</button><a class="button quiet" href="https://colab.research.google.com/github/DWAA1660/spurgeon-sermons/blob/main/colab/spurgeon_worker.ipynb" target="_blank" rel="noopener">Open in Google Colab →</a></div>
+      <div class="volunteer-section">
+        <h3>Option 1: Google Colab (Easiest — Free or Pro GPU)</h3>
+        <ol class="volunteer-steps">
+          <li>Click the button below to automatically create a personal key linked to <strong>${escape(info.email)}</strong> and download your ready-to-run <code>.ipynb</code> file (no token pasting needed).</li>
+          <li>Open <a href="https://colab.research.google.com/" target="_blank" rel="noopener">colab.research.google.com</a> → click <strong>Upload</strong> and select the downloaded <code>.ipynb</code> file.</li>
+          <li>Click <strong>Runtime → Change runtime type → GPU</strong> (T4, L4, or A100), then click <strong>Runtime → Run all</strong>. Every finished sermon is automatically credited to your account.</li>
+        </ol>
+        <div class="actions"><button type="button" class="primary" data-action="quick-colab">Download Account-Linked Colab (.ipynb)</button></div>
+      </div>
+      <div class="volunteer-section">
+        <h3>Option 2: Your Windows or Linux PC</h3>
+        <p class="muted">Needs a 6+ GiB NVIDIA GPU or 10+ GiB RAM. Runs at low priority in the background. Enter a name below to generate your linked command:</p>
+        <form id="volunteer-form" class="volunteer-form"><label class="field"><span>Machine name</span><input name="label" maxlength="64" placeholder="e.g. Home PC or Gaming GPU" required></label><button type="submit">Generate linked PC command</button></form>
+      </div>
       ${keyList}
     </div>`;
     document.querySelector('#volunteer-form')?.addEventListener('submit', async event => {
@@ -786,10 +799,10 @@ async function renderVolunteer(createdKey = null) {
   }
 }
 
-function buildLinkedColabNotebook(token, label) {
+function buildLinkedColabNotebook(token, label, ownerEmail = email) {
+  const handle = (ownerEmail || 'colab').split('@')[0].replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 18) || 'colab';
   const suffix = (token || '').slice(-4);
-  const baseLabel = (label || 'COLAB').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 26) || 'COLAB';
-  const safeLabel = suffix ? `${baseLabel}-${suffix}` : baseLabel;
+  const safeLabel = suffix ? `${handle}-colab-${suffix}` : `${handle}-colab`;
   return JSON.stringify({
     nbformat: 4,
     nbformat_minor: 0,
@@ -910,7 +923,7 @@ async function renderAdmin() {
       <div class="admin-stat"><strong>${data.activeWorkers.length.toLocaleString()}</strong><span>Live workers</span></div>
       <div class="admin-stat"><strong>${s.totalAccounts.toLocaleString()}</strong><span>Total accounts</span></div>
     </div>`;
-    const activeHtml = data.activeWorkers.length ? `<div class="volunteer-keys"><h3>Live workers right now</h3>${data.activeWorkers.map(w => `<div class="volunteer-key-row"><div><strong>${escape(w.worker)}</strong><small class="muted">${escape(w.slug)} · ${w.done} / ${w.total} segments</small></div></div>`).join('')}</div>` : '';
+    const activeHtml = data.activeWorkers.length ? `<div class="volunteer-keys"><h3>Live workers right now</h3>${data.activeWorkers.map(w => `<div class="volunteer-key-row"><div><strong>${escape(w.worker)}</strong>${w.account ? ` <small class="muted">(${escape(w.account)})</small>` : ''}<small class="muted">${escape(w.slug)} · ${w.done} / ${w.total} segments</small></div></div>`).join('')}</div>` : '';
     const leadersHtml = data.leaderboard.length ? `<div class="volunteer-keys"><h3>Top contributors</h3>${data.leaderboard.map((row, idx) => `<div class="volunteer-key-row"><div><strong>#${idx + 1} ${escape(row.email)}</strong><small class="muted">${row.activeKeys} active ${row.activeKeys === 1 ? 'key' : 'keys'}${row.lastSeenAt ? ` · Last active ${dateString(row.lastSeenAt)}` : ''}</small></div><strong>${row.sermonsDone.toLocaleString()} sermons</strong></div>`).join('')}</div>` : '<p class="muted">No volunteer contributions yet.</p>';
     const keysHtml = data.keys.length ? `<div class="volunteer-keys"><h3>All volunteer machines</h3>${data.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong> <small class="muted">(${escape(k.email)})</small><small class="muted">${k.sermonsDone} sermons · Created ${dateString(k.createdAt)}${k.lastSeenAt ? ` · Last active ${dateString(k.lastSeenAt)}` : ''}${k.revoked ? ' · Revoked' : ''}</small></div>${k.revoked ? '<small class="muted">Revoked</small>' : `<button type="button" class="quiet" data-action="admin-revoke" data-id="${k.id}">Revoke</button>`}</div>`).join('')}</div>` : '';
     accountBody.innerHTML = `<div class="stack">
@@ -1080,18 +1093,18 @@ document.addEventListener('click', async event => {
       await navigator.clipboard.writeText(button.dataset.copy || '');
       notify('Copied to clipboard');
     } else if (action === 'download-colab') {
-      const nb = buildLinkedColabNotebook(button.dataset.token || '', button.dataset.label || 'COLAB');
-      const slug = (button.dataset.label || 'worker').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'worker';
-      await saveFile(new Blob([nb], { type: 'application/x-ipynb+json' }), `spurgeon-colab-${slug}.ipynb`);
-      notify('Downloaded linked Colab notebook');
+      const nb = buildLinkedColabNotebook(button.dataset.token || '', button.dataset.label || 'Colab GPU', email);
+      const handle = (email || 'worker').split('@')[0].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'worker';
+      await saveFile(new Blob([nb], { type: 'application/x-ipynb+json' }), `spurgeon-colab-${handle}.ipynb`);
+      notify('Downloaded account-linked Colab notebook');
     } else if (action === 'quick-colab') {
       const inputLabel = document.querySelector('#volunteer-form input[name="label"]')?.value.trim();
       const label = inputLabel || 'Colab GPU';
       const created = await request('/api/volunteer/token', { label });
-      const nb = buildLinkedColabNotebook(created.token, created.label);
-      const slug = created.label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'colab-gpu';
-      await saveFile(new Blob([nb], { type: 'application/x-ipynb+json' }), `spurgeon-colab-${slug}.ipynb`);
-      notify('Created key and downloaded linked Colab notebook');
+      const nb = buildLinkedColabNotebook(created.token, created.label, email);
+      const handle = (email || 'worker').split('@')[0].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'worker';
+      await saveFile(new Blob([nb], { type: 'application/x-ipynb+json' }), `spurgeon-colab-${handle}.ipynb`);
+      notify('Created account key and downloaded linked Colab notebook');
       await renderVolunteer(created);
     } else if (action === 'revoke-volunteer') {
       await request('/api/volunteer/revoke', { id: Number(id) });

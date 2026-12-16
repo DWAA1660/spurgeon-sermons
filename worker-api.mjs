@@ -50,7 +50,7 @@ async function readJsonBody(request, limit) {
 export function createWorkerApi({ root, narrationWork, token, db = null }) {
   const expectedDigest = token ? digest(token) : null;
   const heartbeats = new Map();
-  const findVolunteer = db?.prepare('SELECT id, account, label, sermons_done FROM volunteer_token WHERE token_hash = ? AND revoked = 0');
+  const findVolunteer = db?.prepare('SELECT volunteer_token.id, volunteer_token.account, volunteer_token.label, volunteer_token.sermons_done, account.email FROM volunteer_token JOIN account ON account.id = volunteer_token.account WHERE volunteer_token.token_hash = ? AND volunteer_token.revoked = 0');
   const touchVolunteer = db?.prepare('UPDATE volunteer_token SET last_seen_at = ? WHERE id = ?');
   const creditVolunteer = db?.prepare('UPDATE volunteer_token SET sermons_done = sermons_done + 1, last_seen_at = ? WHERE id = ?');
 
@@ -64,7 +64,7 @@ export function createWorkerApi({ root, narrationWork, token, db = null }) {
     }
     if (findVolunteer) {
       const row = findVolunteer.get(digestHex(supplied));
-      if (row) return { kind: 'volunteer', id: row.id, account: row.account };
+      if (row) return { kind: 'volunteer', id: row.id, account: row.account, email: row.email, label: row.label };
     }
     return null;
   }
@@ -145,7 +145,14 @@ export function createWorkerApi({ root, narrationWork, token, db = null }) {
       }
       const ip = String(request.headers['x-forwarded-for'] || request.socket.remoteAddress || '').split(',')[0].trim();
       const key = rawInstance || (auth.kind === 'volunteer' ? `${worker}#v${auth.id}@${ip}` : `${worker}@${ip}`);
-      heartbeats.set(key, { worker, slug, done: Math.min(done, total), total, updatedAt: Date.now() });
+      let displayName = worker;
+      if (auth.kind === 'volunteer' && auth.email) {
+        const handle = auth.email.split('@')[0].slice(0, 24);
+        if (!worker.toLowerCase().startsWith(handle.toLowerCase())) {
+          displayName = `${handle} · ${worker}`;
+        }
+      }
+      heartbeats.set(key, { worker: displayName, rawWorker: worker, account: auth.email || null, slug, done: Math.min(done, total), total, updatedAt: Date.now() });
       if (auth.kind === 'volunteer') touchVolunteer?.run(Date.now(), auth.id);
       return json(response, 200, { ok: true });
     }
