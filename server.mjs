@@ -246,6 +246,24 @@ const server = createServer(async (request, response) => {
         audio: audio.filter(name => name.endsWith('.mp3') && !name.endsWith('.preview.mp3')).length,
         previews: audio.filter(name => name.endsWith('.preview.mp3')).length });
     }
+    if (path === '/api/audio-index' && request.method === 'GET') {
+      const audio = await readdir(join(root, 'audio')).catch(() => []);
+      const set = new Set(audio);
+      const complete = [];
+      const previews = [];
+      for (const name of audio) {
+        if (name.endsWith('.preview.mp3')) {
+          const slug = name.slice(0, -12);
+          if (set.has(`${slug}.preview.json`)) previews.push(slug);
+        } else if (name.endsWith('.mp3')) {
+          const slug = name.slice(0, -4);
+          if (set.has(`${slug}.json`)) complete.push(slug);
+        }
+      }
+      complete.sort();
+      previews.sort();
+      return json(response, 200, { complete, previews });
+    }
     if (path === '/api/search' && request.method === 'GET') {
       return json(response, 200, { ids: await search(url.searchParams.get('q') || '') });
     }

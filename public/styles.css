@@ -579,6 +579,38 @@ textarea {
   height: 7px;
   margin: 4px 0 0;
 }
+.filter-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  align-items: center;
+}
+.badge-audio {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  vertical-align: middle;
+  background: var(--accent);
+  color: #fff;
+  letter-spacing: 0.02em;
+}
+.badge-audio.preview {
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
+.result-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.play-inline {
+  font-size: 0.85rem;
+  padding: 4px 8px;
+}
 button.card {
   text-align: left;
 }

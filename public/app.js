@@ -11,12 +11,14 @@ const sleepTimer = document.querySelector('#sleep-timer');
 const accountBody = document.querySelector('#account-body');
 const toast = document.querySelector('#toast');
 const catalogKey = 'spurgeon-catalog';
-const selected = { q: '', volume: '', order: 'printed', page: 0, fullText: false, hits: null };
+const selected = { q: '', volume: '', order: 'printed', page: 0, fullText: false, audioOnly: false, hits: null };
 const pageSize = 24;
 const localMobile = Boolean(window.Capacitor?.isNativePlatform() && !apiOrigin);
 const localNarration = !localMobile;
 let items = [];
 let byId = new Map();
+let audioComplete = new Set();
+let audioPreviews = new Set();
 let email = localStorage.getItem('spurgeon-profile') || null;
 let needsSignIn = false;
 let deletingAccount = false;
@@ -109,10 +111,48 @@ function synchronize() {
   return syncPromise;
 }
 
+function hasAudio(id) {
+  return audioComplete.has(id) || audioPreviews.has(id);
+}
+
+async function refreshAudioIndex(redraw = true) {
+  if (localMobile) return;
+  try {
+    const data = await request('/api/audio-index');
+    audioComplete = new Set(data.complete || []);
+    audioPreviews = new Set(data.previews || []);
+    updateAudioFilterLabels();
+    if (redraw && document.querySelector('#results')) drawResults(location.hash === '#timeline');
+  } catch {}
+}
+
+function updateAudioFilterLabels() {
+  const countEl = document.querySelector('#audio-only-count');
+  if (countEl) countEl.textContent = audioComplete.size ? `(${audioComplete.size.toLocaleString()})` : '';
+  const volumeSelect = document.querySelector('#volume');
+  if (volumeSelect) {
+    const counts = new Map();
+    for (const item of items) {
+      if (item.volume && audioComplete.has(item.id)) counts.set(item.volume, (counts.get(item.volume) || 0) + 1);
+    }
+    for (const opt of volumeSelect.options) {
+      if (/^\d+$/.test(opt.value)) {
+        const vol = Number(opt.value);
+        const n = counts.get(vol) || 0;
+        opt.textContent = n ? `Volume ${vol} (${n} audio)` : `Volume ${vol}`;
+      }
+    }
+  }
+}
+
 function row(item, timeline = false, remove = false) {
   const favorite = Boolean(value(item.id, 'favorite'));
+  const complete = audioComplete.has(item.id);
+  const preview = !complete && audioPreviews.has(item.id);
+  const badge = complete ? '<span class="badge-audio">Audio</span>' : preview ? '<span class="badge-audio preview">Preview</span>' : '';
+  const playBtn = (complete || preview) ? `<button class="quiet play-inline" data-action="play" data-id="${item.id}" aria-label="Play ${escape(item.title)}" title="Play audio">▶</button>` : '';
   const status = [value(item.id, 'readDone') && 'Read', value(item.id, 'listenDone') && 'Listened'].filter(Boolean).join(' · ');
-  return `<div class="result"><span class="number">${item.number == null ? '—' : `No. ${escape(issueNumber(item))}`}</span><div><a class="title" href="${sermonLink(item.id)}">${escape(item.title)}</a><small>${meta(item, timeline)}${item.kind && item.kind !== 'sermon' ? ` · ${escape(item.kind)}` : ''}${item.linkOnly ? ' · Source link' : ''}${status ? ` · ${status}` : ''}</small></div><div class="result-actions">${remove ? `<button class="quiet" data-action="remove-download" data-id="${item.id}" aria-label="Remove downloaded copy of ${escape(item.title)}">×</button>` : `<button class="quiet star" data-action="favorite" data-id="${item.id}" aria-label="Favorite ${escape(item.title)}" aria-pressed="${favorite}">${favorite ? '★' : '☆'}</button>`}</div></div>`;
+  return `<div class="result"><span class="number">${item.number == null ? '—' : `No. ${escape(issueNumber(item))}`}</span><div><a class="title" href="${sermonLink(item.id)}">${escape(item.title)}${badge}</a><small>${meta(item, timeline)}${item.kind && item.kind !== 'sermon' ? ` · ${escape(item.kind)}` : ''}${item.linkOnly ? ' · Source link' : ''}${status ? ` · ${status}` : ''}</small></div><div class="result-actions">${playBtn}${remove ? `<button class="quiet" data-action="remove-download" data-id="${item.id}" aria-label="Remove downloaded copy of ${escape(item.title)}">×</button>` : `<button class="quiet star" data-action="favorite" data-id="${item.id}" aria-label="Favorite ${escape(item.title)}" aria-pressed="${favorite}">${favorite ? '★' : '☆'}</button>`}</div></div>`;
 }
 
 function continueCards() {
@@ -133,13 +173,30 @@ function filterResults(timeline) {
   const queryNumber = /^\d+$/.test(search) ? Number(search) : null;
   const results = items.filter(item => {
     const volume = selected.volume === 'supplement' ? !item.volume : !selected.volume || Number(selected.volume) === item.volume;
+    const audioMatch = !selected.audioOnly || hasAudio(item.id);
     const match = selected.fullText && search ? selected.hits?.has(item.id) : !search || item.number === queryNumber || item.issueAliases?.includes(queryNumber) || [item.issueLabel, item.title, item.subtitle, item.scripture, item.sourceDate].some(field => normalized(field).includes(search));
-    return volume && match;
+    return volume && audioMatch && match;
   });
-  if (selected.order === 'title') results.sort((a, b) => a.title.localeCompare(b.title));
-  if (timeline || selected.order === 'preached') {
+  const order = timeline ? 'preached' : selected.order;
+  if (order === 'audio') {
+    const rank = item => audioComplete.has(item.id) ? 0 : audioPreviews.has(item.id) ? 1 : 2;
+    results.sort((a, b) => rank(a) - rank(b) || (a.volume ?? 999) - (b.volume ?? 999) || (a.number ?? 9999) - (b.number ?? 9999));
+  } else if (order === 'printed-desc') {
+    results.sort((a, b) => (b.volume ?? -1) - (a.volume ?? -1) || (b.number ?? -1) - (a.number ?? -1));
+  } else if (order === 'title') {
+    results.sort((a, b) => a.title.localeCompare(b.title));
+  } else if (order === 'title-desc') {
+    results.sort((a, b) => b.title.localeCompare(a.title));
+  } else if (order === 'preached') {
     const date = item => preachingDate(item) || '9999';
     results.sort((a, b) => date(a).localeCompare(date(b)) || (a.number ?? 9999) - (b.number ?? 9999));
+  } else if (order === 'preached-desc') {
+    const date = item => preachingDate(item) || '0000';
+    results.sort((a, b) => date(b).localeCompare(date(a)) || (b.number ?? -1) - (a.number ?? -1));
+  } else if (order === 'shortest') {
+    results.sort((a, b) => (a.words || 999999) - (b.words || 999999) || (a.number ?? 9999) - (b.number ?? 9999));
+  } else if (order === 'longest') {
+    results.sort((a, b) => (b.words || 0) - (a.words || 0) || (a.number ?? 9999) - (b.number ?? 9999));
   }
   return results;
 }
@@ -167,7 +224,8 @@ function drawResults(timeline) {
     const volume = items.filter(item => item.volume === Number(selected.volume));
     const read = volume.filter(item => value(item.id, 'readDone')).length;
     const listened = volume.filter(item => value(item.id, 'listenDone')).length;
-    progress.textContent = `${read} of ${volume.length} read · ${listened} listened`;
+    const withAudio = volume.filter(item => audioComplete.has(item.id)).length;
+    progress.textContent = `${read} of ${volume.length} read · ${listened} listened · ${withAudio} with audio`;
     progress.hidden = false;
   } else if (progress) progress.hidden = true;
 }
@@ -218,6 +276,7 @@ async function refreshNarration() {
   try {
     const status = await request('/api/narration-status');
     if (!panel.isConnected) return;
+    if (status.done !== audioComplete.size) refreshAudioIndex(true);
     const count = panel.querySelector('#narration-count');
     const pct = status.total ? ((status.done / status.total) * 100).toFixed(1) : '0.0';
     const label = `${status.done.toLocaleString()} of ${status.total.toLocaleString()} finished (${pct}%)`;
@@ -274,12 +333,29 @@ function renderLibrary(timeline) {
   const volumes = [...new Set(items.map(item => item.volume).filter(Boolean))];
   const featured = ['preach-the-gospel', 'the-immutability-of-god', 'compel-them-to-come-in'].map(id => byId.get(id)).find(Boolean);
   const volumeOptions = [['', 'All volumes'], ...volumes.map(n => [String(n), `Volume ${n}`]), ['supplement', 'Supplemental material']];
-  main.innerHTML = `<div class="stack">${timeline ? '' : `<section class="hero"><div><span class="eyebrow">Charles Haddon Spurgeon · 1834–1892</span><h1>Spurgeon's<br><em>Sermons</em></h1><p>Read the New Park Street and Metropolitan Tabernacle sermons, with your place and notes always close at hand.</p><div class="actions"><a class="button primary" href="#browse">Browse all volumes ↓</a>${featured ? `<a class="button" href="${sermonLink(featured.id)}">Read a sermon</a>` : ''}</div></div><figure class="portrait"><img src="/assets/spurgeon.jpg" width="204" height="242" alt="Historic photographic portrait of Charles Haddon Spurgeon"><figcaption>Charles Haddon Spurgeon, c. 1870s</figcaption></figure></section>${localNarration ? narrationPanel() : ''}${continueCards()}`}
+  const sortOptions = [
+    ['audio', 'Audio available first'],
+    ['printed', 'Volume order (1 → 63)'],
+    ['printed-desc', 'Volume order (63 → 1)'],
+    ['preached', 'Preached date (oldest)'],
+    ['preached-desc', 'Preached date (newest)'],
+    ['title', 'Title (A → Z)'],
+    ['title-desc', 'Title (Z → A)'],
+    ['shortest', 'Shortest first'],
+    ['longest', 'Longest first'],
+  ];
+  main.innerHTML = `<div class="stack">${timeline ? '' : `<section class="hero"><div><span class="eyebrow">Charles Haddon Spurgeon · 1834–1892</span><h1>Spurgeon's<br><em>Sermons</em></h1><p>Read the New Park Street and Metropolitan Tabernacle sermons, with your place and notes always close at hand.</p><div class="actions"><a class="button primary" href="#browse">Browse all volumes ↓</a><button type="button" data-action="filter-audio">Listen to available audio</button>${featured ? `<a class="button" href="${sermonLink(featured.id)}">Read a sermon</a>` : ''}</div></div><figure class="portrait"><img src="/assets/spurgeon.jpg" width="204" height="242" alt="Historic photographic portrait of Charles Haddon Spurgeon"><figcaption>Charles Haddon Spurgeon, c. 1870s</figcaption></figure></section>${localNarration ? narrationPanel() : ''}${continueCards()}`}
       <section id="browse"><div class="heading">${timeline ? '<h1>Preaching timeline</h1>' : '<h2>The sermon library</h2>'}<small id="count" aria-live="polite"></small></div>${timeline ? '<p class="muted">Source-reported preaching dates. Entries without a confirmed date follow the dated sermons.</p>' : ''}
-      <div class="filters"><label class="field search"><span>Search</span><input type="search" id="query" placeholder="Title, Scripture, or sermon number" value="${escape(selected.q)}"></label><label class="field"><span>Volume</span><select id="volume">${options(volumeOptions, selected.volume)}</select></label>${timeline ? '' : `<label class="field"><span>Order</span><select id="sort">${options([['printed', 'Volume order'], ['preached', 'Preached date'], ['title', 'Title A–Z']], selected.order)}</select></label>`}</div>
-      <div class="toolbar search-options">${localMobile ? '' : `<label><input id="full-text" type="checkbox" ${selected.fullText ? 'checked' : ''}> Search full sermon text</label>`}<div class="actions"><button id="volume-download" data-action="volume-download" hidden>Save volume text offline</button><a class="button" id="volume-epub" data-action="export-epub" href="#" hidden>Download EPUB</a><a class="button" id="epub-library" href="${url('/exports/spurgeons-sermons-epub-library.zip')}" download hidden>Download EPUB library</a></div></div><p id="volume-progress" class="muted" hidden></p><div class="toolbar" id="batch-status" aria-live="polite" hidden></div><div id="results"></div><div class="toolbar" id="pagination"></div></section></div>`;
+      <div class="filters"><label class="field search"><span>Search</span><input type="search" id="query" placeholder="Title, Scripture, or sermon number" value="${escape(selected.q)}"></label><label class="field"><span>Volume</span><select id="volume">${options(volumeOptions, selected.volume)}</select></label>${timeline ? '' : `<label class="field"><span>Order</span><select id="sort">${options(sortOptions, selected.order)}</select></label>`}</div>
+      <div class="toolbar search-options"><div class="filter-checks">${localMobile ? '' : `<label><input id="audio-only" type="checkbox" ${selected.audioOnly ? 'checked' : ''}> Audio available only <span id="audio-only-count" class="muted"></span></label><label><input id="full-text" type="checkbox" ${selected.fullText ? 'checked' : ''}> Search full sermon text</label>`}</div><div class="actions"><button id="volume-download" data-action="volume-download" hidden>Save volume text offline</button><a class="button" id="volume-epub" data-action="export-epub" href="#" hidden>Download EPUB</a><a class="button" id="epub-library" href="${url('/exports/spurgeons-sermons-epub-library.zip')}" download hidden>Download EPUB library</a></div></div><p id="volume-progress" class="muted" hidden></p><div class="toolbar" id="batch-status" aria-live="polite" hidden></div><div id="results"></div><div class="toolbar" id="pagination"></div></section></div>`;
+  updateAudioFilterLabels();
   searchResults(timeline);
   if (localNarration && !timeline) refreshNarration();
+  document.querySelector('#audio-only')?.addEventListener('change', event => {
+    selected.audioOnly = event.target.checked;
+    selected.page = 0;
+    searchResults(timeline);
+  });
   document.querySelector('#full-text')?.addEventListener('change', event => {
     selected.fullText = event.target.checked;
     selected.page = 0;
@@ -799,6 +875,13 @@ document.addEventListener('click', async event => {
       await store(sermon, kind.join('/'), null);
       drawNotes(sermon);
       notify('Note deleted');
+    } else if (action === 'filter-audio') {
+      selected.audioOnly = true;
+      selected.page = 0;
+      const box = document.querySelector('#audio-only');
+      if (box) box.checked = true;
+      drawResults(location.hash === '#timeline');
+      document.querySelector('#browse')?.scrollIntoView({ behavior: 'smooth' });
     } else if (action === 'account') renderAccount();
     else if (action === 'sync') { await synchronize(); renderAccount(); }
     else if (action === 'export-activity') await exportActivity();
@@ -854,6 +937,7 @@ async function initialize() {
   items = data.items;
   byId = new Map(items.map(item => [item.id, item]));
   saveDownload(catalogKey, { text: data }).catch(() => {});
+  await refreshAudioIndex(false);
   await render();
   if (!localMobile) {
     fetch(url('/exports/spurgeons-sermons-epub-library.zip'), { method: 'HEAD', signal: AbortSignal.timeout(5000) }).then(response => {
