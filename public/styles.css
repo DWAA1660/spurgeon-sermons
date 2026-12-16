@@ -611,6 +611,16 @@ textarea {
   font-size: 0.85rem;
   padding: 4px 8px;
 }
+.link-inline {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
 button.card {
   text-align: left;
 }

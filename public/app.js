@@ -11,7 +11,7 @@ const sleepTimer = document.querySelector('#sleep-timer');
 const accountBody = document.querySelector('#account-body');
 const toast = document.querySelector('#toast');
 const catalogKey = 'spurgeon-catalog';
-const selected = { q: '', volume: '', order: 'printed', page: 0, fullText: false, audioOnly: false, hits: null };
+const selected = { q: '', volume: '', order: 'audio', page: 0, fullText: false, audioOnly: false, hits: null };
 const pageSize = 24;
 const localMobile = Boolean(window.Capacitor?.isNativePlatform() && !apiOrigin);
 const localNarration = !localMobile;
@@ -225,7 +225,10 @@ function drawResults(timeline) {
     const read = volume.filter(item => value(item.id, 'readDone')).length;
     const listened = volume.filter(item => value(item.id, 'listenDone')).length;
     const withAudio = volume.filter(item => audioComplete.has(item.id)).length;
-    progress.textContent = `${read} of ${volume.length} read · ${listened} listened · ${withAudio} with audio`;
+    const audioLink = withAudio
+      ? ` · <button type="button" class="link-inline" data-action="filter-audio">${withAudio} with audio</button>`
+      : ' · 0 with audio';
+    progress.innerHTML = `${read} of ${volume.length} read · ${listened} listened${audioLink}`;
     progress.hidden = false;
   } else if (progress) progress.hidden = true;
 }
