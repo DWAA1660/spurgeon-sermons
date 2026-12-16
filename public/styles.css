@@ -633,13 +633,22 @@ textarea {
   border-radius: 10px;
   display: grid;
   gap: 10px;
+  min-width: 0;
+  overflow: hidden;
+}
+.volunteer-new-key code {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  font-size: 0.82rem;
 }
 .copy-row {
   display: flex;
   gap: 8px;
+  min-width: 0;
 }
 .copy-row input {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
   font-family: ui-monospace, monospace;
   font-size: 0.8rem;
 }
@@ -650,12 +659,13 @@ textarea {
   flex-wrap: wrap;
 }
 .volunteer-form .field {
-  flex: 1;
-  min-width: 180px;
+  flex: 1 1 200px;
+  min-width: 0;
 }
 .volunteer-keys {
   display: grid;
   gap: 8px;
+  min-width: 0;
 }
 .volunteer-key-row {
   display: flex;
@@ -663,7 +673,12 @@ textarea {
   align-items: center;
   gap: 12px;
   padding: 8px 0;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.volunteer-key-row > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .volunteer-key-row small {
   display: block;
@@ -728,14 +743,19 @@ body:not(.playing) .toast {
   bottom: 27px;
 }
 dialog {
-  max-width: min(450px, calc(100% - 30px));
+  max-width: min(560px, calc(100% - 30px));
   width: 100%;
+  box-sizing: border-box;
+  overflow-x: hidden;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: var(--paper);
   color: var(--ink);
   padding: 20px;
   box-shadow: var(--shadow);
+}
+dialog * {
+  box-sizing: border-box;
 }
 dialog::backdrop {
   background: #20150ca0;
