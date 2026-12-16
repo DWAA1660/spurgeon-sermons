@@ -964,7 +964,7 @@ document.addEventListener('click', async event => {
       await renderAdmin();
     }
     else if (action === 'copy-text') {
-      await navigator.clipboard.writeText(target.dataset.copy || '');
+      await navigator.clipboard.writeText(button.dataset.copy || '');
       notify('Copied to clipboard');
     } else if (action === 'revoke-volunteer') {
       await request('/api/volunteer/revoke', { id: Number(id) });
