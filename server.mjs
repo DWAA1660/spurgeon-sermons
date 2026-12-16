@@ -28,13 +28,14 @@ const hash = (value) => createHash('sha256').update(value).digest('hex');
 mkdirSync(data, { recursive: true });
 const db = new DatabaseSync(join(data, 'account.sqlite'));
 const search = createLibrarySearch(data, root);
-const workerApi = createWorkerApi({ root, narrationWork, token: process.env.SPURGEON_WORKER_TOKEN || '' });
 db.exec(`PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
   CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, password TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS session (token TEXT PRIMARY KEY, account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS activity (account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, key TEXT NOT NULL, version TEXT NOT NULL, changed INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY(account,key));
-  CREATE TABLE IF NOT EXISTS applied (account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, version TEXT NOT NULL, PRIMARY KEY(account,version));`);
+  CREATE TABLE IF NOT EXISTS applied (account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, version TEXT NOT NULL, PRIMARY KEY(account,version));
+  CREATE TABLE IF NOT EXISTS volunteer_token (id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, token_hash TEXT UNIQUE NOT NULL, label TEXT NOT NULL, sermons_done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0);`);
+const workerApi = createWorkerApi({ root, narrationWork, token: process.env.SPURGEON_WORKER_TOKEN || '', db });
 const findAccount = db.prepare('SELECT * FROM account WHERE email = ?');
 const findSession = db.prepare('SELECT account.id, account.email FROM session JOIN account ON account.id = session.account WHERE token = ? AND expires > ?');
 const getActivity = db.prepare('SELECT version, changed, value FROM activity WHERE account = ? AND key = ?');
@@ -126,8 +127,31 @@ async function accountApi(request, response, path) {
   const token = sessionToken(request);
   const account = token && findSession.get(token, Date.now());
   if (path === '/api/session' && request.method === 'GET') return json(response, 200, { email: account?.email ?? null });
+  if (path === '/api/volunteer/status' && request.method === 'GET') {
+    if (!account) return json(response, 401, { error: 'Sign in to volunteer your machine' });
+    const keys = db.prepare('SELECT id, label, sermons_done, created_at, last_seen_at FROM volunteer_token WHERE account = ? AND revoked = 0 ORDER BY created_at DESC').all(account.id);
+    const totalRow = db.prepare('SELECT COALESCE(SUM(sermons_done), 0) AS total FROM volunteer_token WHERE account = ?').get(account.id);
+    return json(response, 200, { email: account.email, sermonsDone: totalRow?.total || 0, keys });
+  }
   if (request.method !== 'POST') return json(response, 405, { error: 'Method unavailable' });
   if (request.headers['sec-fetch-site'] === 'cross-site' && !nativeOrigins.has(request.headers.origin)) return json(response, 403, { error: 'Origin unavailable' });
+  if (path === '/api/volunteer/token') {
+    if (!account) return json(response, 401, { error: 'Sign in to create a volunteer key' });
+    const input = await body(request);
+    const label = (typeof input?.label === 'string' ? input.label.trim() : '').slice(0, 64) || 'My computer';
+    const rawToken = `vol_${randomBytes(24).toString('hex')}`;
+    const now = Date.now();
+    const inserted = db.prepare('INSERT INTO volunteer_token (account, token_hash, label, created_at) VALUES (?, ?, ?, ?)').run(account.id, hash(rawToken), label, now);
+    return json(response, 200, { id: Number(inserted.lastInsertRowid), label, token: rawToken, created_at: now });
+  }
+  if (path === '/api/volunteer/revoke') {
+    if (!account) return json(response, 401, { error: 'Sign in to revoke a volunteer key' });
+    const input = await body(request);
+    const keyId = Number(input?.id);
+    if (!Number.isSafeInteger(keyId) || keyId < 1) return json(response, 400, { error: 'Invalid key id' });
+    db.prepare('UPDATE volunteer_token SET revoked = 1 WHERE id = ? AND account = ?').run(keyId, account.id);
+    return json(response, 200, { ok: true });
+  }
   if (path === '/api/logout') {
     if (token) db.prepare('DELETE FROM session WHERE token = ?').run(token);
     return json(response, 200, { ok: true }, { 'Set-Cookie': sessionCookie('', 0) });

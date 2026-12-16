@@ -5,6 +5,7 @@ import gc
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -64,6 +65,7 @@ def arguments():
     parser.add_argument("--worker-name", default=socket.gethostname(), help="Worker label reported to --server")
     parser.add_argument("--cpu-threads", type=int, help="Maximum PyTorch CPU threads when running on CPU")
     parser.add_argument("--reverse", action="store_true", help="Process selected catalog titles in reverse order")
+    parser.add_argument("--shuffle", action="store_true", help="Process selected catalog titles in random order")
     parser.add_argument("--clean-work", action="store_true", help="Delete local WAV checkpoints for a sermon after remote publish succeeds")
     parser.add_argument("--segments", type=int, nargs="+", help="One-based segment numbers to repair")
     parser.add_argument("--take", type=int, default=1, help="Choose an alternate deterministic repair take")
@@ -408,6 +410,8 @@ def ordered_sermons(args, hub=None):
         titles = titles[part - 1::total]
     if args.reverse:
         titles = list(reversed(titles))
+    if args.shuffle:
+        random.shuffle(titles)
     return titles[:args.limit] if args.limit else titles
 
 

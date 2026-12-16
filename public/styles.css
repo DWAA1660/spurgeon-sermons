@@ -621,6 +621,53 @@ textarea {
   text-decoration: underline;
   cursor: pointer;
 }
+.narration-heading-actions {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.volunteer-new-key {
+  padding: 12px;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  display: grid;
+  gap: 10px;
+}
+.copy-row {
+  display: flex;
+  gap: 8px;
+}
+.copy-row input {
+  flex: 1;
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+}
+.volunteer-form {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+.volunteer-form .field {
+  flex: 1;
+  min-width: 180px;
+}
+.volunteer-keys {
+  display: grid;
+  gap: 8px;
+}
+.volunteer-key-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.volunteer-key-row small {
+  display: block;
+}
 button.card {
   text-align: left;
 }

@@ -264,7 +264,7 @@ function durationLabel(seconds) {
 
 function narrationPanel() {
   return `<section class="panel narration-progress" id="narration-progress" aria-labelledby="narration-heading">
-    <div class="narration-heading"><h2 id="narration-heading">Narration progress</h2><strong id="narration-count" role="status">Checking the queue…</strong></div>
+    <div class="narration-heading"><h2 id="narration-heading">Narration progress</h2><div class="narration-heading-actions"><strong id="narration-count" role="status">Checking the queue…</strong><button type="button" class="quiet" data-action="volunteer">Volunteer your machine →</button></div></div>
     <progress id="narration-total-bar" aria-label="Sermons with completed audio" hidden></progress>
     <p id="narration-current" class="muted"></p>
     <progress id="narration-current-bar" aria-label="Segments finished for the current sermon" hidden></progress>
@@ -702,7 +702,7 @@ function renderAccount() {
     dialog.showModal();
     return;
   }
-  const actionButtons = `<div class="actions"><button data-action="sync">Sync now</button><button data-action="logout">Sign out</button><button data-action="export-activity">Export my library</button><button class="quiet" data-action="delete-account">Delete account</button></div>`;
+  const actionButtons = `<div class="actions"><button data-action="volunteer" class="primary">Volunteer your machine</button><button data-action="sync">Sync now</button><button data-action="logout">Sign out</button><button data-action="export-activity">Export my library</button><button class="quiet" data-action="delete-account">Delete account</button></div>`;
   const signIn = `<h2 id="account-title">Sync your library</h2><p class="muted">${needsSignIn ? 'Sign in again to send the changes saved on this device.' : 'Sign in to sync progress, favorites, and private notes.'}</p><form id="signin" class="stack"><label class="field"><span>Email</span><input name="email" type="email" required autocomplete="email" value="${escape(email)}"></label><label class="field"><span>Password</span><input name="password" type="password" minlength="10" maxlength="128" required autocomplete="current-password"></label><label><input name="merge" type="checkbox" checked> Include guest activity from this device</label><div class="actions"><button class="primary" name="action" value="login">Sign in</button><button name="action" value="signup">Create account</button><button type="button" class="quiet" data-action="export-activity">Export my library</button></div><p id="account-error" role="status"></p></form>`;
   accountBody.innerHTML = email && !needsSignIn ? `<h2 id="account-title">Your account</h2><p>${escape(email)}</p><p class="muted">${personal.pending.length ? `${personal.pending.length} changes waiting to sync.` : 'Your notes, favorites, and progress sync on this server.'}</p>${actionButtons}` : signIn;
   const form = document.querySelector('#signin');
@@ -741,6 +741,45 @@ async function exportActivity() {
   const entries = Object.values(saved.entries).filter(entry => entry.value !== null);
   const data = JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), entries }, null, 2);
   await saveFile(new Blob([data], { type: 'application/json' }), 'spurgeons-sermons-library.json');
+}
+
+async function renderVolunteer(createdKey = null) {
+  if (!email || needsSignIn) {
+    accountBody.innerHTML = `<h2 id="account-title">Volunteer your machine</h2>
+      <p>Help render Spurgeon's sermons on your Windows or Linux computer (GPU or CPU). Sign in or create an account so every sermon your machine finishes is linked to you.</p>
+      <div class="actions"><button type="button" class="primary" data-action="account">Sign in or create account</button></div>`;
+    dialog.showModal();
+    return;
+  }
+  accountBody.innerHTML = `<h2 id="account-title">Volunteer your machine</h2><p class="muted">Loading your volunteer status…</p>`;
+  dialog.showModal();
+  try {
+    const info = await request('/api/volunteer/status');
+    const winCmd = createdKey ? `$env:SPURGEON_WORKER_TOKEN='${createdKey.token}'; irm 'https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/join.ps1' | iex` : '';
+    const linCmd = createdKey ? `SPURGEON_WORKER_TOKEN='${createdKey.token}' curl -LsSf https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/join.sh | bash` : '';
+    const keyBox = createdKey ? `<div class="volunteer-new-key">
+      <strong>New key for ${escape(createdKey.label)} (shown once — copy now):</strong>
+      <label class="field"><span>Windows (PowerShell — no admin needed)</span><div class="copy-row"><input type="text" readonly value="${escape(winCmd)}"><button type="button" data-action="copy-text" data-copy="${escape(winCmd)}">Copy</button></div></label>
+      <label class="field"><span>Linux (Bash — no root needed)</span><div class="copy-row"><input type="text" readonly value="${escape(linCmd)}"><button type="button" data-action="copy-text" data-copy="${escape(linCmd)}">Copy</button></div></label>
+      <p class="muted">Prefer a file? Copy token <code>${escape(createdKey.token)}</code> and run <a href="https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/SpurgeonWorker.bat" download>SpurgeonWorker.bat</a>.</p>
+    </div>` : '';
+    const keyList = info.keys.length ? `<div class="volunteer-keys"><h3>Your active machines</h3>${info.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong><small class="muted">${k.sermons_done} ${k.sermons_done === 1 ? 'sermon' : 'sermons'} rendered · Created ${dateString(k.created_at)}${k.last_seen_at ? ` · Last active ${dateString(k.last_seen_at)}` : ''}</small></div><button type="button" class="quiet" data-action="revoke-volunteer" data-id="${k.id}">Revoke</button></div>`).join('')}</div>` : '';
+    accountBody.innerHTML = `<div class="stack">
+      <div><h2 id="account-title">Volunteer your machine</h2><p class="muted">Signed in as <strong>${escape(info.email)}</strong> · <strong>${info.sermonsDone.toLocaleString()}</strong> ${info.sermonsDone === 1 ? 'sermon' : 'sermons'} contributed</p></div>
+      <p>Run our lightweight worker on Windows or Linux (6+ GiB NVIDIA GPU or 10+ GiB RAM). It works in the background at low priority and uploads finished sermons straight to the library.</p>
+      ${keyBox}
+      <form id="volunteer-form" class="volunteer-form"><label class="field"><span>Machine name</span><input name="label" maxlength="64" placeholder="e.g. Home PC or Gaming GPU" required></label><button type="submit" class="primary">Generate volunteer key</button></form>
+      ${keyList}
+    </div>`;
+    document.querySelector('#volunteer-form')?.addEventListener('submit', async event => {
+      event.preventDefault();
+      const label = new FormData(event.target).get('label');
+      const created = await request('/api/volunteer/token', { label });
+      await renderVolunteer(created);
+    });
+  } catch (error) {
+    accountBody.innerHTML = `<h2 id="account-title">Volunteer your machine</h2><p class="message">${escape(error.message || 'Unable to load volunteer status.')}</p>`;
+  }
 }
 
 function showAccountDeletion() {
@@ -886,6 +925,15 @@ document.addEventListener('click', async event => {
       drawResults(location.hash === '#timeline');
       document.querySelector('#browse')?.scrollIntoView({ behavior: 'smooth' });
     } else if (action === 'account') renderAccount();
+    else if (action === 'volunteer') await renderVolunteer();
+    else if (action === 'copy-text') {
+      await navigator.clipboard.writeText(target.dataset.copy || '');
+      notify('Copied to clipboard');
+    } else if (action === 'revoke-volunteer') {
+      await request('/api/volunteer/revoke', { id: Number(id) });
+      notify('Volunteer key revoked');
+      await renderVolunteer();
+    }
     else if (action === 'sync') { await synchronize(); renderAccount(); }
     else if (action === 'export-activity') await exportActivity();
     else if (action === 'delete-account') showAccountDeletion();

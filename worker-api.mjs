@@ -18,6 +18,10 @@ function digest(value) {
   return createHash('sha256').update(value).digest();
 }
 
+function digestHex(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
 function fileSha256(path) {
   return new Promise((resolve, reject) => {
     const hasher = createHash('sha256');
@@ -43,17 +47,26 @@ async function readJsonBody(request, limit) {
   }
 }
 
-export function createWorkerApi({ root, narrationWork, token }) {
+export function createWorkerApi({ root, narrationWork, token, db = null }) {
   const expectedDigest = token ? digest(token) : null;
   const heartbeats = new Map();
+  const findVolunteer = db?.prepare('SELECT id, account, label, sermons_done FROM volunteer_token WHERE token_hash = ? AND revoked = 0');
+  const touchVolunteer = db?.prepare('UPDATE volunteer_token SET last_seen_at = ? WHERE id = ?');
+  const creditVolunteer = db?.prepare('UPDATE volunteer_token SET sermons_done = sermons_done + 1, last_seen_at = ? WHERE id = ?');
 
-  function authorized(request) {
-    if (!expectedDigest) return false;
+  function authenticate(request) {
     const header = request.headers.authorization || '';
-    if (!header.startsWith('Bearer ')) return false;
+    if (!header.startsWith('Bearer ')) return null;
     const supplied = header.slice(7).trim();
-    if (!supplied) return false;
-    return timingSafeEqual(digest(supplied), expectedDigest);
+    if (!supplied) return null;
+    if (expectedDigest && timingSafeEqual(digest(supplied), expectedDigest)) {
+      return { kind: 'admin' };
+    }
+    if (findVolunteer) {
+      const row = findVolunteer.get(digestHex(supplied));
+      if (row) return { kind: 'volunteer', id: row.id, account: row.account };
+    }
+    return null;
   }
 
   function activeWorkers(now = Date.now()) {
@@ -85,7 +98,8 @@ export function createWorkerApi({ root, narrationWork, token }) {
       return json(response, 200, { token });
     }
 
-    if (!authorized(request)) return json(response, 401, { error: 'Unauthorized' });
+    const auth = authenticate(request);
+    if (!auth) return json(response, 401, { error: 'Unauthorized' });
 
     if (path === '/api/worker/reference.wav' && (request.method === 'GET' || request.method === 'HEAD')) {
       const refPath = join(narrationWork, 'narration', 'narrator-reference.wav');
@@ -129,6 +143,7 @@ export function createWorkerApi({ root, narrationWork, token }) {
         return json(response, 400, { error: 'Invalid heartbeat payload' });
       }
       heartbeats.set(worker, { slug, done: Math.min(done, total), total, updatedAt: Date.now() });
+      if (auth.kind === 'volunteer') touchVolunteer?.run(Date.now(), auth.id);
       return json(response, 200, { ok: true });
     }
 
@@ -137,6 +152,10 @@ export function createWorkerApi({ root, narrationWork, token }) {
       const [, slug, ext] = audioMatch;
       const audioDir = join(root, 'audio');
       await mkdir(audioDir, { recursive: true });
+      const existingMeta = await stat(join(audioDir, `${slug}.json`)).catch(() => null);
+      if (existingMeta?.isFile()) {
+        return json(response, 409, { error: 'Sermon audio is already published' });
+      }
 
       if (ext === 'mp3') {
         const expected = String(request.headers['x-audio-sha256'] || '').trim().toLowerCase();
@@ -199,6 +218,7 @@ export function createWorkerApi({ root, narrationWork, token }) {
       const tempMeta = join(audioDir, `${slug}.json.upload-${randomBytes(6).toString('hex')}.tmp`);
       await writeFile(tempMeta, JSON.stringify(record, null, 2), 'utf8');
       await rename(tempMeta, join(audioDir, `${slug}.json`));
+      if (auth.kind === 'volunteer') creditVolunteer?.run(Date.now(), auth.id);
       for (const [worker, entry] of heartbeats) {
         if (entry.slug === slug) heartbeats.delete(worker);
       }
