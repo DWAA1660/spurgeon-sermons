@@ -268,12 +268,15 @@ def narration_segments(sermon):
             for n, part in enumerate(split_text(spoken_text(block["text"])))]
 
 
+def token_budget(text):
+    return max(160, min(550, 9 * len(text.split()) + 80))
+
+
 def synthesize(narrator, prompt, text, seed=None):
-    options = {"do_sample": seed is not None}
+    options = {"do_sample": seed is not None, "max_new_tokens": token_budget(text)}
     if seed is not None:
         torch.manual_seed(seed)
-        token_budget = max(160, min(530, 9 * len(text.split()) + 65))
-        options.update(temperature=0.65, top_p=0.9, top_k=40, max_new_tokens=token_budget)
+        options.update(temperature=0.65, top_p=0.9, top_k=40)
     waves, rate = narrator.generate_voice_clone(text=text, language="English", voice_clone_prompt=prompt, **options)
     samples = np.asarray(waves[0], dtype=np.float32).reshape(-1)
     if not len(samples) or not np.isfinite(samples).all() or rate != 24000:
@@ -284,7 +287,8 @@ def synthesize(narrator, prompt, text, seed=None):
 def synthesize_batch(narrator, prompt, lines):
     if len(lines) == 1:
         return [synthesize(narrator, prompt, lines[0])]
-    waves, rate = narrator.generate_voice_clone(text=lines, language="English", voice_clone_prompt=prompt, do_sample=False)
+    budget = max(token_budget(line) for line in lines)
+    waves, rate = narrator.generate_voice_clone(text=lines, language="English", voice_clone_prompt=prompt, do_sample=False, max_new_tokens=budget)
     if rate != 24000 or len(waves) != len(lines):
         raise ValueError("The model returned an invalid batch")
     clips = [np.asarray(wave, dtype=np.float32).reshape(-1) for wave in waves]
