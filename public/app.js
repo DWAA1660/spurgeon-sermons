@@ -525,7 +525,7 @@ async function render() {
   reading = null;
   const [, directId] = /^\/sermon\/([a-z0-9-]+)\/?$/.exec(location.pathname) || [];
   const [raw, id, anchor] = (location.hash.slice(1) || (directId ? `sermon/${directId}` : 'library')).split('/');
-  const page = ['timeline', 'saved', 'downloads', 'sermon'].includes(raw) ? raw : 'library';
+  const page = ['timeline', 'saved', 'downloads', 'sermon', 'admin'].includes(raw) ? raw : 'library';
   document.querySelectorAll('nav a').forEach(node => node.dataset.nav === page ? node.setAttribute('aria-current','page') : node.removeAttribute('aria-current'));
   if (raw !== 'browse') {
     history.scrollRestoration = 'manual';
@@ -534,6 +534,9 @@ async function render() {
   if (page === 'sermon') {
     if (byId.has(id)) document.title = `${byId.get(id).title} · Spurgeon's Sermons`;
     await openSermon(id, anchor, current);
+  } else if (page === 'admin') {
+    document.title = "Admin · Spurgeon's Sermons";
+    await renderAdminPage(current);
   } else if (page === 'saved' || page === 'downloads') await renderCollection(page, current);
   else renderLibrary(page === 'timeline');
 }
@@ -770,7 +773,7 @@ async function renderVolunteer(createdKey = null) {
     </div>` : '';
     const keyList = info.keys.length ? `<div class="volunteer-keys"><h3>Your linked machines</h3>${info.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong><small class="muted">${k.sermons_done} ${k.sermons_done === 1 ? 'sermon' : 'sermons'} rendered · Created ${dateString(k.created_at)}${k.last_seen_at ? ` · Last active ${dateString(k.last_seen_at)}` : ''}</small></div><button type="button" class="quiet" data-action="revoke-volunteer" data-id="${k.id}">Revoke</button></div>`).join('')}</div>` : '';
     accountBody.innerHTML = `<div class="stack">
-      <div><h2 id="account-title">Volunteer your machine</h2><p class="muted">Signed in as <strong>${escape(info.email)}</strong> · <strong>${info.sermonsDone.toLocaleString()}</strong> ${info.sermonsDone === 1 ? 'sermon' : 'sermons'} contributed</p></div>
+      <div><h2 id="account-title">Volunteer your machine</h2><p class="muted">Signed in as <strong>${escape(info.email)}</strong> · <strong>${info.sermonsDone.toLocaleString()}</strong> ${info.sermonsDone === 1 ? 'sermon' : 'sermons'} contributed${(info.paidSermons || info.unpaidSermons) ? ` · <strong>${(info.paidSermons || 0).toLocaleString()}</strong> paid · <strong>${(info.unpaidSermons || 0).toLocaleString()}</strong> unpaid` : ''}</p></div>
       ${keyBox}
       <div class="volunteer-section">
         <h3>Option 1: Google Colab (Easiest — Free or Pro GPU)</h3>
@@ -910,31 +913,79 @@ function buildLinkedColabNotebook(token, label, ownerEmail = email) {
   }, null, 2);
 }
 
-async function renderAdmin() {
-  accountBody.innerHTML = `<h2 id="account-title">Admin panel</h2><p class="muted">Loading fleet and contributor stats…</p>`;
-  dialog.showModal();
+async function renderAdminPage(current = renderId) {
+  if (dialog.open) dialog.close();
+  main.innerHTML = `<div class="stack"><div class="heading"><h1>Admin panel</h1><a class="button quiet" href="#library">← Library</a></div><p class="message">Loading fleet and contributor stats…</p></div>`;
   try {
     const data = await request('/api/admin/overview');
+    if (current !== renderId) return;
     const s = data.summary;
-    const stats = `<div class="admin-stats">
+    const stats = `<section class="admin-stats admin-stats-page">
       <div class="admin-stat"><strong>${s.totalVolunteerSermons.toLocaleString()}</strong><span>Volunteer sermons</span></div>
+      <div class="admin-stat"><strong>${s.totalPaidSermons.toLocaleString()}</strong><span>Already paid</span></div>
+      <div class="admin-stat${s.totalUnpaidSermons > 0 ? ' admin-stat-owed' : ''}"><strong>${s.totalUnpaidSermons.toLocaleString()}</strong><span>Unpaid / owed</span></div>
       <div class="admin-stat"><strong>${s.totalVolunteers.toLocaleString()}</strong><span>Contributors</span></div>
-      <div class="admin-stat"><strong>${s.totalActiveKeys.toLocaleString()}</strong><span>Active keys</span></div>
       <div class="admin-stat"><strong>${data.activeWorkers.length.toLocaleString()}</strong><span>Live workers</span></div>
       <div class="admin-stat"><strong>${s.totalAccounts.toLocaleString()}</strong><span>Total accounts</span></div>
-    </div>`;
-    const activeHtml = data.activeWorkers.length ? `<div class="volunteer-keys"><h3>Live workers right now</h3>${data.activeWorkers.map(w => `<div class="volunteer-key-row"><div><strong>${escape(w.worker)}</strong>${w.account ? ` <small class="muted">(${escape(w.account)})</small>` : ''}<small class="muted">${escape(w.slug)} · ${w.done} / ${w.total} segments</small></div></div>`).join('')}</div>` : '';
-    const leadersHtml = data.leaderboard.length ? `<div class="volunteer-keys"><h3>Top contributors</h3>${data.leaderboard.map((row, idx) => `<div class="volunteer-key-row"><div><strong>#${idx + 1} ${escape(row.email)}</strong><small class="muted">${row.activeKeys} active ${row.activeKeys === 1 ? 'key' : 'keys'}${row.lastSeenAt ? ` · Last active ${dateString(row.lastSeenAt)}` : ''}</small></div><strong>${row.sermonsDone.toLocaleString()} sermons</strong></div>`).join('')}</div>` : '<p class="muted">No volunteer contributions yet.</p>';
-    const keysHtml = data.keys.length ? `<div class="volunteer-keys"><h3>All volunteer machines</h3>${data.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong> <small class="muted">(${escape(k.email)})</small><small class="muted">${k.sermonsDone} sermons · Created ${dateString(k.createdAt)}${k.lastSeenAt ? ` · Last active ${dateString(k.lastSeenAt)}` : ''}${k.revoked ? ' · Revoked' : ''}</small></div>${k.revoked ? '<small class="muted">Revoked</small>' : `<button type="button" class="quiet" data-action="admin-revoke" data-id="${k.id}">Revoke</button>`}</div>`).join('')}</div>` : '';
-    accountBody.innerHTML = `<div class="stack">
-      <div class="narration-heading"><h2 id="account-title">Admin panel</h2><button type="button" class="quiet" data-action="admin">Refresh</button></div>
+    </section>`;
+
+    const leadersHtml = data.leaderboard.length
+      ? `<section class="panel"><div class="narration-heading"><h2>Contributors &amp; payouts</h2><small class="muted">Total progress is never reset when recording payouts.</small></div>
+        <div class="admin-table-list">${data.leaderboard.map((row, idx) => `<div class="admin-contributor-row">
+          <div class="admin-contributor-info">
+            <div class="admin-contributor-head"><strong>#${idx + 1} ${escape(row.email)}</strong>${row.unpaidSermons > 0 ? `<span class="badge-owed">${row.unpaidSermons.toLocaleString()} unpaid</span>` : '<span class="badge-paid">All paid</span>'}</div>
+            <small class="muted">Total done: <strong>${row.sermonsDone.toLocaleString()}</strong> · Paid: <strong>${row.paidSermons.toLocaleString()}</strong> · ${row.activeKeys} active ${row.activeKeys === 1 ? 'key' : 'keys'}${row.lastSeenAt ? ` · Last active ${dateString(row.lastSeenAt)}` : ''}</small>
+          </div>
+          <div class="admin-payout-controls">
+            ${row.unpaidSermons > 0 ? `<button type="button" class="primary" data-action="admin-payout-all" data-id="${row.id}">Mark all paid (+${row.unpaidSermons})</button>` : ''}
+            <form class="admin-payout-form" data-account-id="${row.id}">
+              <input type="number" name="amount" min="1" max="100000" value="${row.unpaidSermons > 0 ? row.unpaidSermons : 1}" aria-label="Sermons paid for ${escape(row.email)}">
+              <button type="submit" name="mode" value="add">+ Add paid</button>
+              <button type="submit" name="mode" value="set" class="quiet">Set total paid</button>
+            </form>
+          </div>
+        </div>`).join('')}</div></section>`
+      : `<section class="panel"><h2>Contributors &amp; payouts</h2><p class="muted">No volunteer accounts yet.</p></section>`;
+
+    const activeHtml = `<section class="panel"><div class="narration-heading"><h2>Live workers right now (${data.activeWorkers.length})</h2></div>
+      ${data.activeWorkers.length
+        ? `<div class="narration-workers">${data.activeWorkers.map(w => {
+            const pct = w.total ? Math.round((w.done / w.total) * 100) : 0;
+            return `<div class="narration-worker">
+              <div class="narration-worker-row"><strong>${escape(w.worker)}${w.account ? ` <span class="muted">(${escape(w.account)})</span>` : ''}</strong><span>${escape(w.slug)} · ${w.done} / ${w.total} segments (${pct}%)</span></div>
+              <progress max="${w.total}" value="${w.done}"></progress>
+            </div>`;
+          }).join('')}</div>`
+        : '<p class="muted">No live workers reporting heartbeats right now.</p>'}</section>`;
+
+    const keysHtml = `<section class="panel"><h2>All volunteer machines (${data.keys.length})</h2>
+      ${data.keys.length
+        ? `<div class="volunteer-keys">${data.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong> <small class="muted">(${escape(k.email)})</small><small class="muted">${k.sermonsDone.toLocaleString()} sermons · Created ${dateString(k.createdAt)}${k.lastSeenAt ? ` · Last active ${dateString(k.lastSeenAt)}` : ''}${k.revoked ? ' · Revoked' : ''}</small></div>${k.revoked ? '<small class="muted">Revoked</small>' : `<button type="button" class="quiet" data-action="admin-revoke" data-id="${k.id}">Revoke</button>`}</div>`).join('')}</div>`
+        : '<p class="muted">No volunteer machines registered yet.</p>'}</section>`;
+
+    main.innerHTML = `<div class="stack">
+      <div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Admin panel</h1></div><div class="actions"><button type="button" data-action="admin-refresh">Refresh</button></div></div>
       ${stats}
-      ${activeHtml}
       ${leadersHtml}
+      ${activeHtml}
       ${keysHtml}
     </div>`;
+
+    main.querySelectorAll('.admin-payout-form').forEach(form => {
+      form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const accountId = Number(form.dataset.accountId);
+        const mode = event.submitter?.value || 'add';
+        const amount = Number(new FormData(form).get('amount'));
+        if (!Number.isSafeInteger(amount) || amount < 0) return;
+        await request('/api/admin/payout', { accountId, mode, amount });
+        notify(mode === 'set' ? `Set paid sermons to ${amount}` : `Added ${amount} paid sermons`);
+        await renderAdminPage(renderId);
+      });
+    });
   } catch (error) {
-    accountBody.innerHTML = `<h2 id="account-title">Admin panel</h2><p class="message">${escape(error.message || 'Admin access required.')}</p>`;
+    if (current !== renderId) return;
+    main.innerHTML = `<div class="stack"><div class="heading"><h1>Admin panel</h1><a class="button quiet" href="#library">← Library</a></div><p class="message">${escape(error.message || 'Admin access required.')}</p></div>`;
   }
 }
 
@@ -1083,11 +1134,19 @@ document.addEventListener('click', async event => {
       document.querySelector('#browse')?.scrollIntoView({ behavior: 'smooth' });
     } else if (action === 'account') renderAccount();
     else if (action === 'volunteer') await renderVolunteer();
-    else if (action === 'admin') await renderAdmin();
-    else if (action === 'admin-revoke') {
+    else if (action === 'admin') {
+      if (dialog.open) dialog.close();
+      if (location.hash === '#admin') await renderAdminPage(renderId);
+      else location.hash = '#admin';
+    } else if (action === 'admin-refresh') await renderAdminPage(renderId);
+    else if (action === 'admin-payout-all') {
+      await request('/api/admin/payout', { accountId: Number(id), mode: 'mark-all-paid' });
+      notify('Marked all unpaid sermons as paid');
+      await renderAdminPage(renderId);
+    } else if (action === 'admin-revoke') {
       await request('/api/admin/revoke', { id: Number(id) });
       notify('Volunteer key revoked');
-      await renderAdmin();
+      await renderAdminPage(renderId);
     }
     else if (action === 'copy-text') {
       await navigator.clipboard.writeText(button.dataset.copy || '');

@@ -719,6 +719,73 @@ textarea {
   font-size: 0.78rem;
   color: var(--muted);
 }
+.admin-stats-page {
+  grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+}
+.admin-stat-owed {
+  border-color: var(--accent);
+}
+.admin-stat-owed strong {
+  color: var(--accent);
+}
+.admin-table-list {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+.admin-contributor-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.admin-contributor-info {
+  min-width: 220px;
+  flex: 1;
+}
+.admin-contributor-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.badge-owed {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background: var(--accent);
+  color: #fff;
+}
+.badge-paid {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  color: var(--muted);
+}
+.admin-payout-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.admin-payout-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.admin-payout-form input {
+  width: 78px;
+  padding: 6px 8px;
+}
 button.card {
   text-align: left;
 }

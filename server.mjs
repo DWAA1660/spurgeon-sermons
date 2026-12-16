@@ -37,6 +37,7 @@ db.exec(`PRAGMA journal_mode = WAL;
   CREATE TABLE IF NOT EXISTS activity (account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, key TEXT NOT NULL, version TEXT NOT NULL, changed INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY(account,key));
   CREATE TABLE IF NOT EXISTS applied (account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, version TEXT NOT NULL, PRIMARY KEY(account,version));
   CREATE TABLE IF NOT EXISTS volunteer_token (id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, token_hash TEXT UNIQUE NOT NULL, label TEXT NOT NULL, sermons_done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0);`);
+try { db.exec('ALTER TABLE account ADD COLUMN paid_sermons INTEGER NOT NULL DEFAULT 0'); } catch {}
 const workerApi = createWorkerApi({ root, narrationWork, token: process.env.SPURGEON_WORKER_TOKEN || '', db });
 const findAccount = db.prepare('SELECT * FROM account WHERE email = ?');
 const findSession = db.prepare('SELECT account.id, account.email FROM session JOIN account ON account.id = session.account WHERE token = ? AND expires > ?');
@@ -134,15 +135,19 @@ async function accountApi(request, response, path) {
     if (!account) return json(response, 401, { error: 'Sign in required' });
     if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
     const leaderboard = db.prepare(`
-      SELECT account.id, account.email,
+      SELECT account.id, account.email, account.paid_sermons AS paidSermons,
         COALESCE(SUM(volunteer_token.sermons_done), 0) AS sermonsDone,
         SUM(CASE WHEN volunteer_token.revoked = 0 THEN 1 ELSE 0 END) AS activeKeys,
         MAX(volunteer_token.last_seen_at) AS lastSeenAt
       FROM account
-      JOIN volunteer_token ON volunteer_token.account = account.id
-      GROUP BY account.id, account.email
+      LEFT JOIN volunteer_token ON volunteer_token.account = account.id
+      GROUP BY account.id, account.email, account.paid_sermons
+      HAVING COUNT(volunteer_token.id) > 0 OR account.paid_sermons > 0
       ORDER BY sermonsDone DESC, lastSeenAt DESC
-    `).all();
+    `).all().map(row => ({
+      ...row,
+      unpaidSermons: Math.max(0, row.sermonsDone - row.paidSermons),
+    }));
     const keys = db.prepare(`
       SELECT volunteer_token.id, account.email, volunteer_token.label, volunteer_token.sermons_done AS sermonsDone,
         volunteer_token.created_at AS createdAt, volunteer_token.last_seen_at AS lastSeenAt, volunteer_token.revoked
@@ -152,9 +157,11 @@ async function accountApi(request, response, path) {
     `).all();
     const totalAccounts = db.prepare('SELECT COUNT(*) AS count FROM account').get().count;
     const totalVolunteerSermons = leaderboard.reduce((sum, row) => sum + row.sermonsDone, 0);
+    const totalPaidSermons = leaderboard.reduce((sum, row) => sum + row.paidSermons, 0);
+    const totalUnpaidSermons = leaderboard.reduce((sum, row) => sum + row.unpaidSermons, 0);
     const totalActiveKeys = keys.filter(k => !k.revoked).length;
     return json(response, 200, {
-      summary: { totalAccounts, totalVolunteers: leaderboard.length, totalVolunteerSermons, totalActiveKeys },
+      summary: { totalAccounts, totalVolunteers: leaderboard.length, totalVolunteerSermons, totalPaidSermons, totalUnpaidSermons, totalActiveKeys },
       activeWorkers: workerApi.activeWorkers(),
       leaderboard,
       keys,
@@ -164,7 +171,10 @@ async function accountApi(request, response, path) {
     if (!account) return json(response, 401, { error: 'Sign in to volunteer your machine' });
     const keys = db.prepare('SELECT id, label, sermons_done, created_at, last_seen_at FROM volunteer_token WHERE account = ? AND revoked = 0 ORDER BY created_at DESC').all(account.id);
     const totalRow = db.prepare('SELECT COALESCE(SUM(sermons_done), 0) AS total FROM volunteer_token WHERE account = ?').get(account.id);
-    return json(response, 200, { email: account.email, sermonsDone: totalRow?.total || 0, keys });
+    const acctRow = db.prepare('SELECT paid_sermons FROM account WHERE id = ?').get(account.id);
+    const sermonsDone = totalRow?.total || 0;
+    const paidSermons = acctRow?.paid_sermons || 0;
+    return json(response, 200, { email: account.email, sermonsDone, paidSermons, unpaidSermons: Math.max(0, sermonsDone - paidSermons), keys });
   }
   if (request.method !== 'POST') return json(response, 405, { error: 'Method unavailable' });
   if (request.headers['sec-fetch-site'] === 'cross-site' && !nativeOrigins.has(request.headers.origin)) return json(response, 403, { error: 'Origin unavailable' });
@@ -193,6 +203,33 @@ async function accountApi(request, response, path) {
     if (!Number.isSafeInteger(keyId) || keyId < 1) return json(response, 400, { error: 'Invalid key id' });
     db.prepare('UPDATE volunteer_token SET revoked = 1 WHERE id = ?').run(keyId);
     return json(response, 200, { ok: true });
+  }
+  if (path === '/api/admin/payout') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const input = await body(request);
+    const accountId = Number(input?.accountId);
+    const mode = String(input?.mode || 'add');
+    if (!Number.isSafeInteger(accountId) || accountId < 1) return json(response, 400, { error: 'Invalid account id' });
+    const target = db.prepare('SELECT id, paid_sermons FROM account WHERE id = ?').get(accountId);
+    if (!target) return json(response, 404, { error: 'Account not found' });
+    let nextPaid = target.paid_sermons;
+    if (mode === 'mark-all-paid') {
+      const doneRow = db.prepare('SELECT COALESCE(SUM(sermons_done), 0) AS total FROM volunteer_token WHERE account = ?').get(accountId);
+      nextPaid = Math.max(target.paid_sermons, doneRow?.total || 0);
+    } else if (mode === 'add') {
+      const delta = Number(input?.amount);
+      if (!Number.isSafeInteger(delta) || delta < -100000 || delta > 100000) return json(response, 400, { error: 'Invalid amount' });
+      nextPaid = Math.max(0, target.paid_sermons + delta);
+    } else if (mode === 'set') {
+      const value = Number(input?.amount);
+      if (!Number.isSafeInteger(value) || value < 0 || value > 100000) return json(response, 400, { error: 'Invalid amount' });
+      nextPaid = value;
+    } else {
+      return json(response, 400, { error: 'Invalid payout mode' });
+    }
+    db.prepare('UPDATE account SET paid_sermons = ? WHERE id = ?').run(nextPaid, accountId);
+    return json(response, 200, { ok: true, accountId, paidSermons: nextPaid });
   }
   if (path === '/api/logout') {
     if (token) db.prepare('DELETE FROM session WHERE token = ?').run(token);
