@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Standalone Spurgeon's Sermons Qwen narration worker for Windows (no admin required).
   One-liner:
