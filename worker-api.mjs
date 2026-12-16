@@ -70,6 +70,21 @@ export function createWorkerApi({ root, narrationWork, token }) {
 
   async function handle(request, response, path) {
     if (!expectedDigest) return json(response, 503, { error: 'Worker API is not configured' });
+
+    if (path === '/api/worker/enroll' && request.method === 'POST') {
+      const input = await readJsonBody(request, 4096);
+      const nonce = typeof input?.nonce === 'string' ? input.nonce.trim() : '';
+      if (!/^[a-f0-9]{32,64}$/.test(nonce)) return json(response, 401, { error: 'Invalid enrollment code' });
+      const noncePath = join(narrationWork, `enroll-${nonce}`);
+      const info = await stat(noncePath).catch(() => null);
+      if (!info?.isFile() || Date.now() - info.mtimeMs > 15 * 60 * 1000) {
+        if (info?.isFile()) await unlink(noncePath).catch(() => {});
+        return json(response, 401, { error: 'Enrollment code expired or invalid' });
+      }
+      await unlink(noncePath);
+      return json(response, 200, { token });
+    }
+
     if (!authorized(request)) return json(response, 401, { error: 'Unauthorized' });
 
     if (path === '/api/worker/reference.wav' && (request.method === 'GET' || request.method === 'HEAD')) {

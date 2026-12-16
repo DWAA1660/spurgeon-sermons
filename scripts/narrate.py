@@ -60,16 +60,22 @@ def arguments():
     parser.add_argument("--stream-drafts", action="store_true", help="Make each finished draft playable automatically")
     parser.add_argument("--server", help="Remote Spurgeon server URL (e.g. https://spurgeon.faithcentral.app)")
     parser.add_argument("--token", help="Worker Bearer token (or set SPURGEON_WORKER_TOKEN)")
+    parser.add_argument("--env-file", type=Path, help="Read SPURGEON_WORKER_TOKEN from a local KEY=VALUE file")
     parser.add_argument("--worker-name", default=socket.gethostname(), help="Worker label reported to --server")
     parser.add_argument("--cpu-threads", type=int, help="Maximum PyTorch CPU threads when running on CPU")
     parser.add_argument("--segments", type=int, nargs="+", help="One-based segment numbers to repair")
     parser.add_argument("--take", type=int, default=1, help="Choose an alternate deterministic repair take")
     args = parser.parse_args()
+    if args.env_file and args.env_file.is_file():
+        for line in args.env_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("SPURGEON_WORKER_TOKEN="):
+                os.environ.setdefault("SPURGEON_WORKER_TOKEN", line.split("=", 1)[1].strip())
     if args.server:
         args.server = args.server.rstrip("/")
         args.token = args.token or os.environ.get("SPURGEON_WORKER_TOKEN", "").strip()
         if not args.token and not args.dry_run:
-            parser.error("--server requires --token or SPURGEON_WORKER_TOKEN")
+            parser.error("--server requires --token, --env-file, or SPURGEON_WORKER_TOKEN")
     if args.cpu_threads is not None and args.cpu_threads < 1:
         parser.error("--cpu-threads must be positive")
     if args.repair and (not args.segments or args.take < 1):
