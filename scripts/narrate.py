@@ -123,6 +123,7 @@ class RemoteHub:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.worker_name = worker_name
+        self.instance_id = f"{worker_name}-{os.urandom(3).hex()}"
 
     def _headers(self, extra=None):
         headers = {"User-Agent": "spurgeon-narrate-worker/1.0"}
@@ -186,12 +187,22 @@ class RemoteHub:
         _, _, payload = self._request("GET", "/api/worker/completed", timeout=60)
         data = json.loads(payload.decode("utf-8"))
         done = set(data.get("completed", []))
-        busy = {w["slug"] for w in data.get("workers", []) if w.get("worker") != self.worker_name and w.get("slug")}
+        busy = {
+            w["slug"]
+            for w in data.get("workers", [])
+            if w.get("slug") and (w.get("instance") or w.get("worker")) != self.instance_id
+        }
         return done | busy
 
     def heartbeat(self, slug, done, total):
         try:
-            body = json.dumps({"worker": self.worker_name, "slug": slug, "done": done, "total": total}).encode("utf-8")
+            body = json.dumps({
+                "worker": self.worker_name,
+                "instance": self.instance_id,
+                "slug": slug,
+                "done": done,
+                "total": total,
+            }).encode("utf-8")
             self._request("POST", "/api/worker/heartbeat", data=body, headers={"Content-Type": "application/json"}, timeout=15, retries=1)
         except Exception:
             pass

@@ -71,12 +71,12 @@ export function createWorkerApi({ root, narrationWork, token, db = null }) {
 
   function activeWorkers(now = Date.now()) {
     const list = [];
-    for (const [worker, entry] of heartbeats) {
+    for (const [key, entry] of heartbeats) {
       if (now - entry.updatedAt > HEARTBEAT_TTL_MS) {
-        heartbeats.delete(worker);
+        heartbeats.delete(key);
         continue;
       }
-      list.push({ worker, ...entry });
+      list.push({ instance: key, ...entry });
     }
     return list.sort((a, b) => b.updatedAt - a.updatedAt);
   }
@@ -136,13 +136,15 @@ export function createWorkerApi({ root, narrationWork, token, db = null }) {
     if (path === '/api/worker/heartbeat' && request.method === 'POST') {
       const input = await readJsonBody(request, 16384);
       const worker = typeof input?.worker === 'string' ? input.worker.trim().slice(0, 64) : '';
+      const rawInstance = typeof input?.instance === 'string' ? input.instance.trim().slice(0, 80) : '';
       const slug = typeof input?.slug === 'string' ? input.slug.trim() : '';
       const done = Number(input?.done);
       const total = Number(input?.total);
       if (!worker || !slugPattern.test(slug) || !Number.isSafeInteger(done) || done < 0 || !Number.isSafeInteger(total) || total < 1) {
         return json(response, 400, { error: 'Invalid heartbeat payload' });
       }
-      heartbeats.set(worker, { slug, done: Math.min(done, total), total, updatedAt: Date.now() });
+      const key = rawInstance || (auth.kind === 'volunteer' ? `${worker}#v${auth.id}` : worker);
+      heartbeats.set(key, { worker, slug, done: Math.min(done, total), total, updatedAt: Date.now() });
       if (auth.kind === 'volunteer') touchVolunteer?.run(Date.now(), auth.id);
       return json(response, 200, { ok: true });
     }

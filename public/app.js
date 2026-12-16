@@ -787,7 +787,9 @@ async function renderVolunteer(createdKey = null) {
 }
 
 function buildLinkedColabNotebook(token, label) {
-  const safeLabel = (label || 'COLAB').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'COLAB';
+  const suffix = (token || '').slice(-4);
+  const baseLabel = (label || 'COLAB').replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 26) || 'COLAB';
+  const safeLabel = suffix ? `${baseLabel}-${suffix}` : baseLabel;
   return JSON.stringify({
     nbformat: 4,
     nbformat_minor: 0,
