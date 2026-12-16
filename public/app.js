@@ -20,6 +20,7 @@ let byId = new Map();
 let audioComplete = new Set();
 let audioPreviews = new Set();
 let email = localStorage.getItem('spurgeon-profile') || null;
+let isAdmin = false;
 let needsSignIn = false;
 let deletingAccount = false;
 let personal = { entries: {}, pending: [] };
@@ -264,7 +265,7 @@ function durationLabel(seconds) {
 
 function narrationPanel() {
   return `<section class="panel narration-progress" id="narration-progress" aria-labelledby="narration-heading">
-    <div class="narration-heading"><h2 id="narration-heading">Narration progress</h2><div class="narration-heading-actions"><strong id="narration-count" role="status">Checking the queue…</strong><button type="button" class="quiet" data-action="volunteer">Volunteer your machine →</button></div></div>
+    <div class="narration-heading"><h2 id="narration-heading">Narration progress</h2><div class="narration-heading-actions"><strong id="narration-count" role="status">Checking the queue…</strong><button type="button" class="quiet" data-action="volunteer">Volunteer your machine →</button>${isAdmin && !needsSignIn ? '<button type="button" class="quiet" data-action="admin">Admin panel</button>' : ''}</div></div>
     <progress id="narration-total-bar" aria-label="Sermons with completed audio" hidden></progress>
     <p id="narration-current" class="muted"></p>
     <progress id="narration-current-bar" aria-label="Segments finished for the current sermon" hidden></progress>
@@ -702,7 +703,7 @@ function renderAccount() {
     dialog.showModal();
     return;
   }
-  const actionButtons = `<div class="actions"><button data-action="volunteer" class="primary">Volunteer your machine</button><button data-action="sync">Sync now</button><button data-action="logout">Sign out</button><button data-action="export-activity">Export my library</button><button class="quiet" data-action="delete-account">Delete account</button></div>`;
+  const actionButtons = `<div class="actions"><button data-action="volunteer" class="primary">Volunteer your machine</button>${isAdmin ? '<button data-action="admin">Admin panel</button>' : ''}<button data-action="sync">Sync now</button><button data-action="logout">Sign out</button><button data-action="export-activity">Export my library</button><button class="quiet" data-action="delete-account">Delete account</button></div>`;
   const signIn = `<h2 id="account-title">Sync your library</h2><p class="muted">${needsSignIn ? 'Sign in again to send the changes saved on this device.' : 'Sign in to sync progress, favorites, and private notes.'}</p><form id="signin" class="stack"><label class="field"><span>Email</span><input name="email" type="email" required autocomplete="email" value="${escape(email)}"></label><label class="field"><span>Password</span><input name="password" type="password" minlength="10" maxlength="128" required autocomplete="current-password"></label><label><input name="merge" type="checkbox" checked> Include guest activity from this device</label><div class="actions"><button class="primary" name="action" value="login">Sign in</button><button name="action" value="signup">Create account</button><button type="button" class="quiet" data-action="export-activity">Export my library</button></div><p id="account-error" role="status"></p></form>`;
   accountBody.innerHTML = email && !needsSignIn ? `<h2 id="account-title">Your account</h2><p>${escape(email)}</p><p class="muted">${personal.pending.length ? `${personal.pending.length} changes waiting to sync.` : 'Your notes, favorites, and progress sync on this server.'}</p>${actionButtons}` : signIn;
   const form = document.querySelector('#signin');
@@ -720,6 +721,7 @@ function renderAccount() {
         reading = null;
         closeAudio();
         email = result.email;
+        isAdmin = Boolean(result.isAdmin);
         needsSignIn = false;
         localStorage.setItem('spurgeon-profile', email);
         if (inputs.merge) await mergeGuest(email);
@@ -782,6 +784,34 @@ async function renderVolunteer(createdKey = null) {
   }
 }
 
+async function renderAdmin() {
+  accountBody.innerHTML = `<h2 id="account-title">Admin panel</h2><p class="muted">Loading fleet and contributor stats…</p>`;
+  dialog.showModal();
+  try {
+    const data = await request('/api/admin/overview');
+    const s = data.summary;
+    const stats = `<div class="admin-stats">
+      <div class="admin-stat"><strong>${s.totalVolunteerSermons.toLocaleString()}</strong><span>Volunteer sermons</span></div>
+      <div class="admin-stat"><strong>${s.totalVolunteers.toLocaleString()}</strong><span>Contributors</span></div>
+      <div class="admin-stat"><strong>${s.totalActiveKeys.toLocaleString()}</strong><span>Active keys</span></div>
+      <div class="admin-stat"><strong>${data.activeWorkers.length.toLocaleString()}</strong><span>Live workers</span></div>
+      <div class="admin-stat"><strong>${s.totalAccounts.toLocaleString()}</strong><span>Total accounts</span></div>
+    </div>`;
+    const activeHtml = data.activeWorkers.length ? `<div class="volunteer-keys"><h3>Live workers right now</h3>${data.activeWorkers.map(w => `<div class="volunteer-key-row"><div><strong>${escape(w.worker)}</strong><small class="muted">${escape(w.slug)} · ${w.done} / ${w.total} segments</small></div></div>`).join('')}</div>` : '';
+    const leadersHtml = data.leaderboard.length ? `<div class="volunteer-keys"><h3>Top contributors</h3>${data.leaderboard.map((row, idx) => `<div class="volunteer-key-row"><div><strong>#${idx + 1} ${escape(row.email)}</strong><small class="muted">${row.activeKeys} active ${row.activeKeys === 1 ? 'key' : 'keys'}${row.lastSeenAt ? ` · Last active ${dateString(row.lastSeenAt)}` : ''}</small></div><strong>${row.sermonsDone.toLocaleString()} sermons</strong></div>`).join('')}</div>` : '<p class="muted">No volunteer contributions yet.</p>';
+    const keysHtml = data.keys.length ? `<div class="volunteer-keys"><h3>All volunteer machines</h3>${data.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong> <small class="muted">(${escape(k.email)})</small><small class="muted">${k.sermonsDone} sermons · Created ${dateString(k.createdAt)}${k.lastSeenAt ? ` · Last active ${dateString(k.lastSeenAt)}` : ''}${k.revoked ? ' · Revoked' : ''}</small></div>${k.revoked ? '<small class="muted">Revoked</small>' : `<button type="button" class="quiet" data-action="admin-revoke" data-id="${k.id}">Revoke</button>`}</div>`).join('')}</div>` : '';
+    accountBody.innerHTML = `<div class="stack">
+      <div class="narration-heading"><h2 id="account-title">Admin panel</h2><button type="button" class="quiet" data-action="admin">Refresh</button></div>
+      ${stats}
+      ${activeHtml}
+      ${leadersHtml}
+      ${keysHtml}
+    </div>`;
+  } catch (error) {
+    accountBody.innerHTML = `<h2 id="account-title">Admin panel</h2><p class="message">${escape(error.message || 'Admin access required.')}</p>`;
+  }
+}
+
 function showAccountDeletion() {
   accountBody.innerHTML = `<h2 id="account-title">Delete account</h2><p>This removes the notes, favorites, and progress for ${escape(email)} from the server and this device.</p><form id="delete-account" class="stack"><label class="field"><span>Confirm password</span><input type="password" name="password" required autocomplete="current-password"></label><div class="actions"><button type="submit" class="primary">Permanently delete account</button><button type="button" data-action="account">Cancel</button></div><p id="account-error" role="status"></p></form>`;
   const form = document.querySelector('#delete-account');
@@ -797,6 +827,7 @@ function showAccountDeletion() {
       reading = null;
       closeAudio();
       email = null;
+      isAdmin = false;
       needsSignIn = false;
       localStorage.removeItem('spurgeon-profile');
       const draftPrefix = `spurgeon-draft/${owner}/`;
@@ -926,6 +957,12 @@ document.addEventListener('click', async event => {
       document.querySelector('#browse')?.scrollIntoView({ behavior: 'smooth' });
     } else if (action === 'account') renderAccount();
     else if (action === 'volunteer') await renderVolunteer();
+    else if (action === 'admin') await renderAdmin();
+    else if (action === 'admin-revoke') {
+      await request('/api/admin/revoke', { id: Number(id) });
+      notify('Volunteer key revoked');
+      await renderAdmin();
+    }
     else if (action === 'copy-text') {
       await navigator.clipboard.writeText(target.dataset.copy || '');
       notify('Copied to clipboard');
@@ -944,6 +981,7 @@ document.addEventListener('click', async event => {
       await synchronize();
       await request('/api/logout', {});
       email = null;
+      isAdmin = false;
       needsSignIn = false;
       localStorage.removeItem('spurgeon-profile');
       personal = await profile('guest');
@@ -998,10 +1036,12 @@ async function initialize() {
     }).catch(() => {});
   }
   const session = await request('/api/session').catch(() => null);
-  if (session?.email && session.email !== email) {
-    email = session.email;
+  const wasAdmin = isAdmin;
+  isAdmin = Boolean(session?.isAdmin);
+  if ((session?.email && session.email !== email) || isAdmin !== wasAdmin) {
+    email = session?.email || email;
     needsSignIn = false;
-    localStorage.setItem('spurgeon-profile', email);
+    if (email) localStorage.setItem('spurgeon-profile', email);
     personal = await profile(profileKey());
     updateAccountStatus();
     await render();

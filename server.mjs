@@ -19,6 +19,8 @@ const data = resolve(process.env.SPURGEON_DATA_DIR || defaults);
 const host = process.env.HOST || '127.0.0.1';
 const port = Number(process.env.PORT || 4175);
 const origin = process.env.SPURGEON_ORIGIN;
+const adminEmails = new Set((process.env.SPURGEON_ADMIN_EMAILS || 'dwatnip123@gmail.com').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
+const isAdminAccount = (account) => Boolean(account && adminEmails.has(account.email.toLowerCase()));
 const secure = origin?.startsWith('https://');
 const nativeOrigins = new Set(['capacitor://localhost', 'https://localhost']);
 const cookieName = secure ? '__Host-spurgeon' : 'spurgeon';
@@ -126,7 +128,38 @@ function sync(account, operations) {
 async function accountApi(request, response, path) {
   const token = sessionToken(request);
   const account = token && findSession.get(token, Date.now());
-  if (path === '/api/session' && request.method === 'GET') return json(response, 200, { email: account?.email ?? null });
+  const isAdmin = isAdminAccount(account);
+  if (path === '/api/session' && request.method === 'GET') return json(response, 200, { email: account?.email ?? null, isAdmin });
+  if (path === '/api/admin/overview' && request.method === 'GET') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const leaderboard = db.prepare(`
+      SELECT account.id, account.email,
+        COALESCE(SUM(volunteer_token.sermons_done), 0) AS sermonsDone,
+        SUM(CASE WHEN volunteer_token.revoked = 0 THEN 1 ELSE 0 END) AS activeKeys,
+        MAX(volunteer_token.last_seen_at) AS lastSeenAt
+      FROM account
+      JOIN volunteer_token ON volunteer_token.account = account.id
+      GROUP BY account.id, account.email
+      ORDER BY sermonsDone DESC, lastSeenAt DESC
+    `).all();
+    const keys = db.prepare(`
+      SELECT volunteer_token.id, account.email, volunteer_token.label, volunteer_token.sermons_done AS sermonsDone,
+        volunteer_token.created_at AS createdAt, volunteer_token.last_seen_at AS lastSeenAt, volunteer_token.revoked
+      FROM volunteer_token
+      JOIN account ON account.id = volunteer_token.account
+      ORDER BY volunteer_token.sermons_done DESC, volunteer_token.created_at DESC
+    `).all();
+    const totalAccounts = db.prepare('SELECT COUNT(*) AS count FROM account').get().count;
+    const totalVolunteerSermons = leaderboard.reduce((sum, row) => sum + row.sermonsDone, 0);
+    const totalActiveKeys = keys.filter(k => !k.revoked).length;
+    return json(response, 200, {
+      summary: { totalAccounts, totalVolunteers: leaderboard.length, totalVolunteerSermons, totalActiveKeys },
+      activeWorkers: workerApi.activeWorkers(),
+      leaderboard,
+      keys,
+    });
+  }
   if (path === '/api/volunteer/status' && request.method === 'GET') {
     if (!account) return json(response, 401, { error: 'Sign in to volunteer your machine' });
     const keys = db.prepare('SELECT id, label, sermons_done, created_at, last_seen_at FROM volunteer_token WHERE account = ? AND revoked = 0 ORDER BY created_at DESC').all(account.id);
@@ -150,6 +183,15 @@ async function accountApi(request, response, path) {
     const keyId = Number(input?.id);
     if (!Number.isSafeInteger(keyId) || keyId < 1) return json(response, 400, { error: 'Invalid key id' });
     db.prepare('UPDATE volunteer_token SET revoked = 1 WHERE id = ? AND account = ?').run(keyId, account.id);
+    return json(response, 200, { ok: true });
+  }
+  if (path === '/api/admin/revoke') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const input = await body(request);
+    const keyId = Number(input?.id);
+    if (!Number.isSafeInteger(keyId) || keyId < 1) return json(response, 400, { error: 'Invalid key id' });
+    db.prepare('UPDATE volunteer_token SET revoked = 1 WHERE id = ?').run(keyId);
     return json(response, 200, { ok: true });
   }
   if (path === '/api/logout') {
@@ -201,7 +243,7 @@ async function accountApi(request, response, path) {
   db.prepare('DELETE FROM session WHERE expires <= ?').run(now);
   const next = randomBytes(32).toString('hex');
   db.prepare('INSERT INTO session VALUES (?,?,?)').run(hash(next), id, now + ttl * 1000);
-  return json(response, 200, { email }, { 'Set-Cookie': sessionCookie(next, ttl) });
+  return json(response, 200, { email, isAdmin: adminEmails.has(email) }, { 'Set-Cookie': sessionCookie(next, ttl) });
 }
 
 const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.jpg': 'image/jpeg', '.png': 'image/png', '.woff2': 'font/woff2', '.mp3': 'audio/mpeg', '.zip': 'application/zip' };
