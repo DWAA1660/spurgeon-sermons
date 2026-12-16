@@ -1,0 +1,10 @@
+.work
+.venv
+node_modules
+android
+ios
+www
+data
+public/library
+public/audio
+public/exports

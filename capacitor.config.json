@@ -1,0 +1,9 @@
+{
+  "appId": "org.spurgeonssermons.library",
+  "appName": "Spurgeon's Sermons",
+  "webDir": "www",
+  "plugins": {
+    "CapacitorHttp": { "enabled": true },
+    "CapacitorCookies": { "enabled": true }
+  }
+}

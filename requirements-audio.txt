@@ -1,0 +1,4 @@
+qwen-tts==0.1.1
+soundfile==0.14.0
+imageio-ffmpeg==0.8.2
+faster-whisper>=1.2,<2

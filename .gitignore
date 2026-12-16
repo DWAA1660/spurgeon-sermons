@@ -1,0 +1,11 @@
+/data/
+/public/library/
+/public/audio/
+/public/exports/
+/node_modules/
+/www/
+/.env
+/.venv/
+/.work/
+__pycache__/
+/android/.kotlin/

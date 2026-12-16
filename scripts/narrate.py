@@ -1,0 +1,393 @@
+"""Render an original Qwen narrator and assemble reviewable sermon MP3s."""
+
+import argparse
+import gc
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import imageio_ffmpeg
+import numpy as np
+import soundfile as sf
+import torch
+from qwen_tts import Qwen3TTSModel
+
+
+ROOT = Path(__file__).resolve().parent.parent
+DESIGN = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+BASE = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+REFERENCE = (
+    "Consider the promise of God. It speaks with tenderness to the weary, "
+    "and with strength to the fearful. Let us pause here, and take these words "
+    "to heart. What greater comfort could we ask?"
+)
+PERFORMANCE = (
+    "Original male narrator, mature, southern English accent. Warm, resonant and clear, "
+    "with an unhurried, conversational pulpit delivery. Give clauses space to breathe; "
+    "land rhetorical questions gently. Use natural emphasis and a musical cadence. "
+    "Clean studio audiobook speech, intimate microphone, without music or ambience."
+)
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sermons", nargs="*", help="Catalog sermon slugs")
+    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--work-dir", type=Path, default=ROOT / ".work" / "narration")
+    parser.add_argument("--library-dir", type=Path, default=ROOT / "public" / "library")
+    parser.add_argument("--audio-dir", type=Path, default=ROOT / "public" / "audio")
+    parser.add_argument("--reference", type=Path, help="Use an existing narrator reference WAV")
+    parser.add_argument("--excerpt", type=int, help="Limit a voice audition to this many text segments")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--approve", type=Path, help="Publish a reviewed full sermon from its generated JSON manifest")
+    operation.add_argument("--publish-preview", type=Path, help="Expose a generated excerpt with a separate preview label")
+    operation.add_argument("--publish-draft", type=Path, help="Make a complete draft playable with its review label")
+    operation.add_argument("--repair", type=Path, help="Build a new draft that replaces selected segments")
+    operation.add_argument("--volume", type=int, help="Draft the readable sermons in a numbered volume")
+    operation.add_argument("--all", action="store_true", help="Draft the full sermon catalog in volume order")
+    parser.add_argument("--shard", help="For --all, select a distinct share of the catalog as PART/TOTAL")
+    parser.add_argument("--limit", type=int, help="Limit the number of ordered titles")
+    parser.add_argument("--batch-size", type=int, help="Group missing segments for Qwen inference")
+    parser.add_argument("--dry-run", action="store_true", help="Print the selected titles without running a model")
+    parser.add_argument("--stream-drafts", action="store_true", help="Make each finished draft playable automatically")
+    parser.add_argument("--segments", type=int, nargs="+", help="One-based segment numbers to repair")
+    parser.add_argument("--take", type=int, default=1, help="Choose an alternate deterministic repair take")
+    args = parser.parse_args()
+    if args.repair and (not args.segments or args.take < 1):
+        parser.error("--repair requires --segments and a positive --take")
+    if args.volume is not None and not 1 <= args.volume <= 63:
+        parser.error("--volume must be from 1 to 63")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
+    if args.batch_size is not None and not 1 <= args.batch_size <= 16:
+        parser.error("--batch-size must be from 1 to 16")
+    if (args.volume or args.all) and args.sermons:
+        parser.error("Choose explicit sermon IDs or an ordered catalog selection")
+    if args.excerpt and args.stream_drafts:
+        parser.error("--stream-drafts requires complete recordings")
+    if args.shard:
+        match = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", args.shard)
+        if not args.all or not match or int(match[1]) > int(match[2]):
+            parser.error("--shard requires --all and a valid PART/TOTAL, such as 1/3")
+        args.shard = (int(match[1]), int(match[2]))
+    if args.reference is not None and not args.reference.is_file():
+        parser.error("--reference must point to an existing WAV file")
+    return args
+
+
+def model(name, device):
+    print(f"Loading {name} on {device}", flush=True)
+    dtype = torch.bfloat16 if device.startswith("cuda") and torch.cuda.is_bf16_supported() else torch.float32
+    return Qwen3TTSModel.from_pretrained(name, device_map=device, dtype=dtype, attn_implementation="sdpa")
+
+
+def file_hash(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def split_text(text, limit=430):
+    pieces = re.split(r"(?<=[.!?;:])\s+(?=[A-Z“‘\d])", text)
+    current = ""
+    for piece in pieces:
+        words = piece.split()
+        for word in words:
+            if current and len(current) + len(word) + 1 > limit:
+                boundary = max(current.rfind(mark) for mark in (". ", "? ", "! ", "; ", ", "))
+                if boundary > limit // 2:
+                    yield current[: boundary + 1]
+                    current = current[boundary + 2 :]
+                else:
+                    yield current
+                    current = ""
+            current = f"{current} {word}".strip()
+    if current:
+        yield current
+
+
+def spoken_text(text):
+    text = re.sub(r"\bC\s*\.\s*H\s*\.", "C H", text)
+    titles = {"Rev": "Reverend", "Dr": "Doctor", "Mr": "Mister", "Mrs": "Missus"}
+    text = re.sub(r"\b(Rev|Dr|Mr|Mrs)\.(?=\s+[A-Z])", lambda match: titles[match[1]], text)
+    return re.sub(r"\b(\d+):(\d+)\b", r"chapter \1, verse \2", text)
+
+
+def make_reference(path, device):
+    if path.exists():
+        return
+    narrator = model(DESIGN, device)
+    waves, rate = narrator.generate_voice_design(text=REFERENCE, language="English", instruct=PERFORMANCE, do_sample=False)
+    temporary = path.with_suffix(".tmp.wav")
+    sf.write(temporary, waves[0], rate, subtype="PCM_24")
+    temporary.replace(path)
+    print(f"Narrator reference saved to {path}", flush=True)
+    del narrator
+    gc.collect()
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+
+
+def narration_segments(sermon):
+    header_line = re.compile(r"^(?:\(?no\.\s*\d+|a sermon(?:\s|$)|delivered by\b|at the metropolitan tabernacle\b|by (?:the )?(?:rev(?:erend)?\.?\s+)?c\s*\.\s*h\s*\.\s*spurgeon\b)", re.I)
+    blocks = [block for index, block in enumerate(sermon["blocks"])
+              if index >= 5 or len(block["text"]) > 240 or not header_line.search(block["text"])]
+    return [(block["id"], part, block["type"], n == 0) for block in blocks
+            for n, part in enumerate(split_text(spoken_text(block["text"])))]
+
+
+def synthesize(narrator, prompt, text, seed=None):
+    options = {"do_sample": seed is not None}
+    if seed is not None:
+        torch.manual_seed(seed)
+        token_budget = max(160, min(530, 9 * len(text.split()) + 65))
+        options.update(temperature=0.65, top_p=0.9, top_k=40, max_new_tokens=token_budget)
+    waves, rate = narrator.generate_voice_clone(text=text, language="English", voice_clone_prompt=prompt, **options)
+    samples = np.asarray(waves[0], dtype=np.float32).reshape(-1)
+    if not len(samples) or not np.isfinite(samples).all() or rate != 24000:
+        raise ValueError(f"Invalid synthesis ({rate} Hz)")
+    return samples
+
+
+def synthesize_batch(narrator, prompt, lines):
+    if len(lines) == 1:
+        return [synthesize(narrator, prompt, lines[0])]
+    waves, rate = narrator.generate_voice_clone(text=lines, language="English", voice_clone_prompt=prompt, do_sample=False)
+    if rate != 24000 or len(waves) != len(lines):
+        raise ValueError("The model returned an invalid batch")
+    clips = [np.asarray(wave, dtype=np.float32).reshape(-1) for wave in waves]
+    if any(not len(clip) or not np.isfinite(clip).all() for clip in clips):
+        raise ValueError("A batch contains an invalid audio segment")
+    return clips
+
+
+def write_segment(path, samples):
+    staged = path.with_suffix(".tmp.wav")
+    sf.write(staged, samples, 24000, subtype="PCM_24")
+    staged.replace(path)
+
+
+def write_draft(sermon, origin, folder, segments, reference_sha, excerpt, repair=None):
+    slug = sermon["id"]
+    timeline = []
+    duration = 0.0
+    combined = folder / "master.wav"
+    with sf.SoundFile(combined, mode="w", samplerate=24000, channels=1, subtype="PCM_24") as master:
+        for index, (anchor, _, kind, new_paragraph) in enumerate(segments, 1):
+            samples, rate = sf.read(folder / f"{index:05d}.wav", dtype="float32")
+            if rate != 24000 or samples.ndim != 1 or not len(samples):
+                raise ValueError(f"Invalid draft segment {index}")
+            pause = (0.55 if kind == "heading" else 0.27 if new_paragraph else 0.11) if index > 1 else 0.0
+            master.write(np.zeros(round(rate * pause), dtype=np.float32))
+            duration += pause
+            if new_paragraph or not timeline:
+                timeline.append({"anchor": anchor, "seconds": round(duration, 3)})
+            master.write(samples)
+            duration += len(samples) / rate
+    mp3 = folder / f"{slug}.mp3"
+    staged_mp3 = folder / f"{slug}.tmp.mp3"
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    credit = "AI narration inspired by accounts of Spurgeon's preaching. CC0 1.0 Universal."
+    subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(combined),
+                    "-af", "loudnorm=I=-18:TP=-1.5:LRA=8", "-ar", "24000", "-codec:a", "libmp3lame", "-b:a", "96k",
+                    "-metadata", f"title={sermon['title']}", "-metadata", "artist=Charles Haddon Spurgeon",
+                    "-metadata", "album=Spurgeon's Sermons", "-metadata", f"comment={credit}", str(staged_mp3)], check=True)
+    staged_mp3.replace(mp3)
+    record = {
+        "id": slug, "edition": folder.name, "seconds": round(duration, 3), "bytes": mp3.stat().st_size,
+        "sourceHash": file_hash(origin), "audioHash": file_hash(mp3), "model": BASE, "voiceDesign": DESIGN,
+        "referenceHash": reference_sha, "paragraphs": timeline, "excerpt": bool(excerpt),
+        "credit": credit, "license": "https://creativecommons.org/publicdomain/zero/1.0/",
+    }
+    if repair:
+        record["repair"] = repair
+    manifest = folder / f"{slug}.json"
+    (folder / "script.txt").write_text("\n\n".join(item[1] for item in segments), encoding="utf-8")
+    staged_manifest = manifest.with_suffix(".tmp.json")
+    staged_manifest.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    staged_manifest.replace(manifest)
+    print(f"Review {mp3} against {folder / 'script.txt'} ({duration:.1f}s)", flush=True)
+    print(f"Review manifest: {manifest}", flush=True)
+
+
+def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size):
+    sermon = json.loads(origin.read_text(encoding="utf-8"))
+    slug = sermon["id"]
+    segments = narration_segments(sermon)
+    if excerpt:
+        segments = segments[:excerpt]
+    if not segments:
+        raise ValueError(f"No narration text for {slug}")
+    manifest_text = json.dumps([BASE, reference_sha, segments], ensure_ascii=False)
+    edition = hashlib.sha256(manifest_text.encode()).hexdigest()[:20]
+    folder = work / slug / edition
+    folder.mkdir(parents=True, exist_ok=True)
+    manifest = folder / f"{slug}.json"
+    mp3 = folder / f"{slug}.mp3"
+    if manifest.is_file() and mp3.is_file():
+        completed = json.loads(manifest.read_text(encoding="utf-8"))
+        if completed["sourceHash"] == file_hash(origin) and completed["audioHash"] == file_hash(mp3):
+            print(f"Already rendered: {slug} ({edition})", flush=True)
+            return manifest
+    pending = [(index, segment[1]) for index, segment in enumerate(segments, 1) if not (folder / f"{index:05d}.wav").is_file()]
+    for offset in range(0, len(pending), batch_size):
+        batch = pending[offset : offset + batch_size]
+        print(f"{slug}: segment {batch[0][0]}–{batch[-1][0]} of {len(segments)}", flush=True)
+        clips = None
+        try:
+            clips = synthesize_batch(narrator, prompt, [text for _, text in batch])
+        except torch.cuda.OutOfMemoryError:
+            if len(batch) == 1:
+                raise
+        if clips is None:
+            torch.cuda.empty_cache()
+            clips = [synthesize(narrator, prompt, text) for _, text in batch]
+        for (index, _), clip in zip(batch, clips):
+            write_segment(folder / f"{index:05d}.wav", clip)
+    write_draft(sermon, origin, folder, segments, reference_sha, excerpt)
+    return manifest
+
+
+def ordered_sermons(args):
+    if not (args.volume or args.all):
+        return args.sermons
+    catalog = args.library_dir / "catalog.json"
+    entries = json.loads(catalog.read_text(encoding="utf-8"))["items"]
+    titles = [item["id"] for item in entries if (args.all or item["volume"] == args.volume)
+              and item["kind"] not in {"guest contribution", "proceedings"} and not item.get("linkOnly")]
+    if args.shard:
+        part, total = args.shard
+        titles = titles[part - 1::total]
+    return titles[:args.limit] if args.limit else titles
+
+
+def repair_draft(args, narrator, prompt, reference_sha):
+    original = json.loads(args.repair.read_text(encoding="utf-8"))
+    slug = original["id"]
+    if original["excerpt"] or not re.fullmatch(r"[a-z0-9-]+", slug):
+        raise ValueError("Select a complete narration draft")
+    origin = args.library_dir / "sermons" / f"{slug}.json"
+    if original["referenceHash"] != reference_sha:
+        raise ValueError("The narrator reference has changed")
+    sermon = json.loads(origin.read_text(encoding="utf-8"))
+    segments = narration_segments(sermon)
+    original_script = (args.repair.parent / "script.txt").read_text(encoding="utf-8").split("\n\n")
+    if len(segments) != len(original_script):
+        raise ValueError("The corrected text changes the number of segments. Render a new complete draft.")
+    changed = {index for index, (segment, prior) in enumerate(zip(segments, original_script), 1) if segment[1] != prior}
+    selected = sorted(set(args.segments) | changed)
+    if any(index < 1 or index > len(segments) for index in selected):
+        raise ValueError(f"Repair segments must be between 1 and {len(segments)}")
+    repair = {"previousEdition": original["edition"], "previousAudioHash": original["audioHash"],
+              "sourceHash": file_hash(origin), "segments": selected, "take": args.take, "strategy": "short-phrases-v2"}
+    identity = json.dumps(repair, sort_keys=True).encode()
+    folder = args.work_dir / slug / hashlib.sha256(identity).hexdigest()[:20]
+    folder.mkdir(parents=True, exist_ok=True)
+    for index, (_, text, _, _) in enumerate(segments, 1):
+        filename = f"{index:05d}.wav"
+        target = folder / filename
+        if target.is_file():
+            continue
+        if index not in selected:
+            shutil.copy2(args.repair.parent / filename, target)
+            continue
+        print(f"Repairing {slug}, segment {index}, take {args.take}", flush=True)
+        phrases = list(split_text(text, limit=220))
+        waves = []
+        for phrase_no, phrase in enumerate(phrases):
+            if phrase_no:
+                waves.append(np.zeros(2160, dtype=np.float32))
+            seed = int(hashlib.sha256(f"{slug}:{args.take}:{index}:{phrase_no}".encode()).hexdigest()[:8], 16)
+            waves.append(synthesize(narrator, prompt, phrase, seed))
+        write_segment(target, np.concatenate(waves))
+    write_draft(sermon, origin, folder, segments, reference_sha, False, repair)
+
+
+def publish(manifest, library, target, preview=False, draft=False):
+    record = json.loads(manifest.read_text(encoding="utf-8"))
+    slug = record["id"]
+    if not re.fullmatch(r"[a-z0-9-]+", slug) or bool(record["excerpt"]) != preview:
+        raise ValueError("Choose a complete sermon for approval or an excerpt for preview")
+    audio = manifest.with_name(f"{slug}.mp3")
+    text = library / "sermons" / f"{slug}.json"
+    if file_hash(audio) != record["audioHash"] or file_hash(text) != record["sourceHash"]:
+        raise ValueError("The recording or its source text has changed since generation")
+    target.mkdir(parents=True, exist_ok=True)
+    base = f"{slug}.preview" if preview else slug
+    audio_stage = target / f"{base}.mp3.tmp"
+    shutil.copyfile(audio, audio_stage)
+    audio_stage.replace(target / f"{base}.mp3")
+    record["draft"] = draft
+    metadata_stage = target / f"{base}.json.tmp"
+    metadata_stage.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    metadata_stage.replace(target / f"{base}.json")
+    print(f"Available in player: {slug}{' (draft)' if draft else ''}", flush=True)
+
+
+def already_streaming(slug, source, reference_sha, target):
+    audio = target / f"{slug}.mp3"
+    metadata = audio.with_suffix(".json")
+    if not audio.is_file() or not metadata.is_file():
+        return False
+    record = json.loads(metadata.read_text(encoding="utf-8"))
+    return (not record["excerpt"] and record["referenceHash"] == reference_sha and
+            record["sourceHash"] == file_hash(source) and record["audioHash"] == file_hash(audio))
+
+
+def main():
+    args = arguments()
+    if args.approve:
+        publish(args.approve, args.library_dir, args.audio_dir)
+        return
+    if args.publish_preview:
+        publish(args.publish_preview, args.library_dir, args.audio_dir, preview=True)
+        return
+    if args.publish_draft:
+        publish(args.publish_draft, args.library_dir, args.audio_dir, draft=True)
+        return
+    titles = ordered_sermons(args)
+    if args.dry_run:
+        print(f"{len(titles)} catalog entries selected")
+        print("\n".join(titles))
+        return
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    if args.device == "cpu":
+        torch.set_num_threads(min(6, torch.get_num_threads()))
+    reference_path = args.reference or args.work_dir / "narrator-reference.wav"
+    make_reference(reference_path, args.device)
+    if not titles and not args.repair:
+        return
+    narrator = model(BASE, args.device)
+    prompt = narrator.create_voice_clone_prompt(ref_audio=str(reference_path), ref_text=REFERENCE)
+    reference_sha = file_hash(reference_path)
+    if args.repair:
+        repair_draft(args, narrator, prompt, reference_sha)
+        return
+    batch_size = args.batch_size or (4 if args.device.startswith("cuda") else 1)
+    failures = []
+    for slug in titles:
+        if not re.fullmatch(r"[a-z0-9-]+", slug):
+            raise ValueError(f"Invalid sermon slug: {slug}")
+        path = args.library_dir / "sermons" / f"{slug}.json"
+        try:
+            if args.stream_drafts and already_streaming(slug, path, reference_sha, args.audio_dir):
+                print(f"Already available: {slug}", flush=True)
+                continue
+            if shutil.disk_usage(args.work_dir).free < 12 * 1024**3:
+                raise SystemExit("Narration queue paused with less than 12 GiB free. Existing segments are saved.")
+            manifest = assemble(narrator, prompt, path, args.work_dir, reference_sha, args.excerpt, batch_size)
+            if args.stream_drafts:
+                publish(manifest, args.library_dir, args.audio_dir, draft=True)
+        except Exception as error:
+            if len(titles) == 1:
+                raise
+            failures.append(slug)
+            print(f"{slug} needs retry: {error}", flush=True)
+    if failures:
+        raise SystemExit(f"Rendering failed for {len(failures)} titles: {', '.join(failures)}")
+
+
+if __name__ == "__main__":
+    main()

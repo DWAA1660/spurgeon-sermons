@@ -1,0 +1,266 @@
+import { createServer } from 'node:http';
+import { createReadStream, mkdirSync } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
+import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { extname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { createLibrarySearch } from './library-search.mjs';
+import { volumeEpub } from './epub.mjs';
+import { narrationStatus } from './narration-status.mjs';
+
+const root = fileURLToPath(new URL('./public/', import.meta.url));
+const narrationWork = fileURLToPath(new URL('./.work/', import.meta.url));
+const defaults = fileURLToPath(new URL('./data/', import.meta.url));
+const data = resolve(process.env.SPURGEON_DATA_DIR || defaults);
+const host = process.env.HOST || '127.0.0.1';
+const port = Number(process.env.PORT || 4175);
+const origin = process.env.SPURGEON_ORIGIN;
+const secure = origin?.startsWith('https://');
+const nativeOrigins = new Set(['capacitor://localhost', 'https://localhost']);
+const cookieName = secure ? '__Host-spurgeon' : 'spurgeon';
+const ttl = 30 * 24 * 60 * 60;
+const derive = promisify(scrypt);
+const hash = (value) => createHash('sha256').update(value).digest('hex');
+mkdirSync(data, { recursive: true });
+const db = new DatabaseSync(join(data, 'account.sqlite'));
+const search = createLibrarySearch(data, root);
+db.exec(`PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, password TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS session (token TEXT PRIMARY KEY, account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS activity (account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, key TEXT NOT NULL, version TEXT NOT NULL, changed INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY(account,key));
+  CREATE TABLE IF NOT EXISTS applied (account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, version TEXT NOT NULL, PRIMARY KEY(account,version));`);
+const findAccount = db.prepare('SELECT * FROM account WHERE email = ?');
+const findSession = db.prepare('SELECT account.id, account.email FROM session JOIN account ON account.id = session.account WHERE token = ? AND expires > ?');
+const getActivity = db.prepare('SELECT version, changed, value FROM activity WHERE account = ? AND key = ?');
+const setActivity = db.prepare('INSERT INTO activity VALUES (?, ?, ?, ?, ?) ON CONFLICT(account,key) DO UPDATE SET version=excluded.version,changed=excluded.changed,value=excluded.value');
+const applyOnce = db.prepare('INSERT OR IGNORE INTO applied VALUES (?, ?)');
+const listActivity = db.prepare('SELECT key, version, changed, value FROM activity WHERE account = ?');
+const allowedOperations = new Set(['read', 'listen', 'readDone', 'listenDone', 'favorite', 'note']);
+const keyPattern = /^[a-z0-9-]{1,180}\/(read|listen|readDone|listenDone|favorite|note\/[a-z0-9-]{1,80})$/;
+const uuidPattern = /^[a-f0-9-]{36}$/;
+const attempts = new Map();
+
+function json(response, status, payload, headers = {}) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
+  response.end(JSON.stringify(payload));
+}
+
+async function body(request) {
+  if (!request.headers['content-type']?.startsWith('application/json')) throw Object.assign(new Error('Expected JSON'), { status: 415 });
+  let length = 0;
+  const chunks = [];
+  for await (const chunk of request) {
+    length += chunk.length;
+    if (length > 768000) throw Object.assign(new Error('Request is too large'), { status: 413 });
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString()); } catch {
+    throw Object.assign(new Error('Invalid JSON'), { status: 400 });
+  }
+}
+
+function sessionCookie(token, age) {
+  return `${cookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure ? '; Secure' : ''}`;
+}
+
+function sessionToken(request) {
+  const match = request.headers.cookie?.split(';').map(value => value.trim()).find(value => value.startsWith(`${cookieName}=`));
+  const token = match?.slice(cookieName.length + 1);
+  return /^[a-f0-9]{64}$/.test(token ?? '') ? hash(token) : null;
+}
+
+async function verifyPassword(account, password) {
+  if (typeof password !== 'string' || password.length < 10 || password.length > 128) return false;
+  const secret = await derive(password, account?.salt || 'unused-constant-signin-salt', 64);
+  return Boolean(account && timingSafeEqual(secret, Buffer.from(account.password, 'hex')));
+}
+
+function validOperation(op) {
+  if (!op || typeof op.key !== 'string' || !keyPattern.test(op.key) || !uuidPattern.test(op.version) || !Number.isSafeInteger(op.changed)) return false;
+  const kind = op.key.split('/')[1];
+  if (!allowedOperations.has(kind)) return false;
+  if (kind === 'note') return op.value === null || (
+    typeof op.value?.text === 'string' && op.value.text.length <= 6000 &&
+    (op.value.anchor === null || /^p\d+$/.test(op.value.anchor)) &&
+    (op.value.seconds === null || (Number.isFinite(op.value.seconds) && op.value.seconds >= 0))
+  );
+  if (kind === 'read') return /^p\d+$/.test(op.value?.anchor);
+  if (kind === 'listen') return typeof op.value?.edition === 'string' && op.value.edition.length <= 100 && Number.isFinite(op.value.seconds) && op.value.seconds >= 0;
+  return typeof op.value === 'boolean';
+}
+
+function sync(account, operations) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const op of operations) {
+      if (!applyOnce.run(account, op.version).changes) continue;
+      const old = getActivity.get(account, op.key);
+      const changed = Math.min(op.changed, Date.now());
+      const newer = !old || changed > old.changed || (changed === old.changed && op.version > old.version);
+      if (old && op.key.includes('/note/') && old.version !== op.base) {
+        const previous = JSON.parse(old.value);
+        if (JSON.stringify(previous) === JSON.stringify(op.value)) continue;
+        const copy = newer ? previous : op.value;
+        if (copy) {
+          const conflictKey = `${op.key.split('/note/')[0]}/note/${newer ? old.version : op.version}`;
+          setActivity.run(account, conflictKey, newer ? old.version : op.version, changed, JSON.stringify({ ...copy, conflict: true }));
+        }
+      }
+      if (newer) setActivity.run(account, op.key, op.version, changed, JSON.stringify(op.value));
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  return listActivity.all(account).map(row => ({ ...row, value: JSON.parse(row.value) }));
+}
+
+async function accountApi(request, response, path) {
+  const token = sessionToken(request);
+  const account = token && findSession.get(token, Date.now());
+  if (path === '/api/session' && request.method === 'GET') return json(response, 200, { email: account?.email ?? null });
+  if (request.method !== 'POST') return json(response, 405, { error: 'Method unavailable' });
+  if (request.headers['sec-fetch-site'] === 'cross-site' && !nativeOrigins.has(request.headers.origin)) return json(response, 403, { error: 'Origin unavailable' });
+  if (path === '/api/logout') {
+    if (token) db.prepare('DELETE FROM session WHERE token = ?').run(token);
+    return json(response, 200, { ok: true }, { 'Set-Cookie': sessionCookie('', 0) });
+  }
+  if (path === '/api/sync') {
+    if (!account) return json(response, 401, { error: 'Sign in to sync' });
+    const input = await body(request);
+    if (!Array.isArray(input?.operations) || input.operations.length > 100 || !input.operations.every(validOperation)) return json(response, 400, { error: 'Invalid activity' });
+    if (findSession.get(token, Date.now())?.id !== account.id) return json(response, 401, { error: 'Sign in to sync' });
+    return json(response, 200, { entries: sync(account.id, input.operations) });
+  }
+  if (path !== '/api/login' && path !== '/api/signup' && path !== '/api/delete-account') return json(response, 404, { error: 'Not found' });
+  const ip = request.socket.remoteAddress;
+  const now = Date.now();
+  for (const [address, attempt] of attempts) if (attempt.until < now) attempts.delete(address);
+  const attempt = attempts.get(ip) || { count: 0, until: now + 10 * 60000 };
+  attempts.set(ip, attempt);
+  if (++attempt.count > 20) return json(response, 429, { error: 'Try again in a few minutes' });
+  const input = await body(request);
+  if (path === '/api/delete-account') {
+    if (!account) return json(response, 401, { error: 'Sign in to delete your account' });
+    const current = findAccount.get(account.email);
+    if (!await verifyPassword(current, input?.password)) return json(response, 403, { error: 'Password is incorrect' });
+    if (findSession.get(token, Date.now())?.id !== account.id) return json(response, 401, { error: 'Sign in to delete your account' });
+    db.prepare('DELETE FROM account WHERE id = ?').run(account.id);
+    return json(response, 200, { deleted: true }, { 'Set-Cookie': sessionCookie('', 0) });
+  }
+  const email = typeof input?.email === 'string' ? input.email.toLowerCase().trim() : '';
+  const password = input?.password;
+  if (email.length > 254 || !/^\S+@\S+\.\S+$/.test(email) || typeof password !== 'string' || password.length < 10 || password.length > 128) {
+    return json(response, 400, { error: 'Enter a valid email and a password of 10 to 128 characters' });
+  }
+  const existing = findAccount.get(email);
+  let id;
+  if (path === '/api/signup') {
+    const salt = randomBytes(24).toString('hex');
+    const secret = (await derive(password, salt, 64)).toString('hex');
+    const inserted = db.prepare('INSERT OR IGNORE INTO account (email,salt,password) VALUES (?,?,?)').run(email, salt, secret);
+    if (!inserted.changes) return json(response, 409, { error: 'An account already exists. Try signing in.' });
+    id = inserted.lastInsertRowid;
+  } else {
+    if (!await verifyPassword(existing, password)) return json(response, 401, { error: 'Email or password is incorrect' });
+    if (findAccount.get(email)?.password !== existing.password) return json(response, 401, { error: 'Email or password is incorrect' });
+    id = existing.id;
+  }
+  if (token) db.prepare('DELETE FROM session WHERE token = ?').run(token);
+  db.prepare('DELETE FROM session WHERE expires <= ?').run(now);
+  const next = randomBytes(32).toString('hex');
+  db.prepare('INSERT INTO session VALUES (?,?,?)').run(hash(next), id, now + ttl * 1000);
+  return json(response, 200, { email }, { 'Set-Cookie': sessionCookie(next, ttl) });
+}
+
+const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.jpg': 'image/jpeg', '.png': 'image/png', '.woff2': 'font/woff2', '.mp3': 'audio/mpeg', '.zip': 'application/zip' };
+
+async function staticFile(request, response, path) {
+  const file = resolve(root, `.${path}`);
+  if (!file.startsWith(root.endsWith(sep) ? root : root + sep)) return json(response, 404, { error: 'Not found' });
+  const info = await stat(file).catch(() => null);
+  if (!info?.isFile()) return json(response, 404, { error: 'Not available yet' });
+  const ext = extname(file);
+  const cache = path.endsWith('.mp3') ? 'public, max-age=3600' : 'no-cache';
+  const headers = { 'Content-Type': mime[ext] || 'application/octet-stream', 'Cache-Control': cache, 'Accept-Ranges': 'bytes' };
+  if (ext === '.zip') headers['Content-Disposition'] = `attachment; filename="${path.split('/').at(-1)}"`;
+  let start = 0;
+  let end = info.size - 1;
+  const range = request.headers.range;
+  if (range && (ext === '.mp3' || ext === '.zip')) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (match?.[1]) start = Number(match[1]);
+    else if (match?.[2]) start = Math.max(0, info.size - Number(match[2]));
+    if (match?.[1] && match[2]) end = Math.min(end, Number(match[2]));
+    if (!match || (!match[1] && !match[2]) || start > end || start >= info.size) {
+      response.writeHead(416, { 'Content-Range': `bytes */${info.size}` }).end();
+      return;
+    }
+    headers['Content-Range'] = `bytes ${start}-${end}/${info.size}`;
+  }
+  response.writeHead(headers['Content-Range'] ? 206 : 200, { ...headers, 'Content-Length': info.size ? end - start + 1 : 0 });
+  if (request.method === 'HEAD' || !info.size) return response.end();
+  const stream = createReadStream(file, { start, end });
+  response.on('close', () => stream.destroy());
+  stream.on('error', () => response.destroy());
+  stream.pipe(response);
+}
+
+const server = createServer(async (request, response) => {
+  response.setHeader('X-Content-Type-Options', 'nosniff');
+  response.setHeader('Referrer-Policy', 'no-referrer');
+  response.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+  try {
+    const incoming = request.headers.origin;
+    const expected = origin || `http://${request.headers.host}`;
+    if (incoming && nativeOrigins.has(incoming)) {
+      response.setHeader('Access-Control-Allow-Origin', incoming);
+      response.setHeader('Access-Control-Allow-Credentials', 'true');
+      response.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+      response.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
+      response.setHeader('Vary', 'Origin');
+      if (request.method === 'OPTIONS') return response.writeHead(204).end();
+    } else if (incoming && incoming !== expected && request.method !== 'GET' && request.method !== 'HEAD') {
+      return json(response, 403, { error: 'Origin unavailable' });
+    }
+    const url = new URL(request.url, 'http://localhost');
+    const path = decodeURIComponent(url.pathname);
+    if (path === '/api/health' && request.method === 'GET') return json(response, 200, { ok: true });
+    if (path === '/api/narration-status' && request.method === 'GET') {
+      return json(response, 200, await narrationStatus(root, narrationWork));
+    }
+    if (path === '/api/catalog-status' && request.method === 'GET') {
+      const files = await readdir(join(root, 'library', 'sermons')).catch(() => []);
+      const audio = await readdir(join(root, 'audio')).catch(() => []);
+      return json(response, 200, { texts: files.filter(name => name.endsWith('.json')).length,
+        audio: audio.filter(name => name.endsWith('.mp3') && !name.endsWith('.preview.mp3')).length,
+        previews: audio.filter(name => name.endsWith('.preview.mp3')).length });
+    }
+    if (path === '/api/search' && request.method === 'GET') {
+      return json(response, 200, { ids: await search(url.searchParams.get('q') || '') });
+    }
+    const volume = /^\/api\/volumes\/(\d{1,2})\.epub$/.exec(path);
+    if (volume && request.method === 'GET') {
+      const epub = await volumeEpub(root, Number(volume[1]));
+      if (!epub) return json(response, 404, { error: 'The volume EPUB is available once all indexed texts for the volume are imported' });
+      response.writeHead(200, { 'Content-Type': 'application/epub+zip', 'Content-Disposition': `attachment; filename="spurgeon-volume-${Number(volume[1])}.epub"`, 'Content-Length': epub.byteLength });
+      return response.end(epub);
+    }
+    if (path.startsWith('/api/')) return await accountApi(request, response, path);
+    if (request.method !== 'GET' && request.method !== 'HEAD') return json(response, 405, { error: 'Method unavailable' });
+    if (path === '/' || /^\/sermon\/[a-z0-9-]+\/?$/.test(path)) return await staticFile(request, response, '/index.html');
+    if (path.startsWith('/library/') && !/^\/library\/(catalog\.json|sermons\/[a-z0-9-]+\.json)$/.test(path)) return json(response, 404, { error: 'Not found' });
+    if (path.startsWith('/audio/') && !/^\/audio\/[a-z0-9-]+(?:\.preview)?\.(mp3|json)$/.test(path)) return json(response, 404, { error: 'Not found' });
+    if (path.startsWith('/exports/') && path !== '/exports/spurgeons-sermons-epub-library.zip') return json(response, 404, { error: 'Not found' });
+    return await staticFile(request, response, path);
+  } catch (error) {
+    if (!error.status) console.error(error);
+    if (!response.headersSent) json(response, error.status || 500, { error: error.status ? error.message : 'Request failed' });
+    else response.destroy();
+  }
+});
+server.listen(port, host, () => console.log(`Spurgeon's Sermons at http://${host}:${server.address().port}`));

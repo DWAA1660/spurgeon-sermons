@@ -1,0 +1,860 @@
+import { apiOrigin } from './config.js';
+import { applySync, content, download, forgetProfile, listDownloads, mergeGuest, profile, removeDownload, request, saveActivity, saveDownload, url } from './store.js';
+
+const main = document.querySelector('main');
+const player = document.querySelector('#player');
+const audio = document.querySelector('#audio');
+const dialog = document.querySelector('#account-dialog');
+const playbackDialog = document.querySelector('#playback-dialog');
+const speed = document.querySelector('#speed');
+const sleepTimer = document.querySelector('#sleep-timer');
+const accountBody = document.querySelector('#account-body');
+const toast = document.querySelector('#toast');
+const catalogKey = 'spurgeon-catalog';
+const selected = { q: '', volume: '', order: 'printed', page: 0, fullText: false, hits: null };
+const pageSize = 24;
+const localMobile = Boolean(window.Capacitor?.isNativePlatform() && !apiOrigin);
+const localNarration = !localMobile && !apiOrigin && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
+let items = [];
+let byId = new Map();
+let email = localStorage.getItem('spurgeon-profile') || null;
+let needsSignIn = false;
+let deletingAccount = false;
+let personal = { entries: {}, pending: [] };
+let syncPromise;
+let syncTimer;
+let toastTimer;
+let reading;
+let playing;
+let markedParagraph;
+let listenSaved = 0;
+let renderId = 0;
+let downloadTask;
+let searchTimer;
+let searchGeneration = 0;
+let myLibraryFilter = 'all';
+let sleepDeadline = 0;
+let sleepTimeout;
+let hasLibraryExport = false;
+
+const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const dateString = value => value ? new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(value)) : '';
+const volumeName = item => item.volume ? `Volume ${item.volume}` : (item.collection || 'Supplement');
+const normalized = value => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const estimatedTime = item => item.words ? `${Math.max(1, Math.round(item.words / 220))} min read` : '';
+const issueNumber = item => item.issueLabel || [item.number, ...(item.issueAliases || [])].filter(number => number != null).join('–');
+const preachingDate = item => item.dateEvidence ? item.preachedOn : item.sourceDate && item.sourceDate < '1892' ? item.sourceDate : null;
+const value = (id, kind) => personal.entries[`${id}/${kind}`]?.value;
+const profileKey = () => email || 'guest';
+const sermonLink = (id, anchor) => `#sermon/${id}${anchor ? `/${anchor}` : ''}`;
+const audioPath = (id, recording) => `/audio/${id}${recording.excerpt ? '.preview' : ''}.mp3?v=${encodeURIComponent(recording.edition)}`;
+const clockLabel = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+const options = (values, current) => values.map(([id, label]) => `<option value="${escape(id)}" ${id === current ? 'selected' : ''}>${escape(label)}</option>`).join('');
+
+async function media(id, local) {
+  if (local?.recording && !local.recording.excerpt) return local.recording;
+  return await content(`/audio/${id}.json`).catch(() => null) || local?.recording || await content(`/audio/${id}.preview.json`).catch(() => null);
+}
+
+function notify(message) {
+  clearTimeout(toastTimer);
+  toast.textContent = message;
+  toast.hidden = false;
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 3800);
+}
+
+function meta(item, timeline = false) {
+  const sourceDate = preachingDate(item);
+  return [item.scripture, volumeName(item), timeline ? (sourceDate ? dateString(sourceDate) : 'Preached date unknown') : item.publicationYear, estimatedTime(item)].filter(Boolean).map(escape).join(' · ');
+}
+
+function updateAccountStatus() {
+  document.querySelector('#sync-status').textContent = localMobile ? 'On this device' : needsSignIn ? 'Sign in to sync' : email ? personal.pending.length ? 'Sync pending' : 'My account' : 'Sign in';
+}
+
+async function store(id, kind, data, base) {
+  const owner = profileKey();
+  const updated = await saveActivity(owner, `${id}/${kind}`, data, base);
+  if (profileKey() !== owner) return;
+  personal = updated;
+  updateAccountStatus();
+  if (email) {
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(synchronize, 800);
+  }
+}
+
+function synchronize() {
+  if (!email || deletingAccount || syncPromise) return syncPromise;
+  const owner = email;
+  syncPromise = (async () => {
+    do {
+      const local = await profile(owner);
+      const sent = local.pending.slice(0, 100);
+      const result = await request('/api/sync', { operations: sent });
+      if (email !== owner || deletingAccount) return;
+      const updated = await applySync(owner, sent, result.entries);
+      if (email !== owner) return;
+      personal = updated;
+      needsSignIn = false;
+      updateAccountStatus();
+      if (!sent.length) break;
+    } while (personal.pending.length);
+  })().catch(error => {
+    if (email === owner && error.status === 401) {
+      needsSignIn = true;
+      updateAccountStatus();
+    }
+  }).finally(() => { syncPromise = null; });
+  return syncPromise;
+}
+
+function row(item, timeline = false, remove = false) {
+  const favorite = Boolean(value(item.id, 'favorite'));
+  const status = [value(item.id, 'readDone') && 'Read', value(item.id, 'listenDone') && 'Listened'].filter(Boolean).join(' · ');
+  return `<div class="result"><span class="number">${item.number == null ? '—' : `No. ${escape(issueNumber(item))}`}</span><div><a class="title" href="${sermonLink(item.id)}">${escape(item.title)}</a><small>${meta(item, timeline)}${item.kind && item.kind !== 'sermon' ? ` · ${escape(item.kind)}` : ''}${item.linkOnly ? ' · Source link' : ''}${status ? ` · ${status}` : ''}</small></div><div class="result-actions">${remove ? `<button class="quiet" data-action="remove-download" data-id="${item.id}" aria-label="Remove downloaded copy of ${escape(item.title)}">×</button>` : `<button class="quiet star" data-action="favorite" data-id="${item.id}" aria-label="Favorite ${escape(item.title)}" aria-pressed="${favorite}">${favorite ? '★' : '☆'}</button>`}</div></div>`;
+}
+
+function continueCards() {
+  const cards = ['read', 'listen'].map(kind => {
+    const latest = Object.values(personal.entries).filter(entry => entry.key.endsWith(`/${kind}`) && entry.value).sort((a, b) => b.changed - a.changed).find(entry => byId.has(entry.key.split('/')[0]));
+    if (!latest) return '';
+    const item = byId.get(latest.key.split('/')[0]);
+    const body = `<span class="eyebrow">Continue ${kind === 'read' ? 'reading' : 'listening'}</span><strong>${escape(item.title)}</strong><small>${escape(volumeName(item))}${kind === 'listen' ? ` · ${clockLabel(latest.value.seconds)} in` : ''}</small>`;
+    return kind === 'listen'
+      ? `<button class="card" type="button" data-action="play" data-id="${item.id}">${body}</button>`
+      : `<a class="card" href="${sermonLink(item.id, latest.value.anchor)}">${body}</a>`;
+  }).join('');
+  return cards ? `<section class="cards" aria-label="Continue">${cards}</section>` : '';
+}
+
+function filterResults(timeline) {
+  const search = normalized(selected.q);
+  const queryNumber = /^\d+$/.test(search) ? Number(search) : null;
+  const results = items.filter(item => {
+    const volume = selected.volume === 'supplement' ? !item.volume : !selected.volume || Number(selected.volume) === item.volume;
+    const match = selected.fullText && search ? selected.hits?.has(item.id) : !search || item.number === queryNumber || item.issueAliases?.includes(queryNumber) || [item.issueLabel, item.title, item.subtitle, item.scripture, item.sourceDate].some(field => normalized(field).includes(search));
+    return volume && match;
+  });
+  if (selected.order === 'title') results.sort((a, b) => a.title.localeCompare(b.title));
+  if (timeline || selected.order === 'preached') {
+    const date = item => preachingDate(item) || '9999';
+    results.sort((a, b) => date(a).localeCompare(date(b)) || (a.number ?? 9999) - (b.number ?? 9999));
+  }
+  return results;
+}
+
+function drawResults(timeline) {
+  const target = document.querySelector('#results');
+  if (!target) return;
+  const found = filterResults(timeline);
+  const offset = selected.page * pageSize;
+  const shown = found.slice(offset, offset + pageSize);
+  document.querySelector('#count').textContent = `${found.length.toLocaleString()} ${found.length === 1 ? 'entry' : 'entries'}`;
+  target.innerHTML = shown.length ? `<div class="results">${shown.map(item => row(item, timeline)).join('')}</div>` : '<p class="message">No matching sermons.</p>';
+  document.querySelector('#pagination').innerHTML = found.length > pageSize ? `<button data-action="prev" ${offset ? '' : 'disabled'}>← Previous</button><small>${offset + 1}–${Math.min(offset + pageSize, found.length)} of ${found.length.toLocaleString()}</small><button data-action="next" ${offset + pageSize < found.length ? '' : 'disabled'}>Next →</button>` : '';
+  const batch = document.querySelector('#volume-download');
+  if (batch) batch.hidden = !selected.volume || selected.volume === 'supplement';
+  const epub = document.querySelector('#volume-epub');
+  if (epub) {
+    epub.hidden = batch.hidden || localMobile;
+    epub.href = url(`/api/volumes/${selected.volume}.epub`);
+  }
+  const epubLibrary = document.querySelector('#epub-library');
+  if (epubLibrary) epubLibrary.hidden = Boolean(selected.volume) || !hasLibraryExport;
+  const progress = document.querySelector('#volume-progress');
+  if (progress && selected.volume && selected.volume !== 'supplement') {
+    const volume = items.filter(item => item.volume === Number(selected.volume));
+    const read = volume.filter(item => value(item.id, 'readDone')).length;
+    const listened = volume.filter(item => value(item.id, 'listenDone')).length;
+    progress.textContent = `${read} of ${volume.length} read · ${listened} listened`;
+    progress.hidden = false;
+  } else if (progress) progress.hidden = true;
+}
+
+function searchResults(timeline) {
+  clearTimeout(searchTimer);
+  const generation = ++searchGeneration;
+  if (!selected.fullText || !selected.q.trim()) { drawResults(timeline); return; }
+  document.querySelector('#results').innerHTML = '<p class="message">Searching sermon text…</p>';
+  document.querySelector('#pagination').innerHTML = '';
+  searchTimer = setTimeout(async () => {
+    try {
+      const result = await request(`/api/search?q=${encodeURIComponent(selected.q)}`);
+      if (generation !== searchGeneration || !document.querySelector('#results')) return;
+      selected.hits = new Set(result.ids);
+      drawResults(timeline);
+    } catch {
+      if (generation !== searchGeneration || !document.querySelector('#results')) return;
+      document.querySelector('#results').innerHTML = '<p class="message">Full-text search needs a connection to the library server. Title and Scripture search is available offline.</p>';
+    }
+  }, 240);
+}
+
+function durationLabel(seconds) {
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes < 60) return `${minutes} min`;
+  const hours = minutes / 60;
+  if (hours < 48) return `${Math.round(hours)} hr`;
+  const days = hours / 24;
+  if (days < 365) return `${Math.round(days)} days`;
+  return `${(days / 365.25).toFixed(1)} years`;
+}
+
+function narrationPanel() {
+  return `<section class="panel narration-progress" id="narration-progress" aria-labelledby="narration-heading">
+    <div class="narration-heading"><h2 id="narration-heading">Narration progress</h2><strong id="narration-count" role="status">Checking the queue…</strong></div>
+    <progress id="narration-total-bar" aria-label="Sermons with completed audio" hidden></progress>
+    <p id="narration-current" class="muted"></p>
+    <progress id="narration-current-bar" aria-label="Segments finished for the current sermon" hidden></progress>
+    <p id="narration-timing" class="muted"></p>
+  </section>`;
+}
+
+async function refreshNarration() {
+  const panel = document.querySelector('#narration-progress');
+  if (!panel || document.hidden) return;
+  try {
+    const status = await request('/api/narration-status');
+    if (!panel.isConnected) return;
+    const count = panel.querySelector('#narration-count');
+    const label = `${status.done.toLocaleString()} of ${status.total.toLocaleString()} finished`;
+    if (count.textContent !== label) count.textContent = label;
+    const total = panel.querySelector('#narration-total-bar');
+    total.max = status.total;
+    total.value = status.done;
+    total.hidden = false;
+
+    const current = panel.querySelector('#narration-current');
+    const bar = panel.querySelector('#narration-current-bar');
+    if (status.current) {
+      const sermon = status.current;
+      current.textContent = `Rendering ${sermon.title} · ${sermon.done} of ${sermon.total} segments finished`;
+      bar.max = sermon.total;
+      bar.value = sermon.done;
+      bar.hidden = false;
+    } else {
+      current.textContent = {
+        complete: 'All recordings are available.',
+        running: 'Qwen is preparing the next sermon.',
+        stopped: 'The narration worker is stopped.',
+        idle: 'The narration worker has not started.',
+      }[status.state];
+      bar.hidden = true;
+    }
+    const timing = [];
+    if (status.elapsedSeconds != null) timing.push(`Queue running ${durationLabel(status.elapsedSeconds)}`);
+    if (status.paceSecondsPerSegment) timing.push(`Recent pace ${clockLabel(status.paceSecondsPerSegment)} per segment`);
+    if (status.estimatedSecondsRemaining != null) timing.push(`Rough estimate at this pace ${durationLabel(status.estimatedSecondsRemaining)} remaining`);
+    else if (status.state === 'running') timing.push('Waiting for enough completed segments to estimate the remaining time');
+    panel.querySelector('#narration-timing').textContent = timing.join(' · ');
+  } catch {
+    if (panel.isConnected) panel.querySelector('#narration-timing').textContent = 'Live status unavailable. Retrying automatically.';
+  }
+}
+
+function renderLibrary(timeline) {
+  const volumes = [...new Set(items.map(item => item.volume).filter(Boolean))];
+  const featured = ['preach-the-gospel', 'the-immutability-of-god', 'compel-them-to-come-in'].map(id => byId.get(id)).find(Boolean);
+  const volumeOptions = [['', 'All volumes'], ...volumes.map(n => [String(n), `Volume ${n}`]), ['supplement', 'Supplemental material']];
+  main.innerHTML = `<div class="stack">${timeline ? '' : `<section class="hero"><div><span class="eyebrow">Charles Haddon Spurgeon · 1834–1892</span><h1>Spurgeon's<br><em>Sermons</em></h1><p>Read the New Park Street and Metropolitan Tabernacle sermons, with your place and notes always close at hand.</p><div class="actions"><a class="button primary" href="#browse">Browse all volumes ↓</a>${featured ? `<a class="button" href="${sermonLink(featured.id)}">Read a sermon</a>` : ''}</div></div><figure class="portrait"><img src="/assets/spurgeon.jpg" width="204" height="242" alt="Historic photographic portrait of Charles Haddon Spurgeon"><figcaption>Charles Haddon Spurgeon, c. 1870s</figcaption></figure></section>${localNarration ? narrationPanel() : ''}${continueCards()}`}
+      <section id="browse"><div class="heading">${timeline ? '<h1>Preaching timeline</h1>' : '<h2>The sermon library</h2>'}<small id="count" aria-live="polite"></small></div>${timeline ? '<p class="muted">Source-reported preaching dates. Entries without a confirmed date follow the dated sermons.</p>' : ''}
+      <div class="filters"><label class="field search"><span>Search</span><input type="search" id="query" placeholder="Title, Scripture, or sermon number" value="${escape(selected.q)}"></label><label class="field"><span>Volume</span><select id="volume">${options(volumeOptions, selected.volume)}</select></label>${timeline ? '' : `<label class="field"><span>Order</span><select id="sort">${options([['printed', 'Volume order'], ['preached', 'Preached date'], ['title', 'Title A–Z']], selected.order)}</select></label>`}</div>
+      <div class="toolbar search-options">${localMobile ? '' : `<label><input id="full-text" type="checkbox" ${selected.fullText ? 'checked' : ''}> Search full sermon text</label>`}<div class="actions"><button id="volume-download" data-action="volume-download" hidden>Save volume text offline</button><a class="button" id="volume-epub" data-action="export-epub" href="#" hidden>Download EPUB</a><a class="button" id="epub-library" href="${url('/exports/spurgeons-sermons-epub-library.zip')}" download hidden>Download EPUB library</a></div></div><p id="volume-progress" class="muted" hidden></p><div class="toolbar" id="batch-status" aria-live="polite" hidden></div><div id="results"></div><div class="toolbar" id="pagination"></div></section></div>`;
+  searchResults(timeline);
+  if (localNarration && !timeline) refreshNarration();
+  document.querySelector('#full-text')?.addEventListener('change', event => {
+    selected.fullText = event.target.checked;
+    selected.page = 0;
+    searchResults(timeline);
+  });
+  for (const [id, key, event] of [['query', 'q', 'input'], ['volume', 'volume', 'change'], ['sort', 'order', 'change']]) {
+    document.querySelector(`#${id}`)?.addEventListener(event, e => { selected[key] = e.target.value; selected.page = 0; searchResults(timeline); });
+  }
+  if (location.hash === '#browse') document.querySelector('#browse').scrollIntoView();
+}
+
+async function renderCollection(mode, current) {
+  const downloaded = mode === 'downloads' ? new Set(await listDownloads()) : new Set();
+  if (current !== renderId) return;
+  const noted = new Set(Object.values(personal.entries).filter(entry => entry.value && entry.key.includes('/note/')).map(entry => entry.key.split('/')[0]));
+  const filters = [['all', 'All saved'], ['favorite', 'Favorites'], ['readDone', 'Read'], ['listenDone', 'Listened'], ['note', 'With notes']];
+  const matches = {
+    all: id => noted.has(id) || value(id, 'favorite') || value(id, 'readDone') || value(id, 'listenDone'),
+    note: id => noted.has(id),
+  };
+  const filter = matches[myLibraryFilter] || (id => value(id, myLibraryFilter));
+  const saved = items.filter(item => mode === 'downloads' ? downloaded.has(item.id) : filter(item.id));
+  const controls = mode === 'saved' ? `<div class="switches" role="group" aria-label="Filter your library">${filters.map(([key, label]) => `<button type="button" data-action="saved-filter" data-filter="${key}" aria-pressed="${key === myLibraryFilter}">${label}</button>`).join('')}</div>` : '';
+  const empty = mode === 'downloads' ? 'Sermons you save for offline use will appear here.' : myLibraryFilter === 'all' ? 'Favorites, completed sermons, and sermons with notes will appear here.' : 'No sermons match this filter.';
+  main.innerHTML = `<div class="heading"><h1>${mode === 'downloads' ? 'Downloads' : 'My library'}</h1><small>${saved.length} ${saved.length === 1 ? 'sermon' : 'sermons'}</small></div><div class="stack">${mode === 'saved' ? continueCards() : ''}${controls}${saved.length ? `<div class="results">${saved.map(item => row(item, false, mode === 'downloads')).join('')}</div>` : `<p class="message">${empty}</p>`}</div>`;
+}
+
+function notesFor(id) {
+  return Object.values(personal.entries).filter(entry => entry.key.startsWith(`${id}/note/`) && entry.value).sort((a, b) => b.changed - a.changed);
+}
+
+function currentAnchor() {
+  const paragraphs = [...main.querySelectorAll('.prose [id]')];
+  if (!paragraphs.length) return null;
+  return (paragraphs.find(node => node.getBoundingClientRect().bottom > 90) || paragraphs.at(-1)).id;
+}
+
+function notesMarkup(id) {
+  const notes = notesFor(id);
+  const draftKey = `spurgeon-draft/${profileKey()}/${id}`;
+  const draft = localStorage.getItem(draftKey) || '';
+  return `<h2>Private notes</h2><form id="notes-form" data-draft="${escape(draftKey)}"><label class="field"><span>Note</span><textarea maxlength="6000" name="note" required placeholder="Write a note about this sermon…">${escape(draft)}</textarea></label><p><button data-action="save-note" class="primary">Save note</button></p></form>${notes.map(note => `<div class="note"><small>${note.value.conflict ? 'Conflicting edit · ' : ''}${dateString(note.changed)}${note.value.seconds !== null ? ` · ${Math.floor(note.value.seconds / 60)}:${String(Math.floor(note.value.seconds % 60)).padStart(2, '0')}` : ''}</small><p>${escape(note.value.text)}</p><div class="actions">${note.value.anchor ? `<a class="button quiet" href="${sermonLink(id, note.value.anchor)}">Go to passage</a>` : ''}${note.value.seconds !== null ? `<button class="quiet" data-action="note-play" data-seconds="${note.value.seconds}" data-id="${id}">Play here</button>` : ''}<button class="quiet" data-action="edit-note" data-key="${note.key}">Edit</button><button class="quiet" data-action="delete-note" data-key="${note.key}">Delete</button></div></div>`).join('')}`;
+}
+
+function drawNotes(id) {
+  const panel = document.querySelector('#notes');
+  if (!panel) return;
+  panel.innerHTML = notesMarkup(id);
+  const form = panel.querySelector('form');
+  form.note.addEventListener('focus', () => {
+    if (form.dataset.editKey || form.dataset.noteAnchor !== undefined) return;
+    captureNoteLocation(form, id);
+  });
+  form.note.addEventListener('input', () => {
+    if (!form.dataset.editKey) localStorage.setItem(form.dataset.draft, form.note.value);
+  });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const text = form.note.value.trim();
+    if (!text) return;
+    const key = form.dataset.editKey || `note/${crypto.randomUUID()}`;
+    const existing = value(id, key);
+    form.querySelector('button').disabled = true;
+    const captured = form.dataset.noteSeconds;
+    const anchor = existing ? existing.anchor : (form.dataset.noteAnchor || currentAnchor());
+    const seconds = existing ? existing.seconds : captured === undefined ? null : Number(captured);
+    await store(id, key, { text, anchor, seconds }, form.dataset.base);
+    if (!form.dataset.editKey) localStorage.removeItem(form.dataset.draft);
+    drawNotes(id);
+    notify('Note saved');
+  });
+}
+
+function captureNoteLocation(form, id) {
+  const point = playing?.id === id ? playing.recording.paragraphs?.findLast(entry => entry.seconds <= audio.currentTime) : null;
+  form.dataset.noteAnchor = point?.anchor || currentAnchor() || '';
+  if (playing?.id === id && Number.isFinite(audio.currentTime)) form.dataset.noteSeconds = audio.currentTime;
+}
+
+async function openSermon(id, anchor, current) {
+  const item = byId.get(id);
+  if (!item) { main.innerHTML = '<p class="message">Sermon unavailable. <a href="#library">Return to the library</a></p>'; return; }
+  main.innerHTML = `<p class="message">Opening ${escape(item.title)}…</p>`;
+  const local = await download(id);
+  const [sermon, recording] = await Promise.all([
+    local?.text || content(`/library/sermons/${id}.json`).catch(() => null),
+    media(id, local)
+  ]);
+  if (current !== renderId) return;
+  const edition = sermon?.edition;
+  const serial = items.indexOf(item);
+  const previous = items[serial - 1];
+  const next = items[serial + 1];
+  const favorite = Boolean(value(id, 'favorite'));
+  const readDone = Boolean(value(id, 'readDone'));
+  const listenDone = Boolean(value(id, 'listenDone'));
+  const savedTime = recording ? resumePosition(recording, value(id, 'listen')) : 0;
+  const playLabel = recording?.excerpt ? 'Hear narration preview' : savedTime > 0 ? 'Resume listening' : 'Play sermon';
+  const when = sermon?.dates?.preachedOn || preachingDate(item) || (item.dateEvidence ? null : sermon?.preachedOn);
+  const published = item.publishedOn ? dateString(item.publishedOn) : item.publicationYear;
+  const sourceSummary = [item.scripture, when ? `Preached ${dateString(when)}` : 'Preached date unknown', published ? `Published ${published}` : '', estimatedTime(item)].filter(Boolean).map(escape).join(' · ');
+  const textActions = sermon ? `<button data-action="download" data-id="${id}">${local?.text ? 'Saved offline' : 'Save text offline'}</button>
+    <button data-action="export-text" data-id="${id}">Download text</button>` : '';
+  const audioActions = recording ? `<button data-action="download-audio" data-id="${id}">${local?.audio && local.recording?.edition === recording.edition ? 'Audio saved offline' : 'Save audio offline'}</button>
+    <button data-action="export-audio" data-id="${id}">${recording.excerpt ? 'Download preview MP3' : 'Download MP3'}</button>
+    <button data-action="current-passage">Current audio passage</button>` : '';
+  main.innerHTML = `<a class="button quiet" href="#library">← Library</a><header class="reader-head">
+    <p class="eyebrow">${escape(volumeName(item))}${item.number != null ? ` · Sermon ${escape(issueNumber(item))}` : ''}</p>
+    <h1>${escape(item.title)}</h1>
+    <p class="muted">${sourceSummary}</p>
+    <div class="actions">
+      <button class="star" data-action="favorite" data-id="${id}" aria-label="Favorite" aria-pressed="${favorite}">${favorite ? '★' : '☆'}</button>
+      <button data-action="focus-notes">Notes</button>${textActions}
+    </div></header>
+    ${recording ? `<section class="panel listening-panel" aria-label="Listen to this sermon">
+      <div><h2>Listen</h2><p class="muted">${recording.excerpt ? 'Narration preview' : recording.draft ? 'Full sermon · AI narration draft' : 'Full sermon · AI narration'} · ${clockLabel(recording.seconds)}</p>
+      <p class="muted" id="saved-audio-position">${savedTime > 0 ? `Saved position ${clockLabel(savedTime)}` : 'Your listening position saves automatically.'}</p></div>
+      <div class="actions"><button class="primary" data-action="play" data-id="${id}">${playLabel}</button>${audioActions}</div>
+    </section>` : ''}
+    <div class="reading-grid"><article class="prose" aria-label="Sermon text">${sermon ? sermon.blocks.map(block => { const tag = { heading: 'h2', quote: 'blockquote' }[block.type] || 'p'; return `<${tag} id="${escape(block.id)}">${escape(block.text)}</${tag}>`; }).join('') : `<p class="message">The transcript is unavailable on this device. If you're online, <a href="${escape(item.source)}" target="_blank" rel="noopener">read the archive copy ↗</a>.</p>`}</article>
+    <aside class="reader-side"><section class="panel"><h2>Reading settings</h2><label class="field"><span>Text size</span><select id="font-size">${options([['18','Small'],['21','Medium'],['25','Large'],['30','Extra large']], localStorage.getItem('spurgeon-font') || '21')}</select></label><p><button class="quiet" data-action="theme">◐ Change theme</button></p><div class="switches"><button data-action="readDone" data-id="${id}" aria-pressed="${readDone}">${readDone ? '✓ Read' : 'Mark read'}</button><button data-action="listenDone" data-id="${id}" aria-pressed="${listenDone}">${listenDone ? '✓ Listened' : 'Mark listened'}</button></div></section><section class="panel" id="notes"></section><section class="panel"><h2>Edition</h2><p>${escape(item.collection || 'Supplemental collection')}</p>${edition?.publisher ? `<p>${escape(edition.publisher)}</p>` : ''}<a href="${escape(item.source)}" target="_blank" rel="noopener">View transcription source ↗</a>${recording ? '<p>AI narration inspired by accounts of Spurgeon’s preaching. Audio released under CC0.</p>' : '<p class="muted">Narration is awaiting production.</p>'}</section></aside></div>
+    <div class="reader-footer">${previous ? `<a class="button" href="${sermonLink(previous.id)}">← Previous sermon</a>` : ''}${next ? `<a class="button" href="${sermonLink(next.id)}">Next sermon →</a>` : ''}</div>`;
+  reading = { id, sermon, recording, anchor: null, changed: false };
+  drawNotes(id);
+  document.querySelector('#font-size').addEventListener('change', event => {
+    localStorage.setItem('spurgeon-font', event.target.value);
+    applyFont();
+  });
+  const target = anchor || value(id, 'read')?.anchor;
+  if (target) requestAnimationFrame(() => document.getElementById(target)?.scrollIntoView());
+}
+
+function applyFont() {
+  const sizes = { 18: '18px', 21: '21px', 25: '25px', 30: '30px' };
+  document.documentElement.style.setProperty('--reading-size', sizes[localStorage.getItem('spurgeon-font')] || '21px');
+}
+
+function saveReading() {
+  if (!reading?.sermon || !reading.changed) return;
+  const anchor = currentAnchor();
+  if (anchor && anchor !== reading.anchor && anchor !== value(reading.id, 'read')?.anchor) {
+    reading.anchor = anchor;
+    store(reading.id, 'read', { anchor }).catch(() => {});
+  }
+  const last = main.querySelector('.prose :last-child');
+  if (last && last.getBoundingClientRect().bottom < window.innerHeight * 0.84 && !reading.finished && !value(reading.id, 'readDone')) {
+    reading.finished = true;
+    store(reading.id, 'readDone', true).then(() => {
+      const button = main.querySelector('[data-action=readDone]');
+      if (button?.dataset.id === reading?.id) {
+        button.setAttribute('aria-pressed', 'true');
+        button.textContent = '✓ Read';
+      }
+    }).catch(() => {});
+  }
+}
+
+async function render() {
+  saveReading();
+  searchGeneration++;
+  document.title = "Spurgeon's Sermons";
+  const current = ++renderId;
+  reading = null;
+  const [, directId] = /^\/sermon\/([a-z0-9-]+)\/?$/.exec(location.pathname) || [];
+  const [raw, id, anchor] = (location.hash.slice(1) || (directId ? `sermon/${directId}` : 'library')).split('/');
+  const page = ['timeline', 'saved', 'downloads', 'sermon'].includes(raw) ? raw : 'library';
+  document.querySelectorAll('nav a').forEach(node => node.dataset.nav === page ? node.setAttribute('aria-current','page') : node.removeAttribute('aria-current'));
+  if (raw !== 'browse') {
+    history.scrollRestoration = 'manual';
+    window.scrollTo(0, 0);
+  }
+  if (page === 'sermon') {
+    if (byId.has(id)) document.title = `${byId.get(id).title} · Spurgeon's Sermons`;
+    await openSermon(id, anchor, current);
+  } else if (page === 'saved' || page === 'downloads') await renderCollection(page, current);
+  else renderLibrary(page === 'timeline');
+}
+
+async function saveText(id) {
+  const text = await download(id).then(item => item?.text) || (reading?.id === id ? reading.sermon : null) || await content(`/library/sermons/${id}.json`);
+  return saveDownload(id, { text });
+}
+
+async function saveFile(blob, filename) {
+  const native = window.Capacitor;
+  if (native?.isNativePlatform() && native.isPluginAvailable('Filesystem') && native.isPluginAvailable('Share')) {
+    const data = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result.split(',')[1]);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(blob);
+    });
+    const file = await native.Plugins.Filesystem.writeFile({ path: filename, data, directory: 'CACHE' });
+    await native.Plugins.Share.share({ title: filename, files: [file.uri] });
+    return;
+  }
+  const source = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = source;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(source), 1000);
+}
+
+function exportText(sermon) {
+  const text = [sermon.title, sermon.collection, sermon.scripture, ...sermon.blocks.map(block => block.text), sermon.source].filter(Boolean).join('\n\n');
+  return saveFile(new Blob([text], { type: 'text/plain;charset=utf-8' }), `${sermon.id}.txt`);
+}
+
+async function fetchAudio(id, recording) {
+  const response = await fetch(url(audioPath(id, recording)));
+  if (!response.ok) throw new Error('Audio download failed');
+  const blob = await response.blob();
+  if (recording.bytes && recording.bytes !== blob.size) throw new Error('The audio download was incomplete');
+  return blob;
+}
+
+async function downloadVolume() {
+  if (downloadTask) { downloadTask.cancelled = true; return; }
+  const target = items.filter(item => item.volume === Number(selected.volume));
+  const state = downloadTask = { cancelled: false, done: 0, failed: 0 };
+  const status = document.querySelector('#batch-status');
+  status.hidden = false;
+  status.innerHTML = '<small role="status"></small><button data-action="volume-download">Stop</button>';
+  const progress = status.querySelector('small');
+  let index = 0;
+  async function worker() {
+    while (!state.cancelled && index < target.length) {
+      const item = target[index++];
+      try { await saveText(item.id); state.done++; } catch { state.failed++; }
+      progress.textContent = `${state.done} of ${target.length} saved${state.failed ? ` · ${state.failed} unavailable` : ''}`;
+    }
+  }
+  try {
+    await Promise.all([worker(), worker(), worker()]);
+    status.querySelector('button').remove();
+    notify(`${state.done} sermons saved for offline reading${state.failed ? `; ${state.failed} unavailable` : ''}`);
+  } finally { downloadTask = null; }
+}
+
+async function startAudio(id, seconds) {
+  const local = await download(id);
+  const recording = (reading?.id === id ? reading.recording : null) || await media(id, local);
+  if (!recording) { notify('Narration is awaiting production'); return; }
+  if (playing?.id !== id || playing.recording.edition !== recording.edition) {
+    checkpointAudio(true);
+    if (playing?.blob) URL.revokeObjectURL(playing.blob);
+    const blob = local?.audio && local.recording?.edition === recording.edition ? URL.createObjectURL(local.audio) : null;
+    playing = { id, recording, blob };
+    const saved = value(id, 'listen');
+    const at = seconds ?? resumePosition(recording, saved);
+    audio.src = blob || url(audioPath(id, recording));
+    audio.currentTime = at;
+    audio.playbackRate = Number(speed.value);
+    listenSaved = at;
+    document.querySelector('#player-title').textContent = `${byId.get(id).title}${recording.excerpt ? ' · Preview' : recording.draft ? ' · Draft' : ''}`;
+    player.hidden = false;
+    document.body.classList.add('playing');
+    if ('mediaSession' in navigator && 'MediaMetadata' in window) {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: byId.get(id).title, artist: 'Charles Haddon Spurgeon · AI narration', album: 'Spurgeon’s Sermons' });
+      for (const [action, offset] of [['seekbackward', -15], ['seekforward', 15]]) {
+        try { navigator.mediaSession.setActionHandler(action, event => seekAudio(event.seekOffset ? Math.sign(offset) * event.seekOffset : offset)); } catch { /* Media Session support varies. */ }
+      }
+    }
+  } else if (seconds !== undefined) audio.currentTime = seconds;
+  await audio.play();
+}
+
+function resumePosition(recording, saved) {
+  if (!saved || !Number.isFinite(saved.seconds)) return 0;
+  let seconds = saved.seconds;
+  if (saved.edition !== recording.edition && saved.anchor) {
+    const paragraphs = recording.paragraphs || [];
+    const index = paragraphs.findIndex(point => point.anchor === saved.anchor);
+    if (index >= 0) {
+      const start = paragraphs[index].seconds;
+      const end = paragraphs[index + 1]?.seconds ?? recording.seconds;
+      seconds = Math.min(start + (saved.offset || 0), end);
+    }
+  }
+  return seconds >= recording.seconds - 1 ? 0 : Math.max(0, seconds);
+}
+
+function seekAudio(offset) {
+  if (!playing || !Number.isFinite(audio.duration)) return;
+  audio.currentTime = Math.max(0, Math.min(audio.duration, audio.currentTime + offset));
+}
+
+function checkSleepTimer() {
+  if (!sleepDeadline) return;
+  const remaining = sleepDeadline - Date.now();
+  if (remaining <= 0) {
+    audio.pause();
+    setSleepTimer(0);
+  } else {
+    const status = document.querySelector('#sleep-status');
+    status.textContent = `Pauses in ${Math.ceil(remaining / 60000)} min`;
+    status.hidden = false;
+  }
+}
+
+function setSleepTimer(minutes) {
+  clearTimeout(sleepTimeout);
+  sleepDeadline = minutes ? Date.now() + minutes * 60000 : 0;
+  if (minutes) {
+    sleepTimeout = setTimeout(checkSleepTimer, minutes * 60000);
+    checkSleepTimer();
+  } else {
+    sleepTimer.value = '0';
+    document.querySelector('#sleep-status').hidden = true;
+  }
+}
+
+function checkpointAudio(force = false) {
+  if (!playing || !audio.readyState || !Number.isFinite(audio.currentTime)) return;
+  if (force || Math.abs(audio.currentTime - listenSaved) >= 2) {
+    listenSaved = audio.currentTime;
+    const point = playing.recording.paragraphs?.findLast(entry => entry.seconds <= listenSaved);
+    store(playing.id, 'listen', { seconds: listenSaved, edition: playing.recording.edition,
+      anchor: point?.anchor, offset: point ? listenSaved - point.seconds : undefined }).catch(() => {});
+    if (force && reading?.id === playing.id) {
+      const status = document.querySelector('#saved-audio-position');
+      if (status && listenSaved > 0) status.textContent = `Saved position ${clockLabel(listenSaved)}`;
+    }
+  }
+}
+
+function markAudioPassage() {
+  const point = playing && playing.id === reading?.id ? playing.recording.paragraphs?.findLast(entry => entry.seconds <= audio.currentTime) : null;
+  const paragraph = point ? document.getElementById(point.anchor) : null;
+  if (paragraph !== markedParagraph) {
+    markedParagraph?.removeAttribute('data-playing');
+    paragraph?.setAttribute('data-playing', '');
+    markedParagraph = paragraph;
+  }
+}
+
+function renderAccount() {
+  if (localMobile) {
+    accountBody.innerHTML = '<h2 id="account-title">On this device</h2><p>Progress, favorites, and notes are saved locally. Account sync will be available in the connected mobile build.</p><button data-action="export-activity">Export my library</button>';
+    dialog.showModal();
+    return;
+  }
+  const actionButtons = `<div class="actions"><button data-action="sync">Sync now</button><button data-action="logout">Sign out</button><button data-action="export-activity">Export my library</button><button class="quiet" data-action="delete-account">Delete account</button></div>`;
+  const signIn = `<h2 id="account-title">Sync your library</h2><p class="muted">${needsSignIn ? 'Sign in again to send the changes saved on this device.' : 'Sign in to sync progress, favorites, and private notes.'}</p><form id="signin" class="stack"><label class="field"><span>Email</span><input name="email" type="email" required autocomplete="email" value="${escape(email)}"></label><label class="field"><span>Password</span><input name="password" type="password" minlength="10" maxlength="128" required autocomplete="current-password"></label><label><input name="merge" type="checkbox" checked> Include guest activity from this device</label><div class="actions"><button class="primary" name="action" value="login">Sign in</button><button name="action" value="signup">Create account</button><button type="button" class="quiet" data-action="export-activity">Export my library</button></div><p id="account-error" role="status"></p></form>`;
+  accountBody.innerHTML = email && !needsSignIn ? `<h2 id="account-title">Your account</h2><p>${escape(email)}</p><p class="muted">${personal.pending.length ? `${personal.pending.length} changes waiting to sync.` : 'Your notes, favorites, and progress sync on this server.'}</p>${actionButtons}` : signIn;
+  const form = document.querySelector('#signin');
+  if (form) {
+    form.merge.style.width = 'auto';
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const inputs = Object.fromEntries(new FormData(form));
+      const buttons = [...form.querySelectorAll('button')];
+      buttons.forEach(button => { button.disabled = true; });
+      try {
+        const result = await request(`/api/${event.submitter?.value || 'login'}`, { email: inputs.email, password: inputs.password });
+        checkpointAudio(true);
+        saveReading();
+        reading = null;
+        closeAudio();
+        email = result.email;
+        needsSignIn = false;
+        localStorage.setItem('spurgeon-profile', email);
+        if (inputs.merge) await mergeGuest(email);
+        personal = await profile(email);
+        await synchronize();
+        updateAccountStatus();
+        dialog.close();
+        await render();
+      } catch (error) { document.querySelector('#account-error').textContent = error.message; }
+      finally { buttons.forEach(button => { button.disabled = false; }); }
+    });
+  }
+  if (!dialog.open) dialog.showModal();
+}
+
+async function exportActivity() {
+  await synchronize();
+  const saved = await profile(profileKey());
+  const entries = Object.values(saved.entries).filter(entry => entry.value !== null);
+  const data = JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), entries }, null, 2);
+  await saveFile(new Blob([data], { type: 'application/json' }), 'spurgeons-sermons-library.json');
+}
+
+function showAccountDeletion() {
+  accountBody.innerHTML = `<h2 id="account-title">Delete account</h2><p>This removes the notes, favorites, and progress for ${escape(email)} from the server and this device.</p><form id="delete-account" class="stack"><label class="field"><span>Confirm password</span><input type="password" name="password" required autocomplete="current-password"></label><div class="actions"><button type="submit" class="primary">Permanently delete account</button><button type="button" data-action="account">Cancel</button></div><p id="account-error" role="status"></p></form>`;
+  const form = document.querySelector('#delete-account');
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const owner = email;
+    const password = new FormData(form).get('password');
+    const submit = form.querySelector('button[type=submit]');
+    submit.disabled = true;
+    deletingAccount = true;
+    try {
+      await request('/api/delete-account', { password });
+      reading = null;
+      closeAudio();
+      email = null;
+      needsSignIn = false;
+      localStorage.removeItem('spurgeon-profile');
+      const draftPrefix = `spurgeon-draft/${owner}/`;
+      for (const key of Object.keys(localStorage)) if (key.startsWith(draftPrefix)) localStorage.removeItem(key);
+      await forgetProfile(owner);
+      personal = await profile('guest');
+      updateAccountStatus();
+      dialog.close();
+      await render();
+      notify('Account deleted');
+    } catch (error) { form.querySelector('#account-error').textContent = error.message; }
+    finally { deletingAccount = false; submit.disabled = false; }
+  });
+}
+
+function closeAudio() {
+  if (!playing) return;
+  checkpointAudio(true);
+  const blob = playing.blob;
+  playing = null;
+  audio.pause();
+  audio.removeAttribute('src');
+  audio.load();
+  if (blob) URL.revokeObjectURL(blob);
+  player.hidden = true;
+  setSleepTimer(0);
+  markAudioPassage();
+  document.body.classList.remove('playing');
+  if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
+}
+
+document.addEventListener('click', async event => {
+  const button = event.target.closest('[data-action]');
+  if (!button) return;
+  const { action, id, key } = button.dataset;
+  if (action === 'save-note') return;
+  event.preventDefault();
+  try {
+    if (action === 'favorite' || action === 'readDone' || action === 'listenDone') {
+      const next = !value(id, action);
+      await store(id, action, next);
+      button.setAttribute('aria-pressed', next);
+      button.textContent = action === 'favorite' ? (next ? '★' : '☆') : action === 'readDone' ? (next ? '✓ Read' : 'Mark read') : (next ? '✓ Listened' : 'Mark listened');
+      if (location.hash === '#saved') await render();
+    } else if (action === 'next' || action === 'prev') {
+      selected.page += action === 'next' ? 1 : -1;
+      drawResults(location.hash === '#timeline');
+      document.querySelector('#results').scrollIntoView({ block: 'start' });
+      document.querySelector('#results .title')?.focus({ preventScroll: true });
+    } else if (action === 'theme') {
+      const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = theme;
+      localStorage.setItem('spurgeon-theme', theme);
+    } else if (action === 'download') {
+      await saveText(id);
+      button.textContent = 'Saved offline';
+      navigator.storage?.persist?.().catch(() => {});
+      notify('Sermon text saved for offline reading');
+    } else if (action === 'export-text' && reading?.sermon) await exportText(reading.sermon);
+    else if (action === 'export-epub') {
+      const volume = selected.volume;
+      const response = await fetch(button.href);
+      if (!response.ok) throw new Error('The EPUB is available after all indexed texts for this volume are imported');
+      await saveFile(await response.blob(), `spurgeon-volume-${volume}.epub`);
+    }
+    else if (action === 'volume-download') await downloadVolume();
+    else if (action === 'remove-download') { await removeDownload(id); await render(); }
+    else if (action === 'play' || action === 'note-play') await startAudio(id, action === 'note-play' ? Number(button.dataset.seconds) : undefined);
+    else if (action === 'focus-notes' || action === 'player-note') {
+      if (action === 'player-note' && playing?.id !== reading?.id) {
+        if (!playing) return;
+        history.replaceState(null, '', sermonLink(playing.id));
+        await render();
+      }
+      const form = document.querySelector('#notes-form');
+      if (form && reading) {
+        if (!form.dataset.editKey && form.dataset.noteAnchor === undefined) captureNoteLocation(form, reading.id);
+        form.note.focus();
+      }
+    } else if (action === 'current-passage') {
+      markAudioPassage();
+      if (markedParagraph) markedParagraph.scrollIntoView({ block: 'center' });
+      else notify('Start this sermon to jump to the audio passage');
+    }
+    else if (action === 'close-player') closeAudio();
+    else if (action === 'playback-options') { checkSleepTimer(); playbackDialog.showModal(); }
+    else if (action === 'audio-skip') seekAudio(Number(button.dataset.offset));
+    else if (action === 'saved-filter') {
+      myLibraryFilter = button.dataset.filter;
+      await renderCollection('saved', renderId);
+      main.querySelector(`[data-filter="${myLibraryFilter}"]`)?.focus({ preventScroll: true });
+    }
+    else if (action === 'download-audio' || action === 'export-audio') {
+      button.disabled = true;
+      try {
+        const local = await download(id);
+        const recording = (reading?.id === id ? reading.recording : null) || await media(id, local);
+        if (!recording) throw new Error('No available narration');
+        const blob = local?.audio && local.recording?.edition === recording.edition ? local.audio : await fetchAudio(id, recording);
+        if (action === 'export-audio') {
+          await saveFile(blob, `${id}${recording.excerpt ? '-preview' : ''}.mp3`);
+          return;
+        }
+        await saveDownload(id, { audio: blob, recording });
+        button.textContent = 'Audio saved offline';
+        navigator.storage?.persist?.().catch(() => {});
+        notify('Narration saved for offline listening');
+      } finally { button.disabled = false; }
+    } else if (action === 'edit-note') {
+      const note = personal.entries[key];
+      const form = document.querySelector('#notes-form');
+      form.dataset.editKey = key.split('/').slice(1).join('/');
+      form.dataset.base = note.version;
+      form.note.value = note.value.text;
+      form.note.focus();
+    } else if (action === 'delete-note') {
+      const [sermon, ...kind] = key.split('/');
+      await store(sermon, kind.join('/'), null);
+      drawNotes(sermon);
+      notify('Note deleted');
+    } else if (action === 'account') renderAccount();
+    else if (action === 'sync') { await synchronize(); renderAccount(); }
+    else if (action === 'export-activity') await exportActivity();
+    else if (action === 'delete-account') showAccountDeletion();
+    else if (action === 'logout') {
+      saveReading();
+      reading = null;
+      closeAudio();
+      await synchronize();
+      await request('/api/logout', {});
+      email = null;
+      needsSignIn = false;
+      localStorage.removeItem('spurgeon-profile');
+      personal = await profile('guest');
+      updateAccountStatus();
+      dialog.close();
+      await render();
+    }
+  } catch (error) { notify(error.message || 'That action is unavailable'); }
+});
+
+window.addEventListener('scroll', () => { if (reading) reading.changed = true; }, { passive: true });
+window.addEventListener('hashchange', () => render().catch(error => notify(error.message)));
+window.addEventListener('online', synchronize);
+window.addEventListener('pagehide', () => { saveReading(); checkpointAudio(true); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { saveReading(); checkpointAudio(true); }
+  else { checkSleepTimer(); synchronize(); refreshNarration(); }
+});
+setInterval(saveReading, 1100);
+setInterval(synchronize, 30000);
+if (localNarration) setInterval(refreshNarration, 15000);
+audio.addEventListener('timeupdate', () => { checkpointAudio(); markAudioPassage(); if (sleepDeadline && Date.now() >= sleepDeadline) checkSleepTimer(); });
+audio.addEventListener('pause', () => checkpointAudio(true));
+audio.addEventListener('seeked', () => checkpointAudio(true));
+audio.addEventListener('ended', () => {
+  checkpointAudio(true);
+  if (playing && !playing.recording.excerpt) store(playing.id, 'listenDone', true).catch(() => {});
+});
+speed.addEventListener('change', () => { audio.playbackRate = Number(speed.value); localStorage.setItem('spurgeon-speed', speed.value); });
+sleepTimer.addEventListener('change', () => setSleepTimer(Number(sleepTimer.value)));
+
+async function initialize() {
+  document.documentElement.dataset.theme = localStorage.getItem('spurgeon-theme') || 'light';
+  applyFont();
+  const savedSpeed = localStorage.getItem('spurgeon-speed');
+  if ([...speed.options].some(option => option.value === savedSpeed)) speed.value = savedSpeed;
+  if (!apiOrigin && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+  personal = await profile(profileKey());
+  updateAccountStatus();
+  const data = await content('/library/catalog.json').catch(() => download(catalogKey).then(result => result?.text));
+  if (!data?.items) throw new Error('The sermon catalog is unavailable. Connect to the library server and try again.');
+  items = data.items;
+  byId = new Map(items.map(item => [item.id, item]));
+  saveDownload(catalogKey, { text: data }).catch(() => {});
+  await render();
+  if (!localMobile) {
+    fetch(url('/exports/spurgeons-sermons-epub-library.zip'), { method: 'HEAD', signal: AbortSignal.timeout(5000) }).then(response => {
+      hasLibraryExport = response.ok && response.headers.get('content-type') === 'application/zip';
+      const link = document.querySelector('#epub-library');
+      if (link) link.hidden = Boolean(selected.volume) || !hasLibraryExport;
+    }).catch(() => {});
+  }
+  const session = await request('/api/session').catch(() => null);
+  if (session?.email && session.email !== email) {
+    email = session.email;
+    needsSignIn = false;
+    localStorage.setItem('spurgeon-profile', email);
+    personal = await profile(profileKey());
+    updateAccountStatus();
+    await render();
+  }
+  await synchronize();
+}
+
+initialize().catch(error => { main.innerHTML = `<p class="message">${escape(error.message)}</p>`; });
