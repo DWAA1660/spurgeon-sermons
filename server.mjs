@@ -9,8 +9,10 @@ import { promisify } from 'node:util';
 import { createLibrarySearch } from './library-search.mjs';
 import { volumeEpub } from './epub.mjs';
 import { narrationStatus } from './narration-status.mjs';
+import { createWorkerApi } from './worker-api.mjs';
 
 const root = fileURLToPath(new URL('./public/', import.meta.url));
+try { process.loadEnvFile(fileURLToPath(new URL('./.env', import.meta.url))); } catch {}
 const narrationWork = fileURLToPath(new URL('./.work/', import.meta.url));
 const defaults = fileURLToPath(new URL('./data/', import.meta.url));
 const data = resolve(process.env.SPURGEON_DATA_DIR || defaults);
@@ -26,6 +28,7 @@ const hash = (value) => createHash('sha256').update(value).digest('hex');
 mkdirSync(data, { recursive: true });
 const db = new DatabaseSync(join(data, 'account.sqlite'));
 const search = createLibrarySearch(data, root);
+const workerApi = createWorkerApi({ root, narrationWork, token: process.env.SPURGEON_WORKER_TOKEN || '' });
 db.exec(`PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
   CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, password TEXT NOT NULL);
@@ -231,7 +234,10 @@ const server = createServer(async (request, response) => {
     const path = decodeURIComponent(url.pathname);
     if (path === '/api/health' && request.method === 'GET') return json(response, 200, { ok: true });
     if (path === '/api/narration-status' && request.method === 'GET') {
-      return json(response, 200, await narrationStatus(root, narrationWork));
+      return json(response, 200, await narrationStatus(root, narrationWork, Date.now(), workerApi.activeWorkers()));
+    }
+    if (path.startsWith('/api/worker/')) {
+      return await workerApi.handle(request, response, path);
     }
     if (path === '/api/catalog-status' && request.method === 'GET') {
       const files = await readdir(join(root, 'library', 'sermons')).catch(() => []);

@@ -48,7 +48,7 @@ function recentPace(clips) {
   return times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2;
 }
 
-export async function narrationStatus(root, work, now = Date.now()) {
+export async function narrationStatus(root, work, now = Date.now(), remoteWorkers = []) {
   const pidPath = join(work, 'narration-full.pid');
   const [catalog, audio, pidFile, pidInfo, log] = await Promise.all([
     readFile(join(root, 'library', 'catalog.json'), 'utf8').then(JSON.parse),
@@ -61,16 +61,36 @@ export async function narrationStatus(root, work, now = Date.now()) {
   const files = new Set(audio.filter(entry => entry.isFile()).map(entry => entry.name));
   const remaining = sermons.filter(item => !files.has(`${item.id}.mp3`) || !files.has(`${item.id}.json`));
   const running = workerRunning(Number(pidFile.trim()));
+  const byId = new Map(sermons.map(item => [item.id, item]));
+  const activeRemote = remoteWorkers.map(entry => {
+    const item = byId.get(entry.slug);
+    return {
+      worker: entry.worker,
+      slug: entry.slug,
+      title: item?.title ?? entry.slug,
+      volume: item?.volume ?? null,
+      done: entry.done,
+      total: entry.total,
+    };
+  });
+  const anyRunning = running || activeRemote.length > 0;
   const status = {
     total: sermons.length,
     done: sermons.length - remaining.length,
-    state: remaining.length === 0 ? 'complete' : running ? 'running' : pidInfo ? 'stopped' : 'idle',
+    state: remaining.length === 0 ? 'complete' : anyRunning ? 'running' : pidInfo ? 'stopped' : 'idle',
     elapsedSeconds: running && pidInfo ? Math.max(0, Math.round((now - pidInfo.mtimeMs) / 1000)) : null,
     current: null,
     paceSecondsPerSegment: null,
     estimatedSecondsRemaining: null,
+    ...(activeRemote.length ? { workers: activeRemote } : {}),
   };
-  if (!running) return status;
+  if (!running) {
+    if (activeRemote.length) {
+      const lead = activeRemote[0];
+      status.current = { title: lead.title, volume: lead.volume, done: lead.done, total: lead.total };
+    }
+    return status;
+  }
   const match = [...log.matchAll(/^([a-z0-9-]+): segment (\d+)[^\d\r\n]+(\d+) of (\d+)\s*$/gm)].at(-1);
   const item = match && remaining.find(entry => entry.id === match[1]);
   if (!item) return status;

@@ -4,9 +4,14 @@ import argparse
 import gc
 import hashlib
 import json
+import os
 import re
 import shutil
+import socket
 import subprocess
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import imageio_ffmpeg
@@ -53,9 +58,20 @@ def arguments():
     parser.add_argument("--batch-size", type=int, help="Group missing segments for Qwen inference")
     parser.add_argument("--dry-run", action="store_true", help="Print the selected titles without running a model")
     parser.add_argument("--stream-drafts", action="store_true", help="Make each finished draft playable automatically")
+    parser.add_argument("--server", help="Remote Spurgeon server URL (e.g. https://spurgeon.faithcentral.app)")
+    parser.add_argument("--token", help="Worker Bearer token (or set SPURGEON_WORKER_TOKEN)")
+    parser.add_argument("--worker-name", default=socket.gethostname(), help="Worker label reported to --server")
+    parser.add_argument("--cpu-threads", type=int, help="Maximum PyTorch CPU threads when running on CPU")
     parser.add_argument("--segments", type=int, nargs="+", help="One-based segment numbers to repair")
     parser.add_argument("--take", type=int, default=1, help="Choose an alternate deterministic repair take")
     args = parser.parse_args()
+    if args.server:
+        args.server = args.server.rstrip("/")
+        args.token = args.token or os.environ.get("SPURGEON_WORKER_TOKEN", "").strip()
+        if not args.token and not args.dry_run:
+            parser.error("--server requires --token or SPURGEON_WORKER_TOKEN")
+    if args.cpu_threads is not None and args.cpu_threads < 1:
+        parser.error("--cpu-threads must be positive")
     if args.repair and (not args.segments or args.take < 1):
         parser.error("--repair requires --segments and a positive --take")
     if args.volume is not None and not 1 <= args.volume <= 63:
@@ -73,7 +89,7 @@ def arguments():
         if not args.all or not match or int(match[1]) > int(match[2]):
             parser.error("--shard requires --all and a valid PART/TOTAL, such as 1/3")
         args.shard = (int(match[1]), int(match[2]))
-    if args.reference is not None and not args.reference.is_file():
+    if args.reference is not None and not args.reference.is_file() and not args.server:
         parser.error("--reference must point to an existing WAV file")
     return args
 
@@ -87,6 +103,112 @@ def model(name, device):
 def file_hash(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+class RemoteHub:
+    def __init__(self, base_url, token, worker_name):
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.worker_name = worker_name
+
+    def _headers(self, extra=None):
+        headers = {"User-Agent": "spurgeon-narrate-worker/1.0"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _request(self, method, path, data=None, headers=None, timeout=120, retries=3):
+        url = f"{self.base_url}{path}"
+        last_error = None
+        for attempt in range(1, retries + 1):
+            req = urllib.request.Request(url, data=data, headers=self._headers(headers), method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return resp.status, dict(resp.headers.items()), resp.read()
+            except urllib.error.HTTPError as error:
+                body = error.read().decode("utf-8", errors="replace")
+                if error.code < 500 or attempt == retries:
+                    raise RuntimeError(f"{method} {path} failed ({error.code}): {body}") from error
+                last_error = error
+            except Exception as error:
+                if attempt == retries:
+                    raise
+                last_error = error
+            time.sleep(min(15, 2 ** attempt))
+        raise last_error
+
+    def download_file(self, path, destination, expected_header_sha=None):
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        _, headers, payload = self._request("GET", path, timeout=120)
+        if expected_header_sha:
+            expected = headers.get(expected_header_sha) or headers.get(expected_header_sha.lower())
+            if expected and hashlib.sha256(payload).hexdigest() != expected.lower():
+                raise ValueError(f"Checksum mismatch downloading {path}")
+        staged = destination.with_suffix(destination.suffix + ".tmp")
+        staged.write_bytes(payload)
+        staged.replace(destination)
+
+    def ensure_catalog(self, library_dir):
+        catalog = library_dir / "catalog.json"
+        if not catalog.is_file():
+            print(f"Downloading catalog.json from {self.base_url}", flush=True)
+            self.download_file("/library/catalog.json", catalog)
+        return catalog
+
+    def ensure_sermon(self, library_dir, slug):
+        sermon_path = library_dir / "sermons" / f"{slug}.json"
+        if not sermon_path.is_file():
+            self.download_file(f"/library/sermons/{slug}.json", sermon_path)
+        return sermon_path
+
+    def ensure_reference(self, reference_path):
+        if not reference_path.is_file():
+            print(f"Downloading narrator-reference.wav from {self.base_url}", flush=True)
+            self.download_file("/api/worker/reference.wav", reference_path, expected_header_sha="X-Reference-Sha256")
+        return reference_path
+
+    def completed_slugs(self):
+        _, _, payload = self._request("GET", "/api/worker/completed", timeout=60)
+        return set(json.loads(payload.decode("utf-8")).get("completed", []))
+
+    def heartbeat(self, slug, done, total):
+        try:
+            body = json.dumps({"worker": self.worker_name, "slug": slug, "done": done, "total": total}).encode("utf-8")
+            self._request("POST", "/api/worker/heartbeat", data=body, headers={"Content-Type": "application/json"}, timeout=15, retries=1)
+        except Exception:
+            pass
+
+    def publish_remote(self, manifest, library, draft=True):
+        record = json.loads(manifest.read_text(encoding="utf-8"))
+        slug = record["id"]
+        if not re.fullmatch(r"[a-z0-9-]+", slug) or record.get("excerpt"):
+            raise ValueError("Remote publish requires a complete sermon")
+        audio = manifest.with_name(f"{slug}.mp3")
+        text = library / "sermons" / f"{slug}.json"
+        audio_sha = file_hash(audio)
+        if audio_sha != record["audioHash"] or file_hash(text) != record["sourceHash"]:
+            raise ValueError("The recording or its source text has changed since generation")
+        audio_bytes = audio.read_bytes()
+        self._request(
+            "PUT",
+            f"/api/worker/audio/{slug}.mp3",
+            data=audio_bytes,
+            headers={"Content-Type": "audio/mpeg", "X-Audio-Sha256": audio_sha},
+            timeout=300,
+            retries=3,
+        )
+        record["draft"] = draft
+        self._request(
+            "PUT",
+            f"/api/worker/audio/{slug}.json",
+            data=json.dumps(record, indent=2).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            timeout=60,
+            retries=3,
+        )
+        print(f"Published to {self.base_url}: {slug}{' (draft)' if draft else ''}", flush=True)
 
 
 def split_text(text, limit=430):
@@ -212,7 +334,7 @@ def write_draft(sermon, origin, folder, segments, reference_sha, excerpt, repair
     print(f"Review manifest: {manifest}", flush=True)
 
 
-def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size):
+def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size, hub=None):
     sermon = json.loads(origin.read_text(encoding="utf-8"))
     slug = sermon["id"]
     segments = narration_segments(sermon)
@@ -232,6 +354,9 @@ def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size)
             print(f"Already rendered: {slug} ({edition})", flush=True)
             return manifest
     pending = [(index, segment[1]) for index, segment in enumerate(segments, 1) if not (folder / f"{index:05d}.wav").is_file()]
+    done_count = len(segments) - len(pending)
+    if hub and pending:
+        hub.heartbeat(slug, done_count, len(segments))
     for offset in range(0, len(pending), batch_size):
         batch = pending[offset : offset + batch_size]
         print(f"{slug}: segment {batch[0][0]}–{batch[-1][0]} of {len(segments)}", flush=True)
@@ -246,14 +371,17 @@ def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size)
             clips = [synthesize(narrator, prompt, text) for _, text in batch]
         for (index, _), clip in zip(batch, clips):
             write_segment(folder / f"{index:05d}.wav", clip)
+        done_count += len(batch)
+        if hub:
+            hub.heartbeat(slug, done_count, len(segments))
     write_draft(sermon, origin, folder, segments, reference_sha, excerpt)
     return manifest
 
 
-def ordered_sermons(args):
+def ordered_sermons(args, hub=None):
     if not (args.volume or args.all):
         return args.sermons
-    catalog = args.library_dir / "catalog.json"
+    catalog = hub.ensure_catalog(args.library_dir) if hub else (args.library_dir / "catalog.json")
     entries = json.loads(catalog.read_text(encoding="utf-8"))["items"]
     titles = [item["id"] for item in entries if (args.all or item["volume"] == args.volume)
               and item["kind"] not in {"guest contribution", "proceedings"} and not item.get("linkOnly")]
@@ -338,6 +466,7 @@ def already_streaming(slug, source, reference_sha, target):
 
 def main():
     args = arguments()
+    hub = RemoteHub(args.server, args.token, args.worker_name) if args.server else None
     if args.approve:
         publish(args.approve, args.library_dir, args.audio_dir)
         return
@@ -345,18 +474,25 @@ def main():
         publish(args.publish_preview, args.library_dir, args.audio_dir, preview=True)
         return
     if args.publish_draft:
-        publish(args.publish_draft, args.library_dir, args.audio_dir, draft=True)
+        if hub:
+            hub.publish_remote(args.publish_draft, args.library_dir, draft=True)
+        else:
+            publish(args.publish_draft, args.library_dir, args.audio_dir, draft=True)
         return
-    titles = ordered_sermons(args)
+    titles = ordered_sermons(args, hub=hub)
     if args.dry_run:
         print(f"{len(titles)} catalog entries selected")
         print("\n".join(titles))
         return
     args.work_dir.mkdir(parents=True, exist_ok=True)
     if args.device == "cpu":
-        torch.set_num_threads(min(6, torch.get_num_threads()))
+        threads = args.cpu_threads or min(6, torch.get_num_threads())
+        torch.set_num_threads(threads)
     reference_path = args.reference or args.work_dir / "narrator-reference.wav"
-    make_reference(reference_path, args.device)
+    if hub:
+        hub.ensure_reference(reference_path)
+    else:
+        make_reference(reference_path, args.device)
     if not titles and not args.repair:
         return
     narrator = model(BASE, args.device)
@@ -366,20 +502,28 @@ def main():
         repair_draft(args, narrator, prompt, reference_sha)
         return
     batch_size = args.batch_size or (4 if args.device.startswith("cuda") else 1)
+    remote_done = hub.completed_slugs() if hub else set()
     failures = []
     for slug in titles:
         if not re.fullmatch(r"[a-z0-9-]+", slug):
             raise ValueError(f"Invalid sermon slug: {slug}")
-        path = args.library_dir / "sermons" / f"{slug}.json"
         try:
-            if args.stream_drafts and already_streaming(slug, path, reference_sha, args.audio_dir):
+            if hub and args.stream_drafts and slug in remote_done:
+                print(f"Already on server: {slug}", flush=True)
+                continue
+            path = hub.ensure_sermon(args.library_dir, slug) if hub else (args.library_dir / "sermons" / f"{slug}.json")
+            if not hub and args.stream_drafts and already_streaming(slug, path, reference_sha, args.audio_dir):
                 print(f"Already available: {slug}", flush=True)
                 continue
             if shutil.disk_usage(args.work_dir).free < 12 * 1024**3:
                 raise SystemExit("Narration queue paused with less than 12 GiB free. Existing segments are saved.")
-            manifest = assemble(narrator, prompt, path, args.work_dir, reference_sha, args.excerpt, batch_size)
+            manifest = assemble(narrator, prompt, path, args.work_dir, reference_sha, args.excerpt, batch_size, hub=hub)
             if args.stream_drafts:
-                publish(manifest, args.library_dir, args.audio_dir, draft=True)
+                if hub:
+                    hub.publish_remote(manifest, args.library_dir, draft=True)
+                    remote_done.add(slug)
+                else:
+                    publish(manifest, args.library_dir, args.audio_dir, draft=True)
         except Exception as error:
             if len(titles) == 1:
                 raise

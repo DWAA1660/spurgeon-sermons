@@ -1,0 +1,195 @@
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { join } from 'node:path';
+
+const MAX_AUDIO_BYTES = 100 * 1024 * 1024;
+const MAX_JSON_BYTES = 512 * 1024;
+const HEARTBEAT_TTL_MS = 15 * 60 * 1000;
+const slugPattern = /^[a-z0-9-]+$/;
+const sha256Pattern = /^[a-f0-9]{64}$/i;
+
+function json(response, status, payload) {
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  response.end(JSON.stringify(payload));
+}
+
+function digest(value) {
+  return createHash('sha256').update(value).digest();
+}
+
+function fileSha256(path) {
+  return new Promise((resolve, reject) => {
+    const hasher = createHash('sha256');
+    const stream = createReadStream(path);
+    stream.on('data', chunk => hasher.update(chunk));
+    stream.on('end', () => resolve(hasher.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+async function readJsonBody(request, limit) {
+  let length = 0;
+  const chunks = [];
+  for await (const chunk of request) {
+    length += chunk.length;
+    if (length > limit) throw Object.assign(new Error('Request is too large'), { status: 413 });
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw Object.assign(new Error('Invalid JSON'), { status: 400 });
+  }
+}
+
+export function createWorkerApi({ root, narrationWork, token }) {
+  const expectedDigest = token ? digest(token) : null;
+  const heartbeats = new Map();
+
+  function authorized(request) {
+    if (!expectedDigest) return false;
+    const header = request.headers.authorization || '';
+    if (!header.startsWith('Bearer ')) return false;
+    const supplied = header.slice(7).trim();
+    if (!supplied) return false;
+    return timingSafeEqual(digest(supplied), expectedDigest);
+  }
+
+  function activeWorkers(now = Date.now()) {
+    const list = [];
+    for (const [worker, entry] of heartbeats) {
+      if (now - entry.updatedAt > HEARTBEAT_TTL_MS) {
+        heartbeats.delete(worker);
+        continue;
+      }
+      list.push({ worker, ...entry });
+    }
+    return list.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  async function handle(request, response, path) {
+    if (!expectedDigest) return json(response, 503, { error: 'Worker API is not configured' });
+    if (!authorized(request)) return json(response, 401, { error: 'Unauthorized' });
+
+    if (path === '/api/worker/reference.wav' && (request.method === 'GET' || request.method === 'HEAD')) {
+      const refPath = join(narrationWork, 'narration', 'narrator-reference.wav');
+      const info = await stat(refPath).catch(() => null);
+      if (!info?.isFile()) return json(response, 404, { error: 'Reference audio not found' });
+      const sha = await fileSha256(refPath);
+      response.writeHead(200, {
+        'Content-Type': 'audio/wav',
+        'Content-Length': info.size,
+        'Cache-Control': 'no-store',
+        'X-Reference-Sha256': sha,
+      });
+      if (request.method === 'HEAD') return response.end();
+      const stream = createReadStream(refPath);
+      response.on('close', () => stream.destroy());
+      stream.on('error', () => response.destroy());
+      return stream.pipe(response);
+    }
+
+    if (path === '/api/worker/completed' && request.method === 'GET') {
+      const audioDir = join(root, 'audio');
+      const names = await readdir(audioDir).catch(() => []);
+      const set = new Set(names);
+      const completed = [];
+      for (const name of names) {
+        if (!name.endsWith('.mp3') || name.endsWith('.preview.mp3')) continue;
+        const slug = name.slice(0, -4);
+        if (slugPattern.test(slug) && set.has(`${slug}.json`)) completed.push(slug);
+      }
+      completed.sort();
+      return json(response, 200, { completed, workers: activeWorkers() });
+    }
+
+    if (path === '/api/worker/heartbeat' && request.method === 'POST') {
+      const input = await readJsonBody(request, 16384);
+      const worker = typeof input?.worker === 'string' ? input.worker.trim().slice(0, 64) : '';
+      const slug = typeof input?.slug === 'string' ? input.slug.trim() : '';
+      const done = Number(input?.done);
+      const total = Number(input?.total);
+      if (!worker || !slugPattern.test(slug) || !Number.isSafeInteger(done) || done < 0 || !Number.isSafeInteger(total) || total < 1) {
+        return json(response, 400, { error: 'Invalid heartbeat payload' });
+      }
+      heartbeats.set(worker, { slug, done: Math.min(done, total), total, updatedAt: Date.now() });
+      return json(response, 200, { ok: true });
+    }
+
+    const audioMatch = /^\/api\/worker\/audio\/([a-z0-9-]+)\.(mp3|json)$/.exec(path);
+    if (audioMatch && request.method === 'PUT') {
+      const [, slug, ext] = audioMatch;
+      const audioDir = join(root, 'audio');
+      await mkdir(audioDir, { recursive: true });
+
+      if (ext === 'mp3') {
+        const expected = String(request.headers['x-audio-sha256'] || '').trim().toLowerCase();
+        if (!sha256Pattern.test(expected)) {
+          return json(response, 400, { error: 'Missing or invalid X-Audio-Sha256 header' });
+        }
+        const tempPath = join(audioDir, `${slug}.mp3.upload-${randomBytes(6).toString('hex')}.tmp`);
+        const hasher = createHash('sha256');
+        let bytes = 0;
+        const output = createWriteStream(tempPath);
+        try {
+          for await (const chunk of request) {
+            bytes += chunk.length;
+            if (bytes > MAX_AUDIO_BYTES) {
+              throw Object.assign(new Error('Audio file exceeds limit'), { status: 413 });
+            }
+            hasher.update(chunk);
+            if (!output.write(chunk)) {
+              await new Promise((resolve, reject) => {
+                output.once('drain', resolve);
+                output.once('error', reject);
+              });
+            }
+          }
+          await new Promise((resolve, reject) => output.end(error => error ? reject(error) : resolve()));
+          const actual = hasher.digest('hex');
+          if (actual !== expected) {
+            throw Object.assign(new Error('Audio SHA-256 mismatch'), { status: 400 });
+          }
+          await rename(tempPath, join(audioDir, `${slug}.mp3`));
+          return json(response, 200, { ok: true, slug, bytes, sha256: actual });
+        } catch (error) {
+          output.destroy();
+          await unlink(tempPath).catch(() => {});
+          throw error;
+        }
+      }
+
+      const record = await readJsonBody(request, MAX_JSON_BYTES);
+      if (!record || record.id !== slug || record.excerpt || !sha256Pattern.test(String(record.audioHash || '')) || !sha256Pattern.test(String(record.sourceHash || ''))) {
+        return json(response, 400, { error: 'Invalid sermon audio manifest' });
+      }
+      const mp3Path = join(audioDir, `${slug}.mp3`);
+      const sermonPath = join(root, 'library', 'sermons', `${slug}.json`);
+      const [mp3Info, sermonInfo] = await Promise.all([
+        stat(mp3Path).catch(() => null),
+        stat(sermonPath).catch(() => null),
+      ]);
+      if (!mp3Info?.isFile()) return json(response, 409, { error: 'Upload MP3 before manifest' });
+      if (!sermonInfo?.isFile()) return json(response, 404, { error: 'Sermon text not found on server' });
+      const [actualAudioHash, actualSourceHash] = await Promise.all([fileSha256(mp3Path), fileSha256(sermonPath)]);
+      if (actualAudioHash !== record.audioHash.toLowerCase()) {
+        return json(response, 400, { error: 'Manifest audioHash does not match uploaded MP3' });
+      }
+      if (actualSourceHash !== record.sourceHash.toLowerCase()) {
+        return json(response, 400, { error: 'Manifest sourceHash does not match server sermon text' });
+      }
+      const tempMeta = join(audioDir, `${slug}.json.upload-${randomBytes(6).toString('hex')}.tmp`);
+      await writeFile(tempMeta, JSON.stringify(record, null, 2), 'utf8');
+      await rename(tempMeta, join(audioDir, `${slug}.json`));
+      for (const [worker, entry] of heartbeats) {
+        if (entry.slug === slug) heartbeats.delete(worker);
+      }
+      return json(response, 200, { ok: true, slug });
+    }
+
+    return json(response, 404, { error: 'Not found' });
+  }
+
+  return { handle, activeWorkers };
+}
