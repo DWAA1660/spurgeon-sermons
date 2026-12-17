@@ -1,5 +1,5 @@
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 
@@ -88,14 +88,25 @@ export function createWorkerApi({ root, narrationWork, token, db = null }) {
       const input = await readJsonBody(request, 4096);
       const nonce = typeof input?.nonce === 'string' ? input.nonce.trim() : '';
       if (!/^[a-f0-9]{32,64}$/.test(nonce)) return json(response, 401, { error: 'Invalid enrollment code' });
+      const batchPath = join(narrationWork, `enroll-batch-${nonce}`);
+      const batchInfo = await stat(batchPath).catch(() => null);
+      if (batchInfo?.isFile()) {
+        if (Date.now() - batchInfo.mtimeMs > 20 * 60 * 1000) {
+          await unlink(batchPath).catch(() => {});
+          return json(response, 401, { error: 'Enrollment code expired or invalid' });
+        }
+        const customToken = (await readFile(batchPath, 'utf8')).trim();
+        return json(response, 200, { token: customToken || token });
+      }
       const noncePath = join(narrationWork, `enroll-${nonce}`);
       const info = await stat(noncePath).catch(() => null);
       if (!info?.isFile() || Date.now() - info.mtimeMs > 15 * 60 * 1000) {
         if (info?.isFile()) await unlink(noncePath).catch(() => {});
         return json(response, 401, { error: 'Enrollment code expired or invalid' });
       }
+      const customToken = (await readFile(noncePath, 'utf8')).trim();
       await unlink(noncePath);
-      return json(response, 200, { token });
+      return json(response, 200, { token: customToken || token });
     }
 
     const auth = authenticate(request);
