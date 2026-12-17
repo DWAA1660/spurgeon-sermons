@@ -116,12 +116,10 @@ if (-not (Test-Path $Py)) {
   & $UvExe venv "$Base\.venv" --python 3.12 --clear
   if ($useCuda) {
     & $UvExe pip install --python $Py --index-url https://download.pytorch.org/whl/cu128 torch torchaudio
+    & $UvExe pip install --python $Py faster-qwen3-tts soundfile==0.14.0 imageio-ffmpeg==0.8.2
   } else {
     & $UvExe pip install --python $Py --index-url https://download.pytorch.org/whl/cpu torch torchaudio
-  }
-  & $UvExe pip install --python $Py -r "$Base\app\requirements-audio.txt"
-  if ($useCuda) {
-    try { & $UvExe pip install --python $Py faster-qwen3-tts } catch {}
+    & $UvExe pip install --python $Py -r "$Base\app\requirements-audio.txt"
   }
 } elseif ($useCuda) {
   $needsCu128 = & $Py -c "import torch; print('1' if (torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 12 and '+cu124' in torch.__version__) else '0')" 2>$null
@@ -132,7 +130,10 @@ if (-not (Test-Path $Py)) {
   $hasFaster = & $Py -c "import importlib.util; print('1' if importlib.util.find_spec('faster_qwen3_tts') else '0')" 2>$null
   if ($hasFaster -ne '1') {
     Write-Host 'Installing faster-qwen3-tts (CUDA Graphs speedup)...' -ForegroundColor Cyan
-    try { & $UvExe pip install --python $Py faster-qwen3-tts } catch {}
+    try {
+      & $UvExe pip uninstall --python $Py qwen-tts 2>$null
+      & $UvExe pip install --python $Py faster-qwen3-tts soundfile==0.14.0 imageio-ffmpeg==0.8.2
+    } catch {}
   }
 }
 

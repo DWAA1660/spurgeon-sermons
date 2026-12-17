@@ -120,12 +120,10 @@ if [ ! -x "$PY" ]; then
   "$BASE/bin/uv" venv "$BASE/.venv" --python 3.12 --clear
   if [ "$USE_CUDA" -eq 1 ]; then
     "$BASE/bin/uv" pip install --python "$PY" --index-url https://download.pytorch.org/whl/cu128 torch torchaudio
+    "$BASE/bin/uv" pip install --python "$PY" faster-qwen3-tts soundfile==0.14.0 imageio-ffmpeg==0.8.2
   else
     "$BASE/bin/uv" pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch torchaudio
-  fi
-  "$BASE/bin/uv" pip install --python "$PY" -r "$BASE/app/requirements-audio.txt"
-  if [ "$USE_CUDA" -eq 1 ]; then
-    "$BASE/bin/uv" pip install --python "$PY" faster-qwen3-tts || true
+    "$BASE/bin/uv" pip install --python "$PY" -r "$BASE/app/requirements-audio.txt"
   fi
 elif [ "$USE_CUDA" -eq 1 ]; then
   NEEDS_CU128=$("$PY" -c "import torch; print('1' if (torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 12 and '+cu124' in torch.__version__) else '0')" 2>/dev/null || echo 0)
@@ -136,7 +134,8 @@ elif [ "$USE_CUDA" -eq 1 ]; then
   HAS_FASTER=$("$PY" -c "import importlib.util; print('1' if importlib.util.find_spec('faster_qwen3_tts') else '0')" 2>/dev/null || echo 0)
   if [ "$HAS_FASTER" != "1" ]; then
     echo "Installing faster-qwen3-tts (CUDA Graphs speedup)..."
-    "$BASE/bin/uv" pip install --python "$PY" faster-qwen3-tts || true
+    "$BASE/bin/uv" pip uninstall --python "$PY" qwen-tts >/dev/null 2>&1 || true
+    "$BASE/bin/uv" pip install --python "$PY" faster-qwen3-tts soundfile==0.14.0 imageio-ffmpeg==0.8.2 || true
   fi
 fi
 
