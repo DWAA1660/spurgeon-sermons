@@ -120,11 +120,19 @@ if (-not (Test-Path $Py)) {
     & $UvExe pip install --python $Py --index-url https://download.pytorch.org/whl/cpu torch torchaudio
   }
   & $UvExe pip install --python $Py -r "$Base\app\requirements-audio.txt"
+  if ($useCuda) {
+    try { & $UvExe pip install --python $Py faster-qwen3-tts } catch {}
+  }
 } elseif ($useCuda) {
   $needsCu128 = & $Py -c "import torch; print('1' if (torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 12 and '+cu124' in torch.__version__) else '0')" 2>$null
   if ($needsCu128 -eq '1') {
     Write-Host 'Upgrading PyTorch to CUDA 12.8 for RTX 50-series (sm_120) GPU...' -ForegroundColor Cyan
     & $UvExe pip install --python $Py --upgrade --index-url https://download.pytorch.org/whl/cu128 torch torchaudio
+  }
+  $hasFaster = & $Py -c "import importlib.util; print('1' if importlib.util.find_spec('faster_qwen3_tts') else '0')" 2>$null
+  if ($hasFaster -ne '1') {
+    Write-Host 'Installing faster-qwen3-tts (CUDA Graphs speedup)...' -ForegroundColor Cyan
+    try { & $UvExe pip install --python $Py faster-qwen3-tts } catch {}
   }
 }
 

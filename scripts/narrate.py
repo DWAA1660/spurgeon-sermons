@@ -64,6 +64,7 @@ def arguments():
     parser.add_argument("--env-file", type=Path, help="Read SPURGEON_WORKER_TOKEN from a local KEY=VALUE file")
     parser.add_argument("--worker-name", default=socket.gethostname(), help="Worker label reported to --server")
     parser.add_argument("--cpu-threads", type=int, help="Maximum PyTorch CPU threads when running on CPU")
+    parser.add_argument("--backend", choices=("auto", "faster", "standard"), default="auto", help="Inference backend (auto uses faster-qwen3-tts on CUDA when installed)")
     parser.add_argument("--reverse", action="store_true", help="Process selected catalog titles in reverse order")
     parser.add_argument("--shuffle", action="store_true", help="Process selected catalog titles in random order")
     parser.add_argument("--clean-work", action="store_true", help="Delete local WAV checkpoints for a sermon after remote publish succeeds")
@@ -104,12 +105,46 @@ def arguments():
     return args
 
 
-def model(name, device):
-    print(f"Loading {name} on {device}", flush=True)
+class FasterNarrator:
+    def __init__(self, inner):
+        self.inner = inner
+        self.is_faster = True
+
+    def create_voice_clone_prompt(self, ref_audio, ref_text):
+        return {"ref_audio": str(ref_audio), "ref_text": ref_text}
+
+    def generate_voice_clone(self, text, language, voice_clone_prompt, **options):
+        lines = [text] if isinstance(text, str) else list(text)
+        waves = []
+        rate = 24000
+        for line in lines:
+            audio_list, sr = self.inner.generate_voice_clone(
+                text=line,
+                language=language,
+                ref_audio=voice_clone_prompt["ref_audio"],
+                ref_text=voice_clone_prompt["ref_text"],
+                **options,
+            )
+            waves.append(audio_list[0])
+            rate = sr
+        return waves, rate
+
+
+def model(name, device, backend="auto"):
     if device.startswith("cuda"):
         dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
     else:
         dtype = torch.float32
+    if device.startswith("cuda") and backend in ("auto", "faster") and name == BASE:
+        try:
+            from faster_qwen3_tts import FasterQwen3TTS
+            print(f"Loading {name} on {device} with faster-qwen3-tts (CUDA Graphs, {dtype})", flush=True)
+            return FasterNarrator(FasterQwen3TTS.from_pretrained(name, device=device, dtype=dtype, attn_implementation="sdpa"))
+        except Exception as error:
+            if backend == "faster":
+                raise
+            print(f"faster-qwen3-tts unavailable ({error}); falling back to standard qwen-tts", flush=True)
+    print(f"Loading {name} on {device}", flush=True)
     return Qwen3TTSModel.from_pretrained(name, device_map=device, dtype=dtype, attn_implementation="sdpa")
 
 
@@ -530,13 +565,16 @@ def main():
         make_reference(reference_path, args.device)
     if not titles and not args.repair:
         return
-    narrator = model(BASE, args.device)
+    narrator = model(BASE, args.device, backend=args.backend)
     prompt = narrator.create_voice_clone_prompt(ref_audio=str(reference_path), ref_text=REFERENCE)
     reference_sha = file_hash(reference_path)
     if args.repair:
         repair_draft(args, narrator, prompt, reference_sha)
         return
-    batch_size = args.batch_size or (4 if args.device.startswith("cuda") else 1)
+    if getattr(narrator, "is_faster", False):
+        batch_size = 1
+    else:
+        batch_size = args.batch_size or (4 if args.device.startswith("cuda") else 1)
     remote_done = hub.completed_slugs() if hub else set()
     failures = []
     for slug in titles:

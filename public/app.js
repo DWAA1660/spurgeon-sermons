@@ -835,6 +835,7 @@ function buildLinkedColabNotebook(token, label, ownerEmail = email) {
           '!rm -rf /content/spurgeon-sermons\n',
           '!git clone --depth 1 https://github.com/DWAA1660/spurgeon-sermons.git /content/spurgeon-sermons\n',
           '!pip install -q -r /content/spurgeon-sermons/requirements-audio.txt\n',
+          '!pip install -q faster-qwen3-tts || true\n',
           '!nvidia-smi --query-gpu=name,memory.total --format=csv,noheader\n',
         ],
       },

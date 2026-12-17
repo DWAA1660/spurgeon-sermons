@@ -1,4 +1,4 @@
-const name = 'spurgeon-shell-v14';
+const name = 'spurgeon-shell-v15';
 const shell = ['/', '/app.js', '/store.js', '/config.js', '/styles.css', '/manifest.webmanifest', '/assets/spurgeon.jpg', '/assets/icon.png', '/assets/icon-512.png'];
 self.addEventListener('install', event => event.waitUntil(caches.open(name).then(cache => cache.addAll(shell)).then(() => self.skipWaiting())));
 self.addEventListener('activate', event => event.waitUntil((async () => {
