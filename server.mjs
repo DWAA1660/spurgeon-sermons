@@ -339,6 +339,27 @@ const server = createServer(async (request, response) => {
     if (path === '/api/narration-status' && request.method === 'GET') {
       return json(response, 200, await narrationStatus(root, narrationWork, Date.now(), workerApi.activeWorkers()));
     }
+    if (path === '/api/leaderboard' && request.method === 'GET') {
+      const rows = db.prepare(`
+        SELECT account.email,
+          COALESCE(SUM(volunteer_token.sermons_done), 0) AS sermonsDone,
+          MAX(volunteer_token.last_seen_at) AS lastSeenAt
+        FROM account
+        JOIN volunteer_token ON volunteer_token.account = account.id
+        GROUP BY account.id, account.email
+        HAVING sermonsDone > 0
+        ORDER BY sermonsDone DESC, lastSeenAt DESC
+        LIMIT 100
+      `).all();
+      const contributors = rows.map((row, idx) => ({
+        rank: idx + 1,
+        name: String(row.email || '').split('@')[0],
+        sermonsDone: row.sermonsDone,
+        lastSeenAt: row.lastSeenAt,
+      }));
+      const totalVolunteerSermons = contributors.reduce((sum, c) => sum + c.sermonsDone, 0);
+      return json(response, 200, { totalVolunteerSermons, contributors });
+    }
     if (path.startsWith('/api/worker/')) {
       return await workerApi.handle(request, response, path);
     }

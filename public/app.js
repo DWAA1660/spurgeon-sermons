@@ -265,7 +265,7 @@ function durationLabel(seconds) {
 
 function narrationPanel() {
   return `<section class="panel narration-progress" id="narration-progress" aria-labelledby="narration-heading">
-    <div class="narration-heading"><h2 id="narration-heading">Narration progress</h2><div class="narration-heading-actions"><strong id="narration-count" role="status">Checking the queue…</strong><button type="button" class="quiet" data-action="volunteer">Volunteer your machine →</button>${isAdmin && !needsSignIn ? '<button type="button" class="quiet" data-action="admin">Admin panel</button>' : ''}</div></div>
+    <div class="narration-heading"><h2 id="narration-heading">Narration progress</h2><div class="narration-heading-actions"><strong id="narration-count" role="status">Checking the queue…</strong><a class="button quiet" href="#leaderboard">Leaderboard</a><button type="button" class="quiet" data-action="volunteer">Volunteer your machine →</button>${isAdmin && !needsSignIn ? '<button type="button" class="quiet" data-action="admin">Admin panel</button>' : ''}</div></div>
     <progress id="narration-total-bar" aria-label="Sermons with completed audio" hidden></progress>
     <p id="narration-current" class="muted"></p>
     <progress id="narration-current-bar" aria-label="Segments finished for the current sermon" hidden></progress>
@@ -525,7 +525,7 @@ async function render() {
   reading = null;
   const [, directId] = /^\/sermon\/([a-z0-9-]+)\/?$/.exec(location.pathname) || [];
   const [raw, id, anchor] = (location.hash.slice(1) || (directId ? `sermon/${directId}` : 'library')).split('/');
-  const page = ['timeline', 'saved', 'downloads', 'sermon', 'admin'].includes(raw) ? raw : 'library';
+  const page = ['timeline', 'saved', 'downloads', 'sermon', 'admin', 'leaderboard'].includes(raw) ? raw : 'library';
   document.querySelectorAll('nav a').forEach(node => node.dataset.nav === page ? node.setAttribute('aria-current','page') : node.removeAttribute('aria-current'));
   if (raw !== 'browse') {
     history.scrollRestoration = 'manual';
@@ -537,6 +537,9 @@ async function render() {
   } else if (page === 'admin') {
     document.title = "Admin · Spurgeon's Sermons";
     await renderAdminPage(current);
+  } else if (page === 'leaderboard') {
+    document.title = "Leaderboard · Spurgeon's Sermons";
+    await renderLeaderboardPage(current);
   } else if (page === 'saved' || page === 'downloads') await renderCollection(page, current);
   else renderLibrary(page === 'timeline');
 }
@@ -855,6 +858,29 @@ function buildLinkedColabNotebook(token, label, ownerEmail = email) {
       },
     ],
   }, null, 2);
+}
+
+async function renderLeaderboardPage(current = renderId) {
+  if (dialog.open) dialog.close();
+  main.innerHTML = `<div class="stack"><div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Volunteer leaderboard</h1></div></div><p class="message">Loading top contributors…</p></div>`;
+  try {
+    const data = await request('/api/leaderboard');
+    if (current !== renderId) return;
+    const medal = rank => rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : `#${rank}`;
+    const rows = data.contributors.length
+      ? `<div class="volunteer-keys">${data.contributors.map(c => `<div class="volunteer-key-row"><div><strong>${medal(c.rank)} ${escape(c.name)}</strong>${c.lastSeenAt ? `<small class="muted">Last active ${dateString(c.lastSeenAt)}</small>` : ''}</div><strong>${c.sermonsDone.toLocaleString()} ${c.sermonsDone === 1 ? 'sermon' : 'sermons'}</strong></div>`).join('')}</div>`
+      : '<p class="muted">No volunteer sermons rendered yet — be the first to contribute!</p>';
+    main.innerHTML = `<div class="stack">
+      <div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Volunteer leaderboard</h1></div><div class="actions"><button type="button" class="primary" data-action="volunteer">Volunteer your machine →</button></div></div>
+      <section class="panel">
+        <div class="narration-heading"><h2>Top contributors</h2><small class="muted">${data.totalVolunteerSermons.toLocaleString()} sermons rendered by ${data.contributors.length.toLocaleString()} ${data.contributors.length === 1 ? 'volunteer' : 'volunteers'}</small></div>
+        ${rows}
+      </section>
+    </div>`;
+  } catch (error) {
+    if (current !== renderId) return;
+    main.innerHTML = `<div class="stack"><div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Volunteer leaderboard</h1></div></div><p class="message">${escape(error.message || 'Unable to load leaderboard.')}</p></div>`;
+  }
 }
 
 async function renderAdminPage(current = renderId) {
