@@ -9,6 +9,7 @@ import random
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -161,6 +162,11 @@ class RemoteHub:
         self.token = token
         self.worker_name = worker_name
         self.instance_id = f"{worker_name}-{os.urandom(3).hex()}"
+        try:
+            import certifi
+            self.ssl_context = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            self.ssl_context = ssl.create_default_context()
 
     def _headers(self, extra=None):
         headers = {"User-Agent": "spurgeon-narrate-worker/1.0"}
@@ -176,7 +182,7 @@ class RemoteHub:
         for attempt in range(1, retries + 1):
             req = urllib.request.Request(url, data=data, headers=self._headers(headers), method=method)
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with urllib.request.urlopen(req, timeout=timeout, context=self.ssl_context) as resp:
                     return resp.status, dict(resp.headers.items()), resp.read()
             except urllib.error.HTTPError as error:
                 body = error.read().decode("utf-8", errors="replace")
