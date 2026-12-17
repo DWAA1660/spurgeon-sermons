@@ -1,4 +1,9 @@
-"""Optimized multi-worker GPU launcher for Google Colab (CUDA MPS + thread pinning + auto-restart + 30s dashboard)."""
+"""Optimized multi-worker, multi-GPU launcher for Google Colab and Kaggle
+(CUDA MPS + thread pinning + auto-restart + 30s dashboard).
+
+Each GPU loads the same Qwen3-TTS model independently; workers are pinned
+to a specific GPU via CUDA_VISIBLE_DEVICES.
+"""
 
 import collections
 import os
@@ -9,6 +14,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from pathlib import Path
 
 import torch
 
@@ -18,72 +24,143 @@ except ImportError:
     psutil = None
 
 
+def _workers_for_vram(vram_gb: float):
+    """Scale concurrent workers + batch size to a single GPU's VRAM.
+
+    ~6.5 GiB peak per long-running worker under CUDA MPS.
+    """
+    if vram_gb >= 90:
+        return 13, 6
+    if vram_gb >= 70:
+        return 11, 6
+    if vram_gb >= 35:
+        return 5, 4
+    if vram_gb >= 20:
+        return 3, 4
+    return 2, 2
+
+
+def _slug_for_gpu(name: str, vram_gb: float) -> str:
+    up = name.upper()
+    if "A100" in up and vram_gb >= 70:
+        return "a100-80g"
+    if "A100" in up:
+        return "a100-40g"
+    if "H200" in up:
+        return "h200"
+    if "H100" in up:
+        return "h100"
+    if "L40S" in up:
+        return "l40s"
+    if "L4" in up:
+        return "l4"
+    if "T4" in up:
+        return "t4"
+    if "V100" in up:
+        return "v100"
+    if vram_gb >= 90:
+        return "g4"
+    if vram_gb >= 70:
+        return "g70"
+    if vram_gb >= 35:
+        return "g40"
+    if vram_gb >= 20:
+        return "g24"
+    return "gpu"
+
+
 def main():
     token = os.environ.get("SPURGEON_WORKER_TOKEN", "").strip()
     if not token:
         raise SystemExit("SPURGEON_WORKER_TOKEN is required.")
+    default_base = "/kaggle/working" if os.path.isdir("/kaggle/working") else "/content"
     server = os.environ.get("SPURGEON_SERVER", "https://spurgeon.faithcentral.app").rstrip("/")
-    repo_dir = os.environ.get("SPURGEON_REPO_DIR", "/content/spurgeon-sermons")
-    library_dir = os.environ.get("SPURGEON_LIBRARY_DIR", "/content/library")
-    ref_path = os.environ.get("SPURGEON_REFERENCE", "/content/narrator-reference.wav")
-    work_root = os.environ.get("SPURGEON_WORK_ROOT", "/content")
+    repo_dir = os.environ.get("SPURGEON_REPO_DIR", str(Path(__file__).resolve().parent.parent))
+    library_dir = os.environ.get("SPURGEON_LIBRARY_DIR", os.path.join(default_base, "library"))
+    ref_path = os.environ.get("SPURGEON_REFERENCE", os.path.join(default_base, "narrator-reference.wav"))
+    work_root = os.environ.get("SPURGEON_WORK_ROOT", default_base)
     mps_dir = "/tmp/nvidia-mps"
     hf_cache = os.environ.get("HF_HOME", "/tmp/hf_cache")
     use_shard = os.environ.get("SPURGEON_USE_SHARD", "0") == "1"
+    custom_prefix = os.environ.get("SPURGEON_WORKER_PREFIX", "").strip()
 
     if not torch.cuda.is_available():
         raise RuntimeError("No CUDA GPU detected. Go to Runtime -> Change runtime type -> GPU.")
 
-    props = torch.cuda.get_device_properties(0)
-    vram_gb = props.total_memory / (1024 ** 3)
-    gpu_name = props.name
+    # ---- 1. Enumerate ALL GPUs and build a per-GPU plan -------------------
+    n_gpus = torch.cuda.device_count()
+    gpu_infos = []
+    for gi in range(n_gpus):
+        props = torch.cuda.get_device_properties(gi)
+        vram_gb = props.total_memory / (1024 ** 3)
+        name = props.name
+        w, bs = _workers_for_vram(vram_gb)
+        gpu_infos.append(
+            {
+                "index": gi,
+                "name": name,
+                "vram_gb": vram_gb,
+                "workers": w,
+                "batch_size": bs,
+                "slug": _slug_for_gpu(name, vram_gb),
+            }
+        )
+
+    # Optional override: SPURGEON_WORKERS = total across ALL GPUs
+    if os.environ.get("SPURGEON_WORKERS"):
+        total_override = max(1, int(os.environ["SPURGEON_WORKERS"]))
+        base, rem = divmod(total_override, n_gpus)
+        for gi, g in enumerate(gpu_infos):
+            g["workers"] = max(1, base + (1 if gi < rem else 0))
+
+    # Optional override: SPURGEON_WORKERS_PER_GPU = workers per GPU
+    if os.environ.get("SPURGEON_WORKERS_PER_GPU"):
+        per_gpu = max(1, int(os.environ["SPURGEON_WORKERS_PER_GPU"]))
+        for g in gpu_infos:
+            g["workers"] = per_gpu
+
     cpu_count = os.cpu_count() or 12
     sys_ram_gb = (psutil.virtual_memory().total / (1024 ** 3)) if psutil else 0.0
-
-    # Auto-scale workers to VRAM (~6.5 GiB peak per long-running worker under CUDA MPS)
-    if vram_gb >= 90:
-        workers, batch_size = 13, 6
-    elif vram_gb >= 70:
-        workers, batch_size = 11, 6
-    elif vram_gb >= 35:
-        workers, batch_size = 5, 4
-    elif vram_gb >= 20:
-        workers, batch_size = 3, 4
-    else:
-        workers, batch_size = 2, 2
-
-    if os.environ.get("SPURGEON_WORKERS"):
-        workers = max(1, int(os.environ["SPURGEON_WORKERS"]))
-
     host_id = socket.gethostname()[-4:]
-    gpu_slug = (
-        "a100-80g" if ("A100" in gpu_name.upper() and vram_gb >= 70)
-        else "a100-40g" if "A100" in gpu_name.upper()
-        else "h100" if "H100" in gpu_name.upper()
-        else "l4" if "L4" in gpu_name.upper()
-        else "t4" if "T4" in gpu_name.upper()
-        else "g4" if vram_gb >= 90
-        else "gpu"
-    )
-    custom_prefix = os.environ.get("SPURGEON_WORKER_PREFIX", "").strip()
-    if custom_prefix:
-        worker_prefix = f"{custom_prefix}-{gpu_slug}-{host_id}"
-    else:
-        worker_prefix = f"COLAB-{gpu_slug.upper()}-{host_id}"
 
-    threads_per_worker = max(1, min(2, cpu_count // workers))
+    # ---- 2. Build a global worker plan (worker -> gpu, name, bs) ----------
+    worker_plan = []
+    total_workers = sum(g["workers"] for g in gpu_infos)
+    for g in gpu_infos:
+        for local_idx in range(1, g["workers"] + 1):
+            if custom_prefix:
+                base_prefix = f"{custom_prefix}-{g['slug']}-{host_id}"
+            else:
+                base_prefix = f"COLAB-{g['slug'].upper()}-{host_id}"
+            if n_gpus > 1:
+                worker_name = f"{base_prefix}-g{g['index']}-{local_idx}"
+            else:
+                worker_name = f"{base_prefix}-{local_idx}"
+            worker_plan.append(
+                {
+                    "global_idx": len(worker_plan) + 1,
+                    "local_idx": local_idx,
+                    "gpu_index": g["index"],
+                    "gpu_slug": g["slug"],
+                    "batch_size": g["batch_size"],
+                    "worker_name": worker_name,
+                }
+            )
+
+    threads_per_worker = max(1, min(2, cpu_count // total_workers))
 
     os.makedirs(library_dir, exist_ok=True)
     os.makedirs(work_root, exist_ok=True)
     os.makedirs(hf_cache, exist_ok=True)
     os.makedirs(mps_dir, exist_ok=True)
 
-    # 1. Start NVIDIA CUDA MPS daemon so workers share GPU SMs concurrently
+    # ---- 3. MPS daemon (one server serving all GPUs) ----------------------
     mps_env = os.environ.copy()
     mps_env["CUDA_MPS_PIPE_DIRECTORY"] = mps_dir
     mps_env["CUDA_MPS_LOG_DIRECTORY"] = mps_dir
     try:
-        res = subprocess.run(["nvidia-cuda-mps-control", "-d"], env=mps_env, check=False, capture_output=True)
+        res = subprocess.run(["nvidia-cuda-mps-control", "-d"], env=mps_env,
+                             check=False, capture_output=True)
         mps_active = res.returncode == 0
         print(
             "CUDA MPS daemon active -> concurrent multi-worker SM execution enabled"
@@ -95,91 +172,120 @@ def main():
         mps_active = False
         print(f"CUDA MPS unavailable ({exc}) -> using standard multi-process CUDA", flush=True)
 
-    # 2. Pre-fetch shared catalog + narrator reference WAV once
+    # ---- 4. Pre-fetch shared catalog + reference WAV once -----------------
     for path, dest in [
         ("/library/catalog.json", os.path.join(library_dir, "catalog.json")),
         ("/api/worker/reference.wav", ref_path),
     ]:
         if not os.path.exists(dest):
-            req = urllib.request.Request(server + path, headers={"Authorization": f"Bearer {token}"})
+            req = urllib.request.Request(server + path,
+                                         headers={"Authorization": f"Bearer {token}"})
             with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
                 f.write(r.read())
 
-    # 3. Pre-cache Qwen3-TTS weights once so workers don't contend on startup
+    # ---- 5. Pre-cache model weights once (all GPUs read same HF cache) ----
     os.environ["HF_HOME"] = hf_cache
     try:
         from huggingface_hub import snapshot_download
         print("Pre-caching Qwen/Qwen3-TTS-12Hz-1.7B-Base weights...", flush=True)
-        snapshot_download(repo_id="Qwen/Qwen3-TTS-12Hz-1.7B-Base", cache_dir=hf_cache, quiet=True)
+        snapshot_download(repo_id="Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+                          cache_dir=hf_cache, quiet=True)
     except Exception:
         pass
 
-    # 4. Worker environment (CUDA MPS + TF32 + CPU thread pinning; no expandable_segments so CUDA Graphs work)
-    env = os.environ.copy()
+    # ---- 6. Base worker env (per-worker GPU is set at spawn time) ---------
+    base_env = os.environ.copy()
     if mps_active:
-        env["CUDA_MPS_PIPE_DIRECTORY"] = mps_dir
-        env["CUDA_MPS_LOG_DIRECTORY"] = mps_dir
-    env["SPURGEON_WORKER_TOKEN"] = token
-    env["PYTHONUNBUFFERED"] = "1"
-    env["HF_HOME"] = hf_cache
-    env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
-    env["NVIDIA_TF32_OVERRIDE"] = "1"
-    env["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
-    env["OMP_NUM_THREADS"] = str(threads_per_worker)
-    env["MKL_NUM_THREADS"] = str(threads_per_worker)
-    env["OPENBLAS_NUM_THREADS"] = str(threads_per_worker)
-    env["NUMEXPR_NUM_THREADS"] = str(threads_per_worker)
-    env["TOKENIZERS_PARALLELISM"] = "false"
+        base_env["CUDA_MPS_PIPE_DIRECTORY"] = mps_dir
+        base_env["CUDA_MPS_LOG_DIRECTORY"] = mps_dir
+    base_env["SPURGEON_WORKER_TOKEN"] = token
+    base_env["PYTHONUNBUFFERED"] = "1"
+    base_env["HF_HOME"] = hf_cache
+    base_env.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+    base_env["NVIDIA_TF32_OVERRIDE"] = "1"
+    base_env["CUDA_DEVICE_MAX_CONNECTIONS"] = "1"
+    base_env["OMP_NUM_THREADS"] = str(threads_per_worker)
+    base_env["MKL_NUM_THREADS"] = str(threads_per_worker)
+    base_env["OPENBLAS_NUM_THREADS"] = str(threads_per_worker)
+    base_env["NUMEXPR_NUM_THREADS"] = str(threads_per_worker)
+    base_env["TOKENIZERS_PARALLELISM"] = "false"
 
+    gpu_desc = "\n              ".join(
+        f"GPU{g['index']}: {g['name']} ({g['vram_gb']:.1f}G) -> "
+        f"{g['workers']}w x bs={g['batch_size']} [{g['slug']}]"
+        for g in gpu_infos
+    )
     ram_note = f" | {sys_ram_gb:.1f} GiB RAM" if sys_ram_gb else ""
     print(
-        f"Detected {gpu_name} ({vram_gb:.1f} GiB VRAM{ram_note} | {cpu_count} vCPUs)\n"
-        f"-> Launching {workers} parallel workers (batch_size={batch_size}, threads/worker={threads_per_worker})\n"
-        f"-> Prefix: {worker_prefix}-[1..{workers}] (existing checkpoints in {work_root}/work-* preserved)",
+        f"Detected {n_gpus} GPU(s):\n              {gpu_desc}\n"
+        f"CPU: {cpu_count} vCPUs{ram_note} -> {total_workers} total workers "
+        f"(threads/worker={threads_per_worker})\n"
+        f"Model Qwen3-TTS-12Hz-1.7B-Base will be loaded once per GPU (pinned via CUDA_VISIBLE_DEVICES)",
         flush=True,
     )
 
-    def spawn_worker(i: int, append: bool = False):
+    def spawn_worker(worker_info, append: bool = False):
+        i = worker_info["global_idx"]
         wdir = os.path.join(work_root, f"work-{i}")
         os.makedirs(wdir, exist_ok=True)
         log_path = os.path.join(work_root, f"worker-{i}.log")
         log_f = open(log_path, "a" if append else "w", buffering=1)
+        env = base_env.copy()
+        # Pin this worker's model to a specific GPU (loaded independently per GPU)
+        env["CUDA_VISIBLE_DEVICES"] = str(worker_info["gpu_index"])
         cmd = [
             sys.executable, "-u", os.path.join(repo_dir, "scripts", "narrate.py"),
             "--all", "--stream-drafts", "--clean-work",
-            "--batch-size", str(batch_size),
+            "--batch-size", str(worker_info["batch_size"]),
             "--server", server,
             "--library-dir", library_dir,
             "--reference", ref_path,
             "--work-dir", wdir,
-            "--worker-name", f"{worker_prefix}-{i}",
+            "--worker-name", worker_info["worker_name"],
         ]
         if use_shard:
-            cmd.extend(["--shard", f"{i}/{workers}"])
+            cmd.extend(["--shard", f"{i}/{total_workers}"])
         else:
             cmd.append("--shuffle")
-        return subprocess.Popen(cmd, env=env, stdout=log_f, stderr=subprocess.STDOUT), log_f, log_path
+        return subprocess.Popen(cmd, env=env, stdout=log_f,
+                                stderr=subprocess.STDOUT), log_f, log_path
 
-    def query_gpu():
+    def query_gpus():
         try:
             out = subprocess.check_output(
                 [
                     "nvidia-smi",
-                    "--query-gpu=utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw",
+                    "--query-gpu=index,utilization.gpu,utilization.memory,"
+                    "memory.used,memory.total,temperature.gpu,power.draw",
                     "--format=csv,noheader,nounits",
                 ],
                 text=True,
                 timeout=5,
             ).strip()
-            ug, um, mu, mt, tp, pw = [x.strip() for x in out.split(",")]
-            return int(ug), int(um), float(mu), float(mt), int(tp), float(pw)
+            gpus = []
+            for line in out.splitlines():
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) < 7:
+                    continue
+                gpus.append(
+                    {
+                        "index": int(parts[0]),
+                        "util_gpu": int(parts[1]),
+                        "util_mem": int(parts[2]),
+                        "mem_used": float(parts[3]),
+                        "mem_total": float(parts[4]),
+                        "temp": int(parts[5]),
+                        "power": float(parts[6]),
+                    }
+                )
+            return gpus or None
         except Exception:
             return None
 
     state = {}
-    for i in range(1, workers + 1):
-        proc, log_f, log_path = spawn_worker(i)
-        state[i] = {
+    for idx, wi in enumerate(worker_plan):
+        proc, log_f, log_path = spawn_worker(wi)
+        state[wi["global_idx"]] = {
             "proc": proc,
             "log_f": log_f,
             "reader": open(log_path, "r", errors="replace"),
@@ -192,8 +298,10 @@ def main():
             "errors": 0,
             "cur_seg": 0,
             "tot_seg": 0,
+            "gpu_index": wi["gpu_index"],
+            "worker_info": wi,
         }
-        if i < workers:
+        if idx < len(worker_plan) - 1:
             time.sleep(2.0)
 
     if psutil:
@@ -201,28 +309,22 @@ def main():
 
     seg_prog_re = re.compile(r"segment\s+(\d+)[–-](\d+)\s+of\s+(\d+)", re.IGNORECASE)
     real_err_re = re.compile(
-        r"(traceback|cuda error|outofmemoryerror|runtimeerror|connectionerror|httperror|upload failed)",
+        r"(traceback|cuda error|outofmemoryerror|runtimeerror|"
+        r"connectionerror|httperror|upload failed)",
         re.IGNORECASE,
     )
     print_keywords = (
-        "Published",
-        "Already",
-        "Loading",
-        "faster-qwen3-tts",
-        "unavailable",
-        "needs retry",
-        "Error",
-        "Traceback",
-        "OutOfMemory",
+        "Published", "Already", "Loading", "faster-qwen3-tts",
+        "unavailable", "needs retry", "Error", "Traceback", "OutOfMemory",
     )
 
     seg_window = collections.deque()
-    peak_vram = 0.0
+    peak_vram_per_gpu = {}
     stats_interval = 30
     t0 = last_stat = time.time()
 
     def print_stats(final: bool = False):
-        nonlocal peak_vram
+        nonlocal peak_vram_per_gpu
         now = time.time()
         elapsed = max(1.0, now - t0)
         mins = elapsed / 60.0
@@ -250,26 +352,47 @@ def main():
         if psutil:
             cpu_pct = psutil.cpu_percent(interval=None)
             vm = psutil.virtual_memory()
-            host_str = f"CPU {cpu_pct:>4.0f}% | RAM {(vm.total - vm.available) / 1024**3:.1f}/{vm.total / 1024**3:.0f}G | disk free {free_gb:.0f}G | Alive {alive_n}/{workers}"
+            host_str = (
+                f"CPU {cpu_pct:>4.0f}% | RAM {(vm.total - vm.available) / 1024**3:.1f}"
+                f"/{vm.total / 1024**3:.0f}G | disk free {free_gb:.0f}G | "
+                f"Alive {alive_n}/{total_workers}"
+            )
         else:
-            host_str = f"disk free {free_gb:.0f}G | Alive {alive_n}/{workers}"
+            host_str = f"disk free {free_gb:.0f}G | Alive {alive_n}/{total_workers}"
 
-        gpu = query_gpu()
-        if gpu:
-            ug, um, mu, mt, tp, pw = gpu
-            peak_vram = max(peak_vram, mu)
-            gpu_str = f"GPU {ug:>3}% | MemBW {um:>2}% | VRAM {mu/1024:.1f}/{mt/1024:.1f}G (peak {peak_vram/1024:.1f}G) | {tp}C | {pw:.0f}W"
+        gpus = query_gpus()
+        if gpus:
+            lines = []
+            for g in gpus:
+                gi = g["index"]
+                peak_vram_per_gpu[gi] = max(peak_vram_per_gpu.get(gi, 0.0), g["mem_used"])
+                lines.append(
+                    f"GPU{gi} {g['util_gpu']:>3}% | MemBW {g['util_mem']:>2}% | "
+                    f"VRAM {g['mem_used']/1024:.1f}/{g['mem_total']/1024:.1f}G "
+                    f"(peak {peak_vram_per_gpu[gi]/1024:.1f}G) | {g['temp']}C | {g['power']:.0f}W"
+                )
+            gpu_str = "\n       : ".join(lines)
         else:
             gpu_str = "GPU stats N/A"
 
-        prog = " | ".join(f"W{i}:{s['cur_seg']}/{s['tot_seg']}({s['published']}p)" for i, s in state.items())
-        tag = "FINAL SUMMARY" if final else f"{gpu_slug.upper()} LIVE @ {int(elapsed//3600):02d}h:{int((elapsed%3600)//60):02d}m:{int(elapsed%60):02d}s"
+        prog = " | ".join(
+            f"W{i}[G{s['gpu_index']}]:{s['cur_seg']}/{s['tot_seg']}({s['published']}p)"
+            for i, s in state.items()
+        )
+        tag = (
+            "FINAL SUMMARY"
+            if final
+            else f"{n_gpus}xGPU LIVE @ {int(elapsed//3600):02d}h:"
+                 f"{int((elapsed%3600)//60):02d}m:{int(elapsed%60):02d}s"
+        )
         print(
             f"\n==================== {tag} ====================\n"
             f"HW     : {gpu_str}\n"
             f"HOST   : {host_str}\n"
-            f"SPEED  : {seg_per_min_5m:.1f} segs/min (5m) -> ~{est_sermons_hr:.1f} sermons/hr pace | Total Segs: {tot_seg} ({tot_seg/mins:.1f}/min avg)\n"
-            f"UPLOAD : {tot_pub} Published ({actual_sermons_hr:.1f}/hr confirmed) | Skipped: {tot_skip} | Retries: {tot_ret} | Errors: {tot_err} | Restarts: {tot_rst}\n"
+            f"SPEED  : {seg_per_min_5m:.1f} segs/min (5m) -> ~{est_sermons_hr:.1f} sermons/hr "
+            f"pace | Total Segs: {tot_seg} ({tot_seg/mins:.1f}/min avg)\n"
+            f"UPLOAD : {tot_pub} Published ({actual_sermons_hr:.1f}/hr confirmed) | "
+            f"Skipped: {tot_skip} | Retries: {tot_ret} | Errors: {tot_err} | Restarts: {tot_rst}\n"
             f"ACTIVE : {prog}\n"
             f"==================================================================",
             flush=True,
@@ -283,13 +406,18 @@ def main():
                 chunk = st["reader"].read()
                 if chunk:
                     lines = (st["partial"] + chunk).splitlines(keepends=True)
-                    st["partial"] = "" if (lines and lines[-1].endswith("\n")) else (lines.pop() if lines else "")
+                    st["partial"] = (
+                        "" if (lines and lines[-1].endswith("\n"))
+                        else (lines.pop() if lines else "")
+                    )
                     for raw in lines:
                         line = raw.rstrip()
                         low = line.lower()
                         m = seg_prog_re.search(line)
                         if m:
-                            s_start, s_end, s_tot = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                            s_start, s_end, s_tot = (
+                                int(m.group(1)), int(m.group(2)), int(m.group(3))
+                            )
                             inc = max(1, s_end - s_start + 1)
                             st["segments"] += inc
                             st["cur_seg"], st["tot_seg"] = s_end, s_tot
@@ -303,7 +431,7 @@ def main():
                         if real_err_re.search(line):
                             st["errors"] += 1
                         if any(k in line for k in print_keywords) and "Loading weights" not in line:
-                            print(f"[W{i}] {line}", flush=True)
+                            print(f"[W{i}|G{st['gpu_index']}] {line}", flush=True)
 
                 rc = st["proc"].poll()
                 if rc is None:
@@ -311,9 +439,13 @@ def main():
                 elif rc != 0 and st["restarts"] < 5:
                     st["restarts"] += 1
                     st["log_f"].close()
-                    print(f"[W{i}] Exited ({rc}), auto-restarting ({st['restarts']}/5)...", flush=True)
+                    print(
+                        f"[W{i}|G{st['gpu_index']}] Exited ({rc}), "
+                        f"auto-restarting ({st['restarts']}/5)...",
+                        flush=True,
+                    )
                     time.sleep(2)
-                    st["proc"], st["log_f"], _ = spawn_worker(i, append=True)
+                    st["proc"], st["log_f"], _ = spawn_worker(st["worker_info"], append=True)
                     alive += 1
 
             if time.time() - last_stat >= stats_interval:
@@ -337,7 +469,10 @@ def main():
             st["log_f"].close()
             st["reader"].close()
         if mps_active:
-            subprocess.run(["nvidia-cuda-mps-control"], input="quit\n", text=True, env=mps_env, capture_output=True)
+            subprocess.run(
+                ["nvidia-cuda-mps-control"],
+                input="quit\n", text=True, env=mps_env, capture_output=True,
+            )
 
 
 if __name__ == "__main__":
