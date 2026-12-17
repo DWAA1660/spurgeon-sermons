@@ -119,11 +119,17 @@ if [ ! -x "$PY" ]; then
   "$BASE/bin/uv" python install 3.12
   "$BASE/bin/uv" venv "$BASE/.venv" --python 3.12 --clear
   if [ "$USE_CUDA" -eq 1 ]; then
-    "$BASE/bin/uv" pip install --python "$PY" --index-url https://download.pytorch.org/whl/cu124 torch torchaudio
+    "$BASE/bin/uv" pip install --python "$PY" --index-url https://download.pytorch.org/whl/cu128 torch torchaudio
   else
     "$BASE/bin/uv" pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch torchaudio
   fi
   "$BASE/bin/uv" pip install --python "$PY" -r "$BASE/app/requirements-audio.txt"
+elif [ "$USE_CUDA" -eq 1 ]; then
+  NEEDS_CU128=$("$PY" -c "import torch; print('1' if (torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 12 and '+cu124' in torch.__version__) else '0')" 2>/dev/null || echo 0)
+  if [ "$NEEDS_CU128" = "1" ]; then
+    echo "Upgrading PyTorch to CUDA 12.8 for RTX 50-series (sm_120) GPU..."
+    "$BASE/bin/uv" pip install --python "$PY" --upgrade --index-url https://download.pytorch.org/whl/cu128 torch torchaudio
+  fi
 fi
 
 echo ""

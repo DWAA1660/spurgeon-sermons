@@ -859,7 +859,7 @@ function buildLinkedColabNotebook(token, label, ownerEmail = email) {
           'elif vram_gb >= 20:\n',
           '    workers, batch_size = 3, 4\n',
           'else:\n',
-          '    workers, batch_size = 2, 4\n\n',
+          '    workers, batch_size = 2, 2\n\n',
           "print(f'Detected {gpu_name} ({vram_gb:.1f} GiB VRAM) -> launching {workers} parallel workers (batch_size={batch_size})')\n\n",
           "os.makedirs('/content/library', exist_ok=True)\n",
           'for path, dest in [\n',

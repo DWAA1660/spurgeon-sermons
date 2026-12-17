@@ -115,11 +115,17 @@ if (-not (Test-Path $Py)) {
   & $UvExe python install 3.12
   & $UvExe venv "$Base\.venv" --python 3.12 --clear
   if ($useCuda) {
-    & $UvExe pip install --python $Py --index-url https://download.pytorch.org/whl/cu124 torch torchaudio
+    & $UvExe pip install --python $Py --index-url https://download.pytorch.org/whl/cu128 torch torchaudio
   } else {
     & $UvExe pip install --python $Py --index-url https://download.pytorch.org/whl/cpu torch torchaudio
   }
   & $UvExe pip install --python $Py -r "$Base\app\requirements-audio.txt"
+} elseif ($useCuda) {
+  $needsCu128 = & $Py -c "import torch; print('1' if (torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] >= 12 and '+cu124' in torch.__version__) else '0')" 2>$null
+  if ($needsCu128 -eq '1') {
+    Write-Host 'Upgrading PyTorch to CUDA 12.8 for RTX 50-series (sm_120) GPU...' -ForegroundColor Cyan
+    & $UvExe pip install --python $Py --upgrade --index-url https://download.pytorch.org/whl/cu128 torch torchaudio
+  }
 }
 
 # 5. Run worker at BelowNormal priority in this console (Ctrl+C to stop anytime)
