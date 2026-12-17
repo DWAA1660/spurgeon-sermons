@@ -111,7 +111,7 @@ export HF_HOME="$BASE/hf-cache"
 export PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS="$THREADS"
 export MKL_NUM_THREADS="$THREADS"
-export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+unset PYTORCH_CUDA_ALLOC_CONF
 
 PY="$BASE/.venv/bin/python"
 if [ ! -x "$PY" ]; then

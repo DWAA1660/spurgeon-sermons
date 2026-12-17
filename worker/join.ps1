@@ -107,7 +107,7 @@ $env:HF_HOME = "$Base\hf-cache"
 $env:PYTHONUNBUFFERED = '1'
 $env:OMP_NUM_THREADS = "$threads"
 $env:MKL_NUM_THREADS = "$threads"
-$env:PYTORCH_CUDA_ALLOC_CONF = 'expandable_segments:True'
+Remove-Item Env:PYTORCH_CUDA_ALLOC_CONF -ErrorAction SilentlyContinue
 
 $Py = "$Base\.venv\Scripts\python.exe"
 if (-not (Test-Path $Py)) {

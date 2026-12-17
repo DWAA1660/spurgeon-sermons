@@ -144,6 +144,8 @@ def model(name, device, backend="auto"):
             if backend == "faster":
                 raise
             print(f"faster-qwen3-tts unavailable ({error}); falling back to standard qwen-tts", flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
     print(f"Loading {name} on {device}", flush=True)
     return Qwen3TTSModel.from_pretrained(name, device_map=device, dtype=dtype, attn_implementation="sdpa")
 
