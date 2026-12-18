@@ -359,6 +359,83 @@ def synthesize_batch(narrator, prompt, lines):
     return clips
 
 
+def is_silent_clip(samples, text, rate=24000, threshold_db=-38.0):
+    if len(text.split()) < 3:
+        return False
+    hop = int(rate * 0.02)
+    n = len(samples) // hop
+    if n == 0:
+        return True
+    frames = samples[: n * hop].reshape(n, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    active_sec = float(np.sum(20.0 * np.log10(rms) >= threshold_db)) * 0.02
+    return active_sec < 0.15
+
+
+def trim_segment_silence(
+    samples, rate=24000, threshold_db=-38.0,
+    max_lead=0.12, max_trail=0.18, max_internal=1.6, target_internal=0.55,
+):
+    hop = int(rate * 0.02)
+    n = len(samples) // hop
+    if n < 5:
+        return samples
+    frames = samples[: n * hop].reshape(n, hop)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    silent = (20.0 * np.log10(rms)) < threshold_db
+    active = np.where(~silent)[0]
+    if not len(active):
+        return samples[: min(len(samples), int(rate * max_trail))]
+
+    lead_pad = int(round(max_lead / 0.02))
+    trail_pad = int(round(max_trail / 0.02))
+    start_f = max(0, int(active[0]) - lead_pad)
+    end_f = min(n, int(active[-1]) + 1 + trail_pad)
+    trimmed = samples[start_f * hop : min(len(samples), end_f * hop)].copy()
+
+    # Clamp overly long internal silences down to target_internal with 20ms cosine fades
+    tn = len(trimmed) // hop
+    if tn < 5:
+        return trimmed
+    tframes = trimmed[: tn * hop].reshape(tn, hop)
+    trms = np.sqrt(np.mean(tframes * tframes, axis=1) + 1e-12)
+    tsilent = (20.0 * np.log10(trms)) < threshold_db
+    min_run = int(round(max_internal / 0.02))
+    keep_samples = int(round(target_internal * rate))
+    fade_len = int(round(0.02 * rate))
+
+    chunks = []
+    cursor = 0
+    in_run = False
+    run_start = 0
+    for i, is_s in enumerate(tsilent):
+        if is_s and not in_run:
+            in_run = True
+            run_start = i
+        elif not is_s and in_run:
+            in_run = False
+            if i - run_start >= min_run:
+                s_idx = run_start * hop
+                e_idx = i * hop
+                if s_idx > cursor:
+                    seg = trimmed[cursor:s_idx].copy()
+                    fl = min(fade_len, len(seg))
+                    if fl > 1:
+                        seg[-fl:] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fl, dtype=np.float32)))
+                    chunks.append(seg)
+                chunks.append(np.zeros(keep_samples, dtype=np.float32))
+                cursor = e_idx
+                if cursor < len(trimmed):
+                    fl = min(fade_len, len(trimmed) - cursor)
+                    if fl > 1:
+                        trimmed[cursor : cursor + fl] *= 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fl, dtype=np.float32)))
+    if not chunks:
+        return trimmed
+    if cursor < len(trimmed):
+        chunks.append(trimmed[cursor:])
+    return np.concatenate(chunks)
+
+
 def write_segment(path, samples):
     staged = path.with_suffix(".tmp.wav")
     sf.write(staged, samples, 24000, subtype="PCM_24")
@@ -375,6 +452,7 @@ def write_draft(sermon, origin, folder, segments, reference_sha, excerpt, repair
             samples, rate = sf.read(folder / f"{index:05d}.wav", dtype="float32")
             if rate != 24000 or samples.ndim != 1 or not len(samples):
                 raise ValueError(f"Invalid draft segment {index}")
+            samples = trim_segment_silence(samples, rate)
             pause = (0.55 if kind == "heading" else 0.27 if new_paragraph else 0.11) if index > 1 else 0.0
             master.write(np.zeros(round(rate * pause), dtype=np.float32))
             duration += pause
@@ -443,7 +521,10 @@ def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size,
         if clips is None:
             torch.cuda.empty_cache()
             clips = [synthesize(narrator, prompt, text) for _, text in batch]
-        for (index, _), clip in zip(batch, clips):
+        for (index, text), clip in zip(batch, clips):
+            if is_silent_clip(clip, text):
+                print(f"{slug}: segment {index} was silent; retrying with sampling", flush=True)
+                clip = synthesize(narrator, prompt, text, seed=17 + index)
             write_segment(folder / f"{index:05d}.wav", clip)
         done_count += len(batch)
         if hub:
