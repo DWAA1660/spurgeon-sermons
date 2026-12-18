@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
-import { join } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ffmpegStatic from 'ffmpeg-static';
 
 const SAMPLE_RATE = 24000;
@@ -11,6 +12,13 @@ const FADE_MS = 25;
 
 function resolveFfmpeg() {
   if (ffmpegStatic && existsSync(ffmpegStatic)) return ffmpegStatic;
+  if (ffmpegStatic) {
+    const installScript = join(dirname(ffmpegStatic), 'install.js');
+    if (existsSync(installScript)) {
+      spawnSync(process.execPath, [installScript], { stdio: 'ignore', timeout: 120000 });
+      if (existsSync(ffmpegStatic)) return ffmpegStatic;
+    }
+  }
   return 'ffmpeg';
 }
 
@@ -322,7 +330,7 @@ export async function processSermonFile({
 }
 
 export function createGapRepairManager({ audioDir, libraryDir }) {
-  const ffmpeg = resolveFfmpeg();
+  let ffmpeg = null;
   let state = {
     running: false,
     mode: null,
@@ -370,6 +378,9 @@ export function createGapRepairManager({ audioDir, libraryDir }) {
   async function start({ mode = 'scan', minGap = 2.0, force = false, slugs = null, concurrency = 4 } = {}) {
     if (state.running) {
       throw new Error('A gap scan or repair job is already running.');
+    }
+    if (!ffmpeg || (ffmpeg !== 'ffmpeg' && !existsSync(ffmpeg))) {
+      ffmpeg = resolveFfmpeg();
     }
     const cleanMode = mode === 'apply' ? 'apply' : 'scan';
     const safeMinGap = Math.max(1.2, Math.min(10.0, Number(minGap) || 2.0));
