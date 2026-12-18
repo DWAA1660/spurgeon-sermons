@@ -163,9 +163,11 @@ async function accountApi(request, response, path) {
     const totalUnpaidSermons = leaderboard.reduce((sum, row) => sum + row.unpaidSermons, 0);
     const totalActiveKeys = keys.filter(k => !k.revoked).length;
     const nStatus = await narrationStatus(root, narrationWork, Date.now(), workerApi.activeWorkers());
+    const completed = Number(nStatus.done || 0);
+    const eligible = Number(nStatus.total || 0);
     return json(response, 200, {
       summary: { totalAccounts, totalVolunteers: leaderboard.length, totalVolunteerSermons, totalPaidSermons, totalUnpaidSermons, totalActiveKeys },
-      narration: { completed: nStatus.completed, eligible: nStatus.eligible, remaining: nStatus.remaining },
+      narration: { completed, eligible, remaining: Math.max(0, eligible - completed) },
       gapRepair: gapRepair.status(),
       activeWorkers: workerApi.activeWorkers(),
       leaderboard,
@@ -176,8 +178,10 @@ async function accountApi(request, response, path) {
     if (!account) return json(response, 401, { error: 'Sign in required' });
     if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
     const nStatus = await narrationStatus(root, narrationWork, Date.now(), workerApi.activeWorkers());
+    const completed = Number(nStatus.done || 0);
+    const eligible = Number(nStatus.total || 0);
     return json(response, 200, {
-      narration: { completed: nStatus.completed, eligible: nStatus.eligible, remaining: nStatus.remaining },
+      narration: { completed, eligible, remaining: Math.max(0, eligible - completed) },
       gapRepair: gapRepair.status(),
     });
   }

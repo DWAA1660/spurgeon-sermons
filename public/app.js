@@ -886,7 +886,10 @@ async function renderLeaderboardPage(current = renderId) {
 let gapRepairTimer = null;
 
 function renderGapRepairSection(narration, gr) {
-  const n = narration || { completed: 0, eligible: 0, remaining: 0 };
+  const completed = Number(narration?.completed ?? narration?.done ?? 0);
+  const eligible = Number(narration?.eligible ?? narration?.total ?? 0);
+  const remaining = Number(narration?.remaining ?? Math.max(0, eligible - completed));
+  const n = { completed, eligible, remaining };
   const allDone = n.eligible > 0 && n.remaining === 0;
   const pct = gr.total ? Math.round((gr.processed / gr.total) * 100) : 0;
   const statusBadge = gr.running
