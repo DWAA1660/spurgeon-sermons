@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { createReadStream, mkdirSync } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
+import { readdir, rename, stat } from 'node:fs/promises';
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { extname, join, resolve, sep } from 'node:path';
@@ -268,6 +268,30 @@ async function accountApi(request, response, path) {
     } catch (error) {
       return json(response, 409, { error: error.message, gapRepair: gapRepair.status() });
     }
+  }
+  if (path === '/api/admin/requeue-sermon') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const input = await body(request);
+    const rawSlugs = Array.isArray(input?.slugs) ? input.slugs : (typeof input?.slug === 'string' ? [input.slug] : []);
+    const slugs = [...new Set(rawSlugs.map(s => String(s).trim()).filter(s => /^[a-z0-9-]+$/.test(s)))];
+    if (!slugs.length) return json(response, 400, { error: 'Provide at least one valid sermon slug' });
+    const quarantineDir = join(narrationWork, 'quarantine');
+    mkdirSync(quarantineDir, { recursive: true });
+    const requeued = [];
+    for (const slug of slugs) {
+      let moved = false;
+      for (const ext of ['.mp3', '.json']) {
+        const src = join(root, 'audio', `${slug}${ext}`);
+        const dst = join(quarantineDir, `${slug}.${Date.now()}${ext}`);
+        try {
+          await rename(src, dst);
+          moved = true;
+        } catch {}
+      }
+      if (moved) requeued.push(slug);
+    }
+    return json(response, 200, { ok: true, requeued });
   }
   if (path === '/api/logout') {
     if (token) db.prepare('DELETE FROM session WHERE token = ?').run(token);

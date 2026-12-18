@@ -916,8 +916,9 @@ function renderGapRepairSection(narration, gr) {
     : '';
 
   const silentHtml = gr.silentParagraphSermons?.length
-    ? `<details class="gap-repair-details"><summary>Sermons with completely silent paragraphs (${gr.silentParagraphSermons.length})</summary>
-        <div class="gap-repair-list">${gr.silentParagraphSermons.map(item => `<div class="gap-repair-row"><a href="#sermon/${encodeURIComponent(item.slug)}">${escape(item.slug)}</a><small class="muted">${item.paragraphs.map(p => `${p.anchor} (${p.duration}s)`).join(', ')}</small></div>`).join('')}</div>
+    ? `<details class="gap-repair-details" open><summary>Sermons with silent or truncated paragraphs (${gr.silentParagraphSermons.length}) — need re-render</summary>
+        <div class="actions" style="margin:6px 0"><button type="button" class="quiet" data-action="admin-requeue-all" data-slugs="${escape(gr.silentParagraphSermons.map(item => item.slug).join(','))}">Re-queue all ${gr.silentParagraphSermons.length} for re-render</button></div>
+        <div class="gap-repair-list">${gr.silentParagraphSermons.map(item => `<div class="gap-repair-row"><div><a href="#sermon/${encodeURIComponent(item.slug)}">${escape(item.slug)}</a> <small class="muted">${item.paragraphs.map(p => `${p.anchor} (${p.kind || 'silent'}, ${p.duration}s)`).join(', ')}</small></div><button type="button" class="quiet" data-action="admin-requeue-sermon" data-id="${escape(item.slug)}">Re-queue</button></div>`).join('')}</div>
       </details>`
     : '';
 
@@ -1229,6 +1230,19 @@ document.addEventListener('click', async event => {
       await request('/api/admin/gap-repair', { action: 'cancel' });
       notify('Cancelling gap repair job…');
       scheduleGapRepairPoll(true);
+    } else if (action === 'admin-requeue-sermon') {
+      if (!window.confirm(`Move ${id} out of the library so active workers re-render it cleanly?`)) return;
+      const res = await request('/api/admin/requeue-sermon', { slug: id });
+      notify(res.requeued?.length ? `Re-queued ${id} for re-render` : `${id} was already removed`);
+      button.disabled = true;
+      button.textContent = 'Re-queued';
+    } else if (action === 'admin-requeue-all') {
+      const slugs = (button.dataset.slugs || '').split(',').filter(Boolean);
+      if (!slugs.length) return;
+      if (!window.confirm(`Move ${slugs.length} flagged sermon(s) out of the library so active workers re-render them cleanly?`)) return;
+      const res = await request('/api/admin/requeue-sermon', { slugs });
+      notify(`Re-queued ${(res.requeued || []).length} sermon(s) for re-render`);
+      await renderAdminPage(renderId);
     }
     else if (action === 'copy-text') {
       await navigator.clipboard.writeText(button.dataset.copy || '');

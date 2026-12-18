@@ -135,7 +135,7 @@ function classifyTargetPause(gap, totalSec, paraTimes, targetGap, targetParaGap,
   return targetGap;
 }
 
-function findSilentParagraphs(meta, gaps) {
+function findSilentParagraphs(meta, gaps, blockWords = null) {
   const paras = meta.paragraphs || [];
   const total = Number(meta.seconds || 0);
   const flagged = [];
@@ -149,12 +149,20 @@ function findSilentParagraphs(meta, gaps) {
       const ov = Math.min(pEnd, g.end) - Math.max(pStart, g.start);
       if (ov > 0) covered += ov;
     }
-    if (covered / pDur >= 0.85) {
+    const active = Math.max(0, pDur - covered);
+    const ratio = covered / pDur;
+    const words = blockWords ? (blockWords.get(paras[i].anchor) || 0) : 0;
+    const effWpm = words >= 4 ? (words / Math.max(0.1, active)) * 60 : 0;
+    const isSilent = ratio >= 0.85 && active < 0.5;
+    const isTruncated = !isSilent && covered >= 4.0 && ((ratio >= 0.65 && active < 1.8) || (words >= 4 && effWpm > 360));
+    if (isSilent || isTruncated) {
       flagged.push({
         anchor: paras[i].anchor,
+        kind: isSilent ? 'silent' : 'truncated',
         start: Math.round(pStart * 100) / 100,
         duration: Math.round(pDur * 100) / 100,
         silentSeconds: Math.round(covered * 100) / 100,
+        activeSeconds: Math.round(active * 100) / 100,
       });
     }
   }
@@ -257,10 +265,22 @@ export async function processSermonFile({
     return { slug, status: 'already_repaired', maxGap: 0, gapCount: 0, silentParagraphs: [] };
   }
 
+  let title = slug;
+  let blockWords = null;
+  if (libraryDir) {
+    try {
+      const sermonData = JSON.parse(await readFile(join(libraryDir, 'sermons', `${slug}.json`), 'utf8'));
+      if (sermonData.title) title = sermonData.title;
+      if (Array.isArray(sermonData.blocks)) {
+        blockWords = new Map(sermonData.blocks.map(b => [b.id, String(b.text || '').trim().split(/\s+/).filter(Boolean).length]));
+      }
+    } catch {}
+  }
+
   const samples = await decodeMp3(ffmpeg, mp3Path);
   const origSec = samples.length / SAMPLE_RATE;
   const gaps = detectSilences(samples, thresholdDb, minGap);
-  const silentParagraphs = findSilentParagraphs(meta, gaps);
+  const silentParagraphs = findSilentParagraphs(meta, gaps, blockWords);
   const maxGap = gaps.reduce((m, g) => Math.max(m, g.duration), 0);
   const totalGapSeconds = gaps.reduce((s, g) => s + g.duration, 0);
 
@@ -283,13 +303,6 @@ export async function processSermonFile({
     return result;
   }
 
-  let title = slug;
-  if (libraryDir) {
-    try {
-      const sermonData = JSON.parse(await readFile(join(libraryDir, 'sermons', `${slug}.json`), 'utf8'));
-      if (sermonData.title) title = sermonData.title;
-    } catch {}
-  }
   const credit = meta.credit || "AI narration inspired by accounts of Spurgeon's preaching. CC0 1.0 Universal.";
   await encodeMp3(ffmpeg, patched, mp3Path, title, credit);
 

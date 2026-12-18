@@ -359,17 +359,30 @@ def synthesize_batch(narrator, prompt, lines):
     return clips
 
 
-def is_silent_clip(samples, text, rate=24000, threshold_db=-38.0):
-    if len(text.split()) < 3:
-        return False
+def clip_needs_retry(samples, text, budget, rate=24000, threshold_db=-38.0):
+    words = len(text.split())
     hop = int(rate * 0.02)
     n = len(samples) // hop
     if n == 0:
-        return True
+        return words >= 1
     frames = samples[: n * hop].reshape(n, hop)
     rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
-    active_sec = float(np.sum(20.0 * np.log10(rms) >= threshold_db)) * 0.02
-    return active_sec < 0.15
+    active = np.where((20.0 * np.log10(rms)) >= threshold_db)[0]
+    active_sec = len(active) * 0.02
+    if words >= 3 and active_sec < 0.15:
+        return "silent"
+    if not len(active):
+        return "silent" if words >= 1 else None
+    lead_sec = int(active[0]) * 0.02
+    trail_sec = (n - 1 - int(active[-1])) * 0.02
+    dur_sec = len(samples) / rate
+    # Qwen3-TTS runs at 12.5 Hz; hitting max_new_tokens cuts speech off mid-sentence
+    near_ceiling = dur_sec >= (budget / 12.5) - 0.5
+    if near_ceiling and (lead_sec >= 1.5 or trail_sec < 0.06):
+        return f"truncated at {dur_sec:.1f}s (lead={lead_sec:.1f}s)"
+    if lead_sec >= 4.0:
+        return f"stalled {lead_sec:.1f}s at start"
+    return None
 
 
 def trim_segment_silence(
@@ -521,10 +534,16 @@ def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size,
         if clips is None:
             torch.cuda.empty_cache()
             clips = [synthesize(narrator, prompt, text) for _, text in batch]
+        batch_budget = max(token_budget(text) for _, text in batch) if len(batch) > 1 else token_budget(batch[0][1])
         for (index, text), clip in zip(batch, clips):
-            if is_silent_clip(clip, text):
-                print(f"{slug}: segment {index} was silent; retrying with sampling", flush=True)
-                clip = synthesize(narrator, prompt, text, seed=17 + index)
+            seg_budget = token_budget(text)
+            reason = clip_needs_retry(clip, text, batch_budget if len(batch) > 1 else seg_budget)
+            for attempt in range(2):
+                if not reason:
+                    break
+                print(f"{slug}: segment {index} {reason}; retrying ({attempt + 1}/2)", flush=True)
+                clip = synthesize(narrator, prompt, text, seed=17 + index + attempt * 1009)
+                reason = clip_needs_retry(clip, text, seg_budget)
             write_segment(folder / f"{index:05d}.wav", clip)
         done_count += len(batch)
         if hub:
