@@ -883,6 +883,90 @@ async function renderLeaderboardPage(current = renderId) {
   }
 }
 
+let gapRepairTimer = null;
+
+function renderGapRepairSection(narration, gr) {
+  const n = narration || { completed: 0, eligible: 0, remaining: 0 };
+  const allDone = n.eligible > 0 && n.remaining === 0;
+  const pct = gr.total ? Math.round((gr.processed / gr.total) * 100) : 0;
+  const statusBadge = gr.running
+    ? `<span class="badge-owed">${gr.mode === 'apply' ? 'Repairing…' : 'Scanning…'} ${gr.processed.toLocaleString()} / ${gr.total.toLocaleString()} (${pct}%)</span>`
+    : allDone
+      ? `<span class="badge-paid">All ${n.eligible.toLocaleString()} sermons narrated — ready</span>`
+      : `<span class="muted">${n.completed.toLocaleString()} / ${n.eligible.toLocaleString()} narrated (${n.remaining.toLocaleString()} remaining)</span>`;
+
+  const progressHtml = (gr.running || gr.finishedAt)
+    ? `<div class="gap-repair-progress">
+        <div class="narration-worker-row">
+          <strong>${gr.running ? `${gr.mode === 'apply' ? 'Repairing' : 'Scanning'}: ${escape(gr.currentSlug || 'starting…')}` : `Last ${gr.mode === 'apply' ? 'repair' : 'scan'} finished`}</strong>
+          <span>${gr.processed.toLocaleString()} / ${gr.total.toLocaleString()} (${pct}%)</span>
+        </div>
+        <progress max="${Math.max(1, gr.total)}" value="${gr.processed}"></progress>
+        <small class="muted">Clean: <strong>${gr.clean.toLocaleString()}</strong> · ${gr.mode === 'apply' ? `Repaired: <strong>${gr.repaired.toLocaleString()}</strong> · Skipped (already fixed): <strong>${gr.alreadyRepaired.toLocaleString()}</strong> · Dead air removed: <strong>${(gr.secondsRemoved / 60).toFixed(1)} min</strong>` : `Needs repair: <strong>${gr.needsRepair.toLocaleString()}</strong> (${gr.totalGaps.toLocaleString()} gaps)`} · Silent paragraphs: <strong>${gr.silentParagraphSermons.length}</strong>${gr.errors ? ` · Errors: <strong>${gr.errors}</strong>` : ''}</small>
+      </div>`
+    : '';
+
+  const topHtml = gr.topAffected?.length
+    ? `<details class="gap-repair-details"><summary>Top affected sermons (${gr.topAffected.length})</summary>
+        <div class="gap-repair-list">${gr.topAffected.map(item => `<div class="gap-repair-row"><a href="#sermon/${encodeURIComponent(item.slug)}">${escape(item.slug)}</a><small class="muted">${item.gapCount} gap${item.gapCount === 1 ? '' : 's'} · max ${item.maxGap}s · total ${item.totalGapSeconds}s${item.secondsRemoved ? ` · fixed -${item.secondsRemoved}s` : ''}</small></div>`).join('')}</div>
+      </details>`
+    : '';
+
+  const silentHtml = gr.silentParagraphSermons?.length
+    ? `<details class="gap-repair-details"><summary>Sermons with completely silent paragraphs (${gr.silentParagraphSermons.length})</summary>
+        <div class="gap-repair-list">${gr.silentParagraphSermons.map(item => `<div class="gap-repair-row"><a href="#sermon/${encodeURIComponent(item.slug)}">${escape(item.slug)}</a><small class="muted">${item.paragraphs.map(p => `${p.anchor} (${p.duration}s)`).join(', ')}</small></div>`).join('')}</div>
+      </details>`
+    : '';
+
+  const logHtml = gr.recentLog?.length
+    ? `<pre class="gap-repair-log">${escape(gr.recentLog.join('\n'))}</pre>`
+    : '';
+
+  return `<section class="panel" id="admin-gap-repair" data-remaining="${n.remaining}">
+    <div class="narration-heading"><h2>Audio silence gap repair</h2>${statusBadge}</div>
+    <p class="muted">Scans finished MP3s for long dead-air gaps (&ge; threshold), trims them down to natural pulpit pauses with smooth fades, and updates each sermon&rsquo;s paragraph timestamps and audio hash. Wait until narration is complete before running the full-library repair, or enter a single slug to test.</p>
+    <div class="gap-repair-controls">
+      <label class="gap-repair-field"><span>Min gap (sec)</span><input id="gap-min-input" type="number" step="0.1" min="1.2" max="10" value="${gr.minGap || 2.0}" ${gr.running ? 'disabled' : ''}></label>
+      <label class="gap-repair-field gap-repair-slug"><span>Single sermon slug (optional)</span><input id="gap-slug-input" type="text" placeholder="Leave blank for all sermons" ${gr.running ? 'disabled' : ''}></label>
+      <div class="actions">
+        ${gr.running
+          ? `<button type="button" class="primary" data-action="admin-gap-cancel" ${gr.cancelRequested ? 'disabled' : ''}>${gr.cancelRequested ? 'Cancelling…' : 'Cancel job'}</button>`
+          : `<button type="button" data-action="admin-gap-scan">Scan library (dry-run)</button>
+             <button type="button" class="primary" data-action="admin-gap-apply">Run gap repair</button>`}
+      </div>
+    </div>
+    ${progressHtml}
+    ${topHtml}
+    ${silentHtml}
+    ${logHtml}
+  </section>`;
+}
+
+function scheduleGapRepairPoll(running) {
+  if (gapRepairTimer) {
+    clearTimeout(gapRepairTimer);
+    gapRepairTimer = null;
+  }
+  if (!running || location.hash !== '#admin') return;
+  gapRepairTimer = setTimeout(async () => {
+    if (location.hash !== '#admin') return;
+    try {
+      const data = await request('/api/admin/gap-repair');
+      const host = document.querySelector('#admin-gap-repair');
+      if (host && location.hash === '#admin') {
+        const minVal = document.querySelector('#gap-min-input')?.value;
+        const slugVal = document.querySelector('#gap-slug-input')?.value;
+        host.outerHTML = renderGapRepairSection(data.narration, data.gapRepair);
+        if (minVal && document.querySelector('#gap-min-input')) document.querySelector('#gap-min-input').value = minVal;
+        if (slugVal && document.querySelector('#gap-slug-input')) document.querySelector('#gap-slug-input').value = slugVal;
+      }
+      scheduleGapRepairPoll(Boolean(data.gapRepair?.running));
+    } catch {
+      scheduleGapRepairPoll(false);
+    }
+  }, 2500);
+}
+
 async function renderAdminPage(current = renderId) {
   if (dialog.open) dialog.close();
   main.innerHTML = `<div class="stack"><div class="heading"><h1>Admin panel</h1><a class="button quiet" href="#library">← Library</a></div><p class="message">Loading fleet and contributor stats…</p></div>`;
@@ -933,13 +1017,17 @@ async function renderAdminPage(current = renderId) {
         ? `<div class="volunteer-keys">${data.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong> <small class="muted">(${escape(k.email)})</small><small class="muted">${k.sermonsDone.toLocaleString()} sermons · Created ${dateString(k.createdAt)}${k.lastSeenAt ? ` · Last active ${dateString(k.lastSeenAt)}` : ''}${k.revoked ? ' · Revoked' : ''}</small></div>${k.revoked ? '<small class="muted">Revoked</small>' : `<button type="button" class="quiet" data-action="admin-revoke" data-id="${k.id}">Revoke</button>`}</div>`).join('')}</div>`
         : '<p class="muted">No volunteer machines registered yet.</p>'}</section>`;
 
+    const gapRepairHtml = renderGapRepairSection(data.narration, data.gapRepair || { running: false, total: 0, processed: 0, clean: 0, needsRepair: 0, repaired: 0, alreadyRepaired: 0, errors: 0, totalGaps: 0, secondsRemoved: 0, topAffected: [], silentParagraphSermons: [], recentLog: [] });
+
     main.innerHTML = `<div class="stack">
       <div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Admin panel</h1></div><div class="actions"><button type="button" data-action="admin-refresh">Refresh</button></div></div>
       ${stats}
+      ${gapRepairHtml}
       ${leadersHtml}
       ${activeHtml}
       ${keysHtml}
     </div>`;
+    scheduleGapRepairPoll(Boolean(data.gapRepair?.running));
 
     main.querySelectorAll('.admin-payout-form').forEach(form => {
       form.addEventListener('submit', async event => {
@@ -1117,6 +1205,27 @@ document.addEventListener('click', async event => {
       await request('/api/admin/revoke', { id: Number(id) });
       notify('Volunteer key revoked');
       await renderAdminPage(renderId);
+    } else if (action === 'admin-gap-scan' || action === 'admin-gap-apply') {
+      const mode = action === 'admin-gap-apply' ? 'apply' : 'scan';
+      const minGap = Number(document.querySelector('#gap-min-input')?.value) || 2.0;
+      const slug = (document.querySelector('#gap-slug-input')?.value || '').trim();
+      const remaining = Number(document.querySelector('#admin-gap-repair')?.dataset.remaining || 0);
+      if (mode === 'apply' && !slug && remaining > 0) {
+        const ok = window.confirm(`Narration is not finished yet (${remaining.toLocaleString()} sermons remaining). Run full-library gap repair anyway?`);
+        if (!ok) return;
+      }
+      const res = await request('/api/admin/gap-repair', { action: 'start', mode, minGap, slug: slug || undefined });
+      notify(mode === 'apply' ? 'Gap repair started' : 'Gap scan started');
+      const host = document.querySelector('#admin-gap-repair');
+      if (host) {
+        const statusData = await request('/api/admin/gap-repair');
+        host.outerHTML = renderGapRepairSection(statusData.narration, res.gapRepair || statusData.gapRepair);
+        scheduleGapRepairPoll(true);
+      }
+    } else if (action === 'admin-gap-cancel') {
+      await request('/api/admin/gap-repair', { action: 'cancel' });
+      notify('Cancelling gap repair job…');
+      scheduleGapRepairPoll(true);
     }
     else if (action === 'copy-text') {
       await navigator.clipboard.writeText(button.dataset.copy || '');

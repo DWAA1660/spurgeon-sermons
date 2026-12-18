@@ -10,6 +10,7 @@ import { createLibrarySearch } from './library-search.mjs';
 import { volumeEpub } from './epub.mjs';
 import { narrationStatus } from './narration-status.mjs';
 import { createWorkerApi } from './worker-api.mjs';
+import { createGapRepairManager } from './gap-repair.mjs';
 
 const root = fileURLToPath(new URL('./public/', import.meta.url));
 try { process.loadEnvFile(fileURLToPath(new URL('./.env', import.meta.url))); } catch {}
@@ -39,6 +40,7 @@ db.exec(`PRAGMA journal_mode = WAL;
   CREATE TABLE IF NOT EXISTS volunteer_token (id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, token_hash TEXT UNIQUE NOT NULL, label TEXT NOT NULL, sermons_done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0);`);
 try { db.exec('ALTER TABLE account ADD COLUMN paid_sermons INTEGER NOT NULL DEFAULT 0'); } catch {}
 const workerApi = createWorkerApi({ root, narrationWork, token: process.env.SPURGEON_WORKER_TOKEN || '', db });
+const gapRepair = createGapRepairManager({ audioDir: join(root, 'audio'), libraryDir: join(root, 'library') });
 const findAccount = db.prepare('SELECT * FROM account WHERE email = ?');
 const findSession = db.prepare('SELECT account.id, account.email FROM session JOIN account ON account.id = session.account WHERE token = ? AND expires > ?');
 const getActivity = db.prepare('SELECT version, changed, value FROM activity WHERE account = ? AND key = ?');
@@ -160,11 +162,23 @@ async function accountApi(request, response, path) {
     const totalPaidSermons = leaderboard.reduce((sum, row) => sum + row.paidSermons, 0);
     const totalUnpaidSermons = leaderboard.reduce((sum, row) => sum + row.unpaidSermons, 0);
     const totalActiveKeys = keys.filter(k => !k.revoked).length;
+    const nStatus = await narrationStatus(root, narrationWork, Date.now(), workerApi.activeWorkers());
     return json(response, 200, {
       summary: { totalAccounts, totalVolunteers: leaderboard.length, totalVolunteerSermons, totalPaidSermons, totalUnpaidSermons, totalActiveKeys },
+      narration: { completed: nStatus.completed, eligible: nStatus.eligible, remaining: nStatus.remaining },
+      gapRepair: gapRepair.status(),
       activeWorkers: workerApi.activeWorkers(),
       leaderboard,
       keys,
+    });
+  }
+  if (path === '/api/admin/gap-repair' && request.method === 'GET') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const nStatus = await narrationStatus(root, narrationWork, Date.now(), workerApi.activeWorkers());
+    return json(response, 200, {
+      narration: { completed: nStatus.completed, eligible: nStatus.eligible, remaining: nStatus.remaining },
+      gapRepair: gapRepair.status(),
     });
   }
   if (path === '/api/volunteer/status' && request.method === 'GET') {
@@ -230,6 +244,26 @@ async function accountApi(request, response, path) {
     }
     db.prepare('UPDATE account SET paid_sermons = ? WHERE id = ?').run(nextPaid, accountId);
     return json(response, 200, { ok: true, accountId, paidSermons: nextPaid });
+  }
+  if (path === '/api/admin/gap-repair') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const input = await body(request);
+    const action = String(input?.action || 'start');
+    if (action === 'cancel') {
+      return json(response, 200, { ok: gapRepair.cancel(), gapRepair: gapRepair.status() });
+    }
+    if (action !== 'start') return json(response, 400, { error: 'Invalid gap-repair action' });
+    const mode = input?.mode === 'apply' ? 'apply' : 'scan';
+    const minGap = Number(input?.minGap) || 2.0;
+    const force = Boolean(input?.force);
+    const slug = typeof input?.slug === 'string' && input.slug.trim() ? [input.slug.trim()] : null;
+    try {
+      const status = await gapRepair.start({ mode, minGap, force, slugs: slug, concurrency: 4 });
+      return json(response, 200, { ok: true, gapRepair: status });
+    } catch (error) {
+      return json(response, 409, { error: error.message, gapRepair: gapRepair.status() });
+    }
   }
   if (path === '/api/logout') {
     if (token) db.prepare('DELETE FROM session WHERE token = ?').run(token);

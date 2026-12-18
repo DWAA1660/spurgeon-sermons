@@ -1019,3 +1019,62 @@ dialog form {
   margin: 0 0 10px;
   font-size: 13px;
 }
+.gap-repair-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: end;
+  margin-top: 10px;
+}
+.gap-repair-field {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.gap-repair-field input {
+  width: 110px;
+}
+.gap-repair-slug input {
+  width: 240px;
+}
+.gap-repair-progress {
+  margin-top: 12px;
+  display: grid;
+  gap: 6px;
+}
+.gap-repair-details {
+  margin-top: 10px;
+}
+.gap-repair-details summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.gap-repair-list {
+  margin-top: 6px;
+  display: grid;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.gap-repair-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  padding: 4px 0;
+  border-top: 1px solid var(--line);
+}
+.gap-repair-log {
+  margin-top: 10px;
+  padding: 8px 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 12px;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
