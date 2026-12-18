@@ -885,7 +885,7 @@ async function renderLeaderboardPage(current = renderId) {
 
 let gapRepairTimer = null;
 
-function renderGapRepairSection(narration, gr) {
+function renderGapRepairSection(narration, gr, patchStatus = null) {
   const completed = Number(narration?.completed ?? narration?.done ?? 0);
   const eligible = Number(narration?.eligible ?? narration?.total ?? 0);
   const remaining = Number(narration?.remaining ?? Math.max(0, eligible - completed));
@@ -894,9 +894,11 @@ function renderGapRepairSection(narration, gr) {
   const pct = gr.total ? Math.round((gr.processed / gr.total) * 100) : 0;
   const statusBadge = gr.running
     ? `<span class="badge-owed">${gr.mode === 'apply' ? 'Repairing…' : 'Scanning…'} ${gr.processed.toLocaleString()} / ${gr.total.toLocaleString()} (${pct}%)</span>`
-    : allDone
-      ? `<span class="badge-paid">All ${n.eligible.toLocaleString()} sermons narrated — ready</span>`
-      : `<span class="muted">${n.completed.toLocaleString()} / ${n.eligible.toLocaleString()} narrated (${n.remaining.toLocaleString()} remaining)</span>`;
+    : patchStatus?.running
+      ? `<span class="badge-owed">Patching paragraphs… ${patchStatus.processed || 0} / ${patchStatus.total || 0}</span>`
+      : allDone
+        ? `<span class="badge-paid">All ${n.eligible.toLocaleString()} sermons narrated — ready</span>`
+        : `<span class="muted">${n.completed.toLocaleString()} / ${n.eligible.toLocaleString()} narrated (${n.remaining.toLocaleString()} remaining)</span>`;
 
   const progressHtml = (gr.running || gr.finishedAt)
     ? `<div class="gap-repair-progress">
@@ -916,10 +918,25 @@ function renderGapRepairSection(narration, gr) {
     : '';
 
   const silentHtml = gr.silentParagraphSermons?.length
-    ? `<details class="gap-repair-details" open><summary>Sermons with silent or truncated paragraphs (${gr.silentParagraphSermons.length}) — need re-render</summary>
-        <div class="actions" style="margin:6px 0"><button type="button" class="quiet" data-action="admin-requeue-all" data-slugs="${escape(gr.silentParagraphSermons.map(item => item.slug).join(','))}">Re-queue all ${gr.silentParagraphSermons.length} for re-render</button></div>
-        <div class="gap-repair-list">${gr.silentParagraphSermons.map(item => `<div class="gap-repair-row"><div><a href="#sermon/${encodeURIComponent(item.slug)}">${escape(item.slug)}</a> <small class="muted">${item.paragraphs.map(p => `${p.anchor} (${p.kind || 'silent'}, ${p.duration}s)`).join(', ')}</small></div><button type="button" class="quiet" data-action="admin-requeue-sermon" data-id="${escape(item.slug)}">Re-queue</button></div>`).join('')}</div>
+    ? `<details class="gap-repair-details" open><summary>Sermons with silent or truncated paragraphs (${gr.silentParagraphSermons.length})</summary>
+        <div class="actions" style="margin:6px 0">
+          <button type="button" class="primary" data-action="admin-patch-all" data-items="${escape(JSON.stringify(gr.silentParagraphSermons.map(item => ({ slug: item.slug, anchors: item.paragraphs.map(p => p.anchor) }))))}" ${patchStatus?.running ? 'disabled' : ''}>Patch all ${gr.silentParagraphSermons.length} on server</button>
+          <button type="button" class="quiet" data-action="admin-requeue-all" data-slugs="${escape(gr.silentParagraphSermons.map(item => item.slug).join(','))}">Re-queue all</button>
+        </div>
+        <div class="gap-repair-list">${gr.silentParagraphSermons.map(item => `<div class="gap-repair-row"><div><a href="#sermon/${encodeURIComponent(item.slug)}">${escape(item.slug)}</a> <small class="muted">${item.paragraphs.map(p => `${p.anchor} (${p.kind || 'silent'}, ${p.duration}s)`).join(', ')}</small></div><div class="actions"><button type="button" data-action="admin-patch-sermon" data-id="${escape(item.slug)}" data-anchors="${escape(item.paragraphs.map(p => p.anchor).join(','))}" ${patchStatus?.running ? 'disabled' : ''}>Patch on server</button><button type="button" class="quiet" data-action="admin-requeue-sermon" data-id="${escape(item.slug)}">Re-queue</button></div></div>`).join('')}</div>
       </details>`
+    : '';
+
+  const patchHtml = (patchStatus && (patchStatus.running || patchStatus.finishedAt))
+    ? `<div class="gap-repair-progress">
+        <div class="narration-worker-row">
+          <strong>${patchStatus.running ? `Server paragraph patcher: ${escape(patchStatus.current || 'starting…')}` : 'Server paragraph patcher finished'}</strong>
+          <span>${patchStatus.processed || 0} / ${patchStatus.total || 0}</span>
+        </div>
+        <progress max="${Math.max(1, patchStatus.total || 1)}" value="${patchStatus.processed || 0}"></progress>
+        <small class="muted">Patched: <strong>${patchStatus.patched || 0}</strong>${patchStatus.errors ? ` · Errors: <strong>${patchStatus.errors}</strong>` : ''}</small>
+        ${patchStatus.log?.length ? `<pre class="gap-repair-log">${escape(patchStatus.log.join('\n'))}</pre>` : ''}
+      </div>`
     : '';
 
   const logHtml = gr.recentLog?.length
@@ -940,6 +957,7 @@ function renderGapRepairSection(narration, gr) {
       </div>
     </div>
     ${progressHtml}
+    ${patchHtml}
     ${topHtml}
     ${silentHtml}
     ${logHtml}
@@ -960,11 +978,11 @@ function scheduleGapRepairPoll(running) {
       if (host && location.hash === '#admin') {
         const minVal = document.querySelector('#gap-min-input')?.value;
         const slugVal = document.querySelector('#gap-slug-input')?.value;
-        host.outerHTML = renderGapRepairSection(data.narration, data.gapRepair);
+        host.outerHTML = renderGapRepairSection(data.narration, data.gapRepair, data.patchStatus);
         if (minVal && document.querySelector('#gap-min-input')) document.querySelector('#gap-min-input').value = minVal;
         if (slugVal && document.querySelector('#gap-slug-input')) document.querySelector('#gap-slug-input').value = slugVal;
       }
-      scheduleGapRepairPoll(Boolean(data.gapRepair?.running));
+      scheduleGapRepairPoll(Boolean(data.gapRepair?.running || data.patchStatus?.running));
     } catch {
       scheduleGapRepairPoll(false);
     }
@@ -1021,7 +1039,7 @@ async function renderAdminPage(current = renderId) {
         ? `<div class="volunteer-keys">${data.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong> <small class="muted">(${escape(k.email)})</small><small class="muted">${k.sermonsDone.toLocaleString()} sermons · Created ${dateString(k.createdAt)}${k.lastSeenAt ? ` · Last active ${dateString(k.lastSeenAt)}` : ''}${k.revoked ? ' · Revoked' : ''}</small></div>${k.revoked ? '<small class="muted">Revoked</small>' : `<button type="button" class="quiet" data-action="admin-revoke" data-id="${k.id}">Revoke</button>`}</div>`).join('')}</div>`
         : '<p class="muted">No volunteer machines registered yet.</p>'}</section>`;
 
-    const gapRepairHtml = renderGapRepairSection(data.narration, data.gapRepair || { running: false, total: 0, processed: 0, clean: 0, needsRepair: 0, repaired: 0, alreadyRepaired: 0, errors: 0, totalGaps: 0, secondsRemoved: 0, topAffected: [], silentParagraphSermons: [], recentLog: [] });
+    const gapRepairHtml = renderGapRepairSection(data.narration, data.gapRepair || { running: false, total: 0, processed: 0, clean: 0, needsRepair: 0, repaired: 0, alreadyRepaired: 0, errors: 0, totalGaps: 0, secondsRemoved: 0, topAffected: [], silentParagraphSermons: [], recentLog: [] }, data.patchStatus);
 
     main.innerHTML = `<div class="stack">
       <div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Admin panel</h1></div><div class="actions"><button type="button" data-action="admin-refresh">Refresh</button></div></div>
@@ -1031,7 +1049,7 @@ async function renderAdminPage(current = renderId) {
       ${activeHtml}
       ${keysHtml}
     </div>`;
-    scheduleGapRepairPoll(Boolean(data.gapRepair?.running));
+    scheduleGapRepairPoll(Boolean(data.gapRepair?.running || data.patchStatus?.running));
 
     main.querySelectorAll('.admin-payout-form').forEach(form => {
       form.addEventListener('submit', async event => {
@@ -1230,6 +1248,19 @@ document.addEventListener('click', async event => {
       await request('/api/admin/gap-repair', { action: 'cancel' });
       notify('Cancelling gap repair job…');
       scheduleGapRepairPoll(true);
+    } else if (action === 'admin-patch-sermon' || action === 'admin-patch-all') {
+      const items = action === 'admin-patch-all'
+        ? JSON.parse(button.dataset.items || '[]')
+        : [{ slug: id, anchors: (button.dataset.anchors || '').split(',').filter(Boolean) }];
+      if (!items.length) return;
+      const res = await request('/api/admin/patch-paragraphs', { items });
+      notify(`Queued ${items.length} sermon(s) for server-side paragraph patching`);
+      const host = document.querySelector('#admin-gap-repair');
+      if (host) {
+        const statusData = await request('/api/admin/gap-repair');
+        host.outerHTML = renderGapRepairSection(statusData.narration, statusData.gapRepair, res.patchStatus || statusData.patchStatus);
+        scheduleGapRepairPoll(true);
+      }
     } else if (action === 'admin-requeue-sermon') {
       if (!window.confirm(`Move ${id} out of the library so active workers re-render it cleanly?`)) return;
       const res = await request('/api/admin/requeue-sermon', { slug: id });

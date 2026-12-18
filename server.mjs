@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { createReadStream, mkdirSync } from 'node:fs';
-import { readdir, rename, stat } from 'node:fs/promises';
+import { readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { extname, join, resolve, sep } from 'node:path';
@@ -165,10 +165,12 @@ async function accountApi(request, response, path) {
     const nStatus = await narrationStatus(root, narrationWork, Date.now(), workerApi.activeWorkers());
     const completed = Number(nStatus.done || 0);
     const eligible = Number(nStatus.total || 0);
+    const patchStatus = await readFile(join(data, 'patch-status.json'), 'utf8').then(t => JSON.parse(t)).catch(() => null);
     return json(response, 200, {
       summary: { totalAccounts, totalVolunteers: leaderboard.length, totalVolunteerSermons, totalPaidSermons, totalUnpaidSermons, totalActiveKeys },
       narration: { completed, eligible, remaining: Math.max(0, eligible - completed) },
       gapRepair: gapRepair.status(),
+      patchStatus,
       activeWorkers: workerApi.activeWorkers(),
       leaderboard,
       keys,
@@ -180,9 +182,11 @@ async function accountApi(request, response, path) {
     const nStatus = await narrationStatus(root, narrationWork, Date.now(), workerApi.activeWorkers());
     const completed = Number(nStatus.done || 0);
     const eligible = Number(nStatus.total || 0);
+    const patchStatus = await readFile(join(data, 'patch-status.json'), 'utf8').then(t => JSON.parse(t)).catch(() => null);
     return json(response, 200, {
       narration: { completed, eligible, remaining: Math.max(0, eligible - completed) },
       gapRepair: gapRepair.status(),
+      patchStatus,
     });
   }
   if (path === '/api/volunteer/status' && request.method === 'GET') {
@@ -292,6 +296,38 @@ async function accountApi(request, response, path) {
       if (moved) requeued.push(slug);
     }
     return json(response, 200, { ok: true, requeued });
+  }
+  if (path === '/api/admin/patch-paragraphs') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const input = await body(request);
+    const rawItems = Array.isArray(input?.items) ? input.items : [];
+    const items = [];
+    for (const item of rawItems) {
+      const slug = typeof item?.slug === 'string' ? item.slug.trim() : '';
+      const anchors = Array.isArray(item?.anchors)
+        ? [...new Set(item.anchors.map(a => String(a).trim()).filter(a => /^[a-z0-9-]+$/i.test(a)))]
+        : [];
+      if (/^[a-z0-9-]+$/.test(slug) && anchors.length) items.push({ slug, anchors });
+    }
+    if (!items.length) return json(response, 400, { error: 'Provide at least one { slug, anchors } entry' });
+    const reqPath = join(data, 'patch-request.json');
+    const staged = join(data, 'patch-request.tmp.json');
+    await writeFile(staged, JSON.stringify({ requestedAt: Date.now(), items }, null, 2), 'utf8');
+    await rename(staged, reqPath);
+    const initialStatus = {
+      running: true,
+      startedAt: Date.now(),
+      finishedAt: null,
+      total: items.length,
+      processed: 0,
+      patched: 0,
+      errors: 0,
+      current: 'Queued for server-side Qwen3-TTS patcher...',
+      log: [`Queued ${items.length} sermon(s) for server-side paragraph patching...`],
+    };
+    await writeFile(join(data, 'patch-status.json'), JSON.stringify(initialStatus, null, 2), 'utf8');
+    return json(response, 200, { ok: true, patchStatus: initialStatus });
   }
   if (path === '/api/logout') {
     if (token) db.prepare('DELETE FROM session WHERE token = ?').run(token);

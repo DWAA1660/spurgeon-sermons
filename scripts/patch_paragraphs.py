@@ -1,0 +1,337 @@
+"""Server-side single-paragraph audio patcher for Spurgeon's Sermons.
+
+Re-synthesizes ONLY defective (silent or truncated) paragraphs using the exact
+same Qwen3-TTS narrator and narrator-reference.wav, splices the clean audio
+into the finished MP3 at the paragraph's [start, end] timestamps with 25ms
+cosine fades and matching -18 LUFS loudness, and atomically updates the
+companion JSON manifest (shifted paragraph timestamps, seconds, bytes, hash).
+
+Usage:
+    # Patch specific paragraph(s) directly:
+    python scripts/patch_paragraphs.py --audio-dir public/audio --library-dir public/library \
+        --reference .work/narration/narrator-reference.wav \
+        --patch filling-with-the-spirit-and-drunkenness-with-wine:p59
+
+    # Watch mode for the web Admin panel (writes live progress to data/patch-status.json):
+    python scripts/patch_paragraphs.py --audio-dir .../public/audio --library-dir .../public/library \
+        --reference .../narrator-reference.wav --watch .../data
+"""
+
+import argparse
+import gc
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import narrate  # noqa: E402
+
+
+SAMPLE_RATE = 24000
+FADE_MS = 25
+
+
+def get_ffmpeg() -> str:
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def decode_mp3(ffmpeg: str, mp3_path: Path) -> np.ndarray:
+    proc = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-loglevel", "error",
+            "-i", str(mp3_path),
+            "-ac", "1", "-ar", str(SAMPLE_RATE),
+            "-f", "f32le", "pipe:1",
+        ],
+        capture_output=True,
+        check=True,
+    )
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
+def normalize_clip(ffmpeg: str, samples: np.ndarray) -> np.ndarray:
+    """Apply the same -18 LUFS loudnorm used in narrate.py so spliced audio matches seamlessly."""
+    proc = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-loglevel", "error",
+            "-f", "f32le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0",
+            "-af", "loudnorm=I=-18:TP=-1.5:LRA=8",
+            "-ar", str(SAMPLE_RATE), "-ac", "1", "-f", "f32le", "pipe:1",
+        ],
+        input=samples.astype(np.float32, copy=False).tobytes(),
+        capture_output=True,
+        check=True,
+    )
+    return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+
+
+def encode_mp3(ffmpeg: str, samples: np.ndarray, dest: Path, title: str, credit: str) -> None:
+    staged = dest.with_suffix(".tmp.mp3")
+    proc = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "f32le", "-ar", str(SAMPLE_RATE), "-ac", "1", "-i", "pipe:0",
+            "-ar", str(SAMPLE_RATE), "-codec:a", "libmp3lame", "-b:a", "96k",
+            "-metadata", f"title={title}",
+            "-metadata", "artist=Charles Haddon Spurgeon",
+            "-metadata", "album=Spurgeon's Sermons",
+            "-metadata", f"comment={credit}",
+            str(staged),
+        ],
+        input=samples.astype(np.float32, copy=False).tobytes(),
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        staged.unlink(missing_ok=True)
+        raise RuntimeError(f"ffmpeg encode failed: {proc.stderr.decode('utf-8', 'replace')}")
+    try:
+        st = dest.stat()
+        os.chown(staged, st.st_uid, st.st_gid)
+    except Exception:
+        pass
+    staged.replace(dest)
+
+
+def synthesize_paragraph(narrator_model, prompt, sermon: dict, anchor: str, ffmpeg: str) -> tuple[np.ndarray, float]:
+    """Synthesize all segments belonging to `anchor` with retry + silence trimming."""
+    all_segments = narrate.narration_segments(sermon)
+    para_segs = [seg for seg in all_segments if seg[0] == anchor]
+    if not para_segs:
+        raise ValueError(f"Anchor {anchor} not found in sermon {sermon['id']}")
+
+    chunks = []
+    for idx, (_, text, kind, _) in enumerate(para_segs):
+        budget = narrate.token_budget(text)
+        clip = narrate.synthesize(narrator_model, prompt, text)
+        reason = narrate.clip_needs_retry(clip, text, budget)
+        for attempt in range(3):
+            if not reason:
+                break
+            print(f"    {sermon['id']}:{anchor} seg {idx + 1} {reason}; retry {attempt + 1}/3", flush=True)
+            clip = narrate.synthesize(narrator_model, prompt, text, seed=31 + idx + attempt * 1009)
+            reason = narrate.clip_needs_retry(clip, text, budget)
+        clip = narrate.trim_segment_silence(clip, SAMPLE_RATE)
+        if idx > 0:
+            chunks.append(np.zeros(int(round(SAMPLE_RATE * 0.11)), dtype=np.float32))
+        chunks.append(clip)
+
+    raw = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
+    normed = normalize_clip(ffmpeg, raw)
+    # Append natural paragraph trailing pause (0.27s)
+    pause_after = 0.55 if para_segs[0][2] == "heading" else 0.27
+    padded = np.concatenate([normed, np.zeros(int(round(SAMPLE_RATE * pause_after)), dtype=np.float32)])
+    return padded, pause_after
+
+
+def patch_sermon_paragraphs(
+    slug: str,
+    anchors: list[str],
+    audio_dir: Path,
+    library_dir: Path,
+    narrator_model,
+    prompt,
+    ffmpeg: str,
+) -> dict:
+    mp3_path = audio_dir / f"{slug}.mp3"
+    json_path = audio_dir / f"{slug}.json"
+    sermon_path = library_dir / "sermons" / f"{slug}.json"
+    if not mp3_path.is_file() or not json_path.is_file() or not sermon_path.is_file():
+        raise FileNotFoundError(f"Missing files for {slug}")
+
+    meta = json.loads(json_path.read_text(encoding="utf-8"))
+    sermon = json.loads(sermon_path.read_text(encoding="utf-8"))
+    paras = meta.get("paragraphs") or []
+    samples = decode_mp3(ffmpeg, mp3_path)
+    fade_len = int(round(SAMPLE_RATE * FADE_MS / 1000))
+
+    # Map anchor -> paragraph index; patch from back to front so earlier indices stay valid
+    index_by_anchor = {p["anchor"]: i for i, p in enumerate(paras)}
+    targets = sorted(
+        [(index_by_anchor[a], a) for a in dict.fromkeys(anchors) if a in index_by_anchor],
+        key=lambda x: x[0],
+        reverse=True,
+    )
+    if not targets:
+        return {"slug": slug, "patched": [], "skipped": anchors}
+
+    patched_anchors = []
+    for p_idx, anchor in targets:
+        p_start = float(paras[p_idx]["seconds"])
+        p_end = float(paras[p_idx + 1]["seconds"]) if p_idx + 1 < len(paras) else len(samples) / SAMPLE_RATE
+        s_idx = max(0, min(len(samples), int(round(p_start * SAMPLE_RATE))))
+        e_idx = max(s_idx, min(len(samples), int(round(p_end * SAMPLE_RATE))))
+
+        replacement, _ = synthesize_paragraph(narrator_model, prompt, sermon, anchor, ffmpeg)
+
+        before = samples[:s_idx].copy()
+        after = samples[e_idx:].copy()
+        if len(before) > 1:
+            fl = min(fade_len, len(before))
+            before[-fl:] *= 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fl, dtype=np.float32)))
+        if len(after) > 1:
+            fl = min(fade_len, len(after))
+            after[:fl] *= 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fl, dtype=np.float32)))
+
+        samples = np.concatenate([before, replacement, after])
+        delta = (len(replacement) - (e_idx - s_idx)) / SAMPLE_RATE
+        for j in range(p_idx + 1, len(paras)):
+            paras[j]["seconds"] = max(0.0, round(float(paras[j]["seconds"]) + delta, 3))
+        patched_anchors.append(anchor)
+
+    credit = meta.get("credit") or "AI narration inspired by accounts of Spurgeon's preaching. CC0 1.0 Universal."
+    title = sermon.get("title") or slug
+    encode_mp3(ffmpeg, samples, mp3_path, title=title, credit=credit)
+
+    new_sec = round(len(samples) / SAMPLE_RATE, 3)
+    meta["seconds"] = new_sec
+    meta["bytes"] = mp3_path.stat().st_size
+    meta["audioHash"] = sha256_file(mp3_path)
+    meta["paragraphs"] = paras
+    existing = meta.get("paragraphsPatched") or []
+    meta["paragraphsPatched"] = sorted(set(existing + patched_anchors))
+
+    staged_json = json_path.with_suffix(".tmp.json")
+    staged_json.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    try:
+        st = json_path.stat()
+        os.chown(staged_json, st.st_uid, st.st_gid)
+    except Exception:
+        pass
+    staged_json.replace(json_path)
+
+    return {"slug": slug, "patched": list(reversed(patched_anchors)), "seconds": new_sec}
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    staged = path.with_suffix(".tmp.json")
+    staged.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    try:
+        st = path.parent.stat()
+        os.chown(staged, st.st_uid, st.st_gid)
+    except Exception:
+        pass
+    staged.replace(path)
+
+
+def run_batch(items: list[dict], audio_dir: Path, library_dir: Path, reference: Path, device: str, cpu_threads: int, status_path: Path | None = None):
+    if cpu_threads and not device.startswith("cuda"):
+        torch.set_num_threads(cpu_threads)
+    ffmpeg = get_ffmpeg()
+
+    status = {
+        "running": True,
+        "startedAt": int(time.time() * 1000),
+        "finishedAt": None,
+        "total": len(items),
+        "processed": 0,
+        "patched": 0,
+        "errors": 0,
+        "current": "Loading Qwen3-TTS model...",
+        "log": [f"[{time.strftime('%H:%M:%S')}] Starting server-side patch for {len(items)} sermon(s)..."],
+    }
+    if status_path:
+        write_json_atomic(status_path, status)
+
+    narrator_model = None
+    try:
+        narrator_model = narrate.model(narrate.BASE, device, backend="standard")
+        prompt = narrator_model.create_voice_clone_prompt(ref_audio=str(reference), ref_text=narrate.REFERENCE)
+
+        for item in items:
+            slug = item["slug"]
+            anchors = item["anchors"]
+            status["current"] = f"{slug} ({', '.join(anchors)})"
+            if status_path:
+                write_json_atomic(status_path, status)
+            try:
+                res = patch_sermon_paragraphs(slug, anchors, audio_dir, library_dir, narrator_model, prompt, ffmpeg)
+                status["processed"] += 1
+                status["patched"] += 1
+                status["log"].append(f"[{time.strftime('%H:%M:%S')}] Patched {slug}: {', '.join(res['patched'])}")
+                print(f"Patched {slug}: {', '.join(res['patched'])}", flush=True)
+            except Exception as exc:
+                status["processed"] += 1
+                status["errors"] += 1
+                status["log"].append(f"[{time.strftime('%H:%M:%S')}] ERROR {slug}: {exc}")
+                print(f"ERROR {slug}: {exc}", file=sys.stderr, flush=True)
+            if len(status["log"]) > 40:
+                status["log"] = status["log"][-40:]
+            if status_path:
+                write_json_atomic(status_path, status)
+    finally:
+        if narrator_model is not None:
+            del narrator_model
+            gc.collect()
+            if device.startswith("cuda"):
+                torch.cuda.empty_cache()
+        status["running"] = False
+        status["current"] = None
+        status["finishedAt"] = int(time.time() * 1000)
+        status["log"].append(f"[{time.strftime('%H:%M:%S')}] Finished: {status['patched']} patched, {status['errors']} errors")
+        if status_path:
+            write_json_atomic(status_path, status)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--audio-dir", type=Path, required=True)
+    parser.add_argument("--library-dir", type=Path, required=True)
+    parser.add_argument("--reference", type=Path, required=True)
+    parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--cpu-threads", type=int, default=8)
+    parser.add_argument("--patch", nargs="*", help="One or more slug:anchor pairs, e.g. my-sermon:p59")
+    parser.add_argument("--watch", type=Path, help="Data directory to watch for patch-request.json")
+    args = parser.parse_args()
+
+    if args.watch:
+        req_path = args.watch / "patch-request.json"
+        status_path = args.watch / "patch-status.json"
+        print(f"Watching {req_path} for server-side paragraph patch requests...", flush=True)
+        while True:
+            if req_path.is_file():
+                try:
+                    req = json.loads(req_path.read_text(encoding="utf-8"))
+                    req_path.unlink(missing_ok=True)
+                    items = req.get("items") or []
+                    if items:
+                        run_batch(items, args.audio_dir, args.library_dir, args.reference, args.device, args.cpu_threads, status_path)
+                except Exception as exc:
+                    print(f"Watch error: {exc}", file=sys.stderr, flush=True)
+            time.sleep(3)
+        return
+
+    if not args.patch:
+        parser.error("Provide --patch slug:anchor ... or --watch <data-dir>")
+
+    grouped: dict[str, list[str]] = {}
+    for entry in args.patch:
+        if ":" not in entry:
+            parser.error(f"Expected slug:anchor, got {entry!r}")
+        slug, anchor = entry.split(":", 1)
+        grouped.setdefault(slug, []).append(anchor)
+    items = [{"slug": s, "anchors": a} for s, a in grouped.items()]
+    run_batch(items, args.audio_dir, args.library_dir, args.reference, args.device, args.cpu_threads)
+
+
+if __name__ == "__main__":
+    main()
