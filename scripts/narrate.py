@@ -14,6 +14,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import imageio_ffmpeg
@@ -90,8 +91,8 @@ def arguments():
         parser.error("--volume must be from 1 to 63")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
-    if args.batch_size is not None and not 1 <= args.batch_size <= 16:
-        parser.error("--batch-size must be from 1 to 16")
+    if args.batch_size is not None and not 1 <= args.batch_size <= 64:
+        parser.error("--batch-size must be from 1 to 64")
     if (args.volume or args.all) and args.sermons:
         parser.error("Choose explicit sermon IDs or an ordered catalog selection")
     if args.excerpt and args.stream_drafts:
@@ -499,7 +500,19 @@ def write_draft(sermon, origin, folder, segments, reference_sha, excerpt, repair
     print(f"Review manifest: {manifest}", flush=True)
 
 
-def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size, hub=None):
+def synthesize_batch_safe(narrator, prompt, lines):
+    """Run batched synthesis with automatic half-split OOM fallback."""
+    try:
+        return synthesize_batch(narrator, prompt, lines)
+    except torch.cuda.OutOfMemoryError:
+        if len(lines) <= 1:
+            raise
+        torch.cuda.empty_cache()
+        mid = len(lines) // 2
+        return synthesize_batch_safe(narrator, prompt, lines[:mid]) + synthesize_batch_safe(narrator, prompt, lines[mid:])
+
+
+def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size, hub=None, defer_draft=False):
     sermon = json.loads(origin.read_text(encoding="utf-8"))
     slug = sermon["id"]
     segments = narration_segments(sermon)
@@ -517,23 +530,17 @@ def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size,
         completed = json.loads(manifest.read_text(encoding="utf-8"))
         if completed["sourceHash"] == file_hash(origin) and completed["audioHash"] == file_hash(mp3):
             print(f"Already rendered: {slug} ({edition})", flush=True)
-            return manifest
+            return (manifest, None) if defer_draft else manifest
     pending = [(index, segment[1]) for index, segment in enumerate(segments, 1) if not (folder / f"{index:05d}.wav").is_file()]
+    if batch_size > 1 and len(pending) > batch_size:
+        pending.sort(key=lambda item: len(item[1]))
     done_count = len(segments) - len(pending)
     if hub and pending:
         hub.heartbeat(slug, done_count, len(segments))
     for offset in range(0, len(pending), batch_size):
         batch = pending[offset : offset + batch_size]
-        print(f"{slug}: segment {batch[0][0]}–{batch[-1][0]} of {len(segments)}", flush=True)
-        clips = None
-        try:
-            clips = synthesize_batch(narrator, prompt, [text for _, text in batch])
-        except torch.cuda.OutOfMemoryError:
-            if len(batch) == 1:
-                raise
-        if clips is None:
-            torch.cuda.empty_cache()
-            clips = [synthesize(narrator, prompt, text) for _, text in batch]
+        print(f"{slug}: segment {done_count + 1}–{done_count + len(batch)} of {len(segments)}", flush=True)
+        clips = synthesize_batch_safe(narrator, prompt, [text for _, text in batch])
         batch_budget = max(token_budget(text) for _, text in batch) if len(batch) > 1 else token_budget(batch[0][1])
         for (index, text), clip in zip(batch, clips):
             seg_budget = token_budget(text)
@@ -548,6 +555,8 @@ def assemble(narrator, prompt, origin, work, reference_sha, excerpt, batch_size,
         done_count += len(batch)
         if hub:
             hub.heartbeat(slug, done_count, len(segments))
+    if defer_draft:
+        return (manifest, (sermon, origin, folder, segments, reference_sha, excerpt))
     write_draft(sermon, origin, folder, segments, reference_sha, excerpt)
     return manifest
 
@@ -685,35 +694,69 @@ def main():
         batch_size = args.batch_size or (4 if args.device.startswith("cuda") else 1)
     remote_done = hub.completed_slugs() if hub else set()
     failures = []
-    for slug in titles:
-        if not re.fullmatch(r"[a-z0-9-]+", slug):
-            raise ValueError(f"Invalid sermon slug: {slug}")
-        try:
-            if hub and args.stream_drafts:
-                remote_done = hub.completed_slugs()
-                if slug in remote_done:
-                    print(f"Already on server: {slug}", flush=True)
+    use_async = len(titles) > 1 and args.stream_drafts
+    bg_pool = ThreadPoolExecutor(max_workers=2) if use_async else None
+    bg_futures = []
+
+    def _finalize_job(slug, manifest, draft_args):
+        if draft_args is not None:
+            write_draft(*draft_args)
+        if args.stream_drafts:
+            if hub:
+                hub.publish_remote(manifest, args.library_dir, draft=True)
+                if args.clean_work:
+                    shutil.rmtree(manifest.parent, ignore_errors=True)
+            else:
+                publish(manifest, args.library_dir, args.audio_dir, draft=True)
+
+    def _drain_futures(limit=0):
+        while len(bg_futures) > limit:
+            f_slug, fut = bg_futures.pop(0)
+            try:
+                fut.result()
+                remote_done.add(f_slug)
+            except Exception as error:
+                failures.append(f_slug)
+                print(f"{f_slug} needs retry: {error}", flush=True)
+
+    try:
+        for slug in titles:
+            if not re.fullmatch(r"[a-z0-9-]+", slug):
+                raise ValueError(f"Invalid sermon slug: {slug}")
+            try:
+                if hub and args.stream_drafts:
+                    remote_done = hub.completed_slugs()
+                    if slug in remote_done:
+                        print(f"Already on server: {slug}", flush=True)
+                        continue
+                path = hub.ensure_sermon(args.library_dir, slug) if hub else (args.library_dir / "sermons" / f"{slug}.json")
+                if not hub and args.stream_drafts and already_streaming(slug, path, reference_sha, args.audio_dir):
+                    print(f"Already available: {slug}", flush=True)
                     continue
-            path = hub.ensure_sermon(args.library_dir, slug) if hub else (args.library_dir / "sermons" / f"{slug}.json")
-            if not hub and args.stream_drafts and already_streaming(slug, path, reference_sha, args.audio_dir):
-                print(f"Already available: {slug}", flush=True)
-                continue
-            if shutil.disk_usage(args.work_dir).free < 12 * 1024**3:
-                raise SystemExit("Narration queue paused with less than 12 GiB free. Existing segments are saved.")
-            manifest = assemble(narrator, prompt, path, args.work_dir, reference_sha, args.excerpt, batch_size, hub=hub)
-            if args.stream_drafts:
-                if hub:
-                    hub.publish_remote(manifest, args.library_dir, draft=True)
-                    remote_done.add(slug)
-                    if args.clean_work:
-                        shutil.rmtree(manifest.parent, ignore_errors=True)
+                if shutil.disk_usage(args.work_dir).free < 12 * 1024**3:
+                    _drain_futures(0)
+                    if shutil.disk_usage(args.work_dir).free < 12 * 1024**3:
+                        raise SystemExit("Narration queue paused with less than 12 GiB free. Existing segments are saved.")
+                if use_async:
+                    manifest, draft_args = assemble(
+                        narrator, prompt, path, args.work_dir, reference_sha,
+                        args.excerpt, batch_size, hub=hub, defer_draft=True,
+                    )
+                    bg_futures.append((slug, bg_pool.submit(_finalize_job, slug, manifest, draft_args)))
+                    _drain_futures(2)
                 else:
-                    publish(manifest, args.library_dir, args.audio_dir, draft=True)
-        except Exception as error:
-            if len(titles) == 1:
-                raise
-            failures.append(slug)
-            print(f"{slug} needs retry: {error}", flush=True)
+                    manifest = assemble(narrator, prompt, path, args.work_dir, reference_sha, args.excerpt, batch_size, hub=hub)
+                    _finalize_job(slug, manifest, None)
+                    remote_done.add(slug)
+            except Exception as error:
+                if len(titles) == 1:
+                    raise
+                failures.append(slug)
+                print(f"{slug} needs retry: {error}", flush=True)
+    finally:
+        _drain_futures(0)
+        if bg_pool is not None:
+            bg_pool.shutdown(wait=True)
     if failures:
         raise SystemExit(f"Rendering failed for {len(failures)} titles: {', '.join(failures)}")
 

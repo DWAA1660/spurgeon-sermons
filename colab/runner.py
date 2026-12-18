@@ -82,6 +82,9 @@ def main():
     mps_dir = "/tmp/nvidia-mps"
     hf_cache = os.environ.get("HF_HOME", "/tmp/hf_cache")
     use_shard = os.environ.get("SPURGEON_USE_SHARD", "0") == "1"
+    single_batch = os.environ.get("SPURGEON_SINGLE_BATCH", "0") == "1"
+    backend = os.environ.get("SPURGEON_BACKEND", "standard" if single_batch else "auto").strip() or "auto"
+    batch_override = int(os.environ["SPURGEON_BATCH_SIZE"]) if os.environ.get("SPURGEON_BATCH_SIZE") else None
     custom_prefix = os.environ.get("SPURGEON_WORKER_PREFIX", "").strip()
 
     if not torch.cuda.is_available():
@@ -94,7 +97,13 @@ def main():
         props = torch.cuda.get_device_properties(gi)
         vram_gb = props.total_memory / (1024 ** 3)
         name = props.name
-        w, bs = _workers_for_vram(vram_gb)
+        if single_batch:
+            w = 1
+            bs = 32 if vram_gb >= 90 else 24 if vram_gb >= 70 else 16 if vram_gb >= 35 else 8 if vram_gb >= 20 else 4
+        else:
+            w, bs = _workers_for_vram(vram_gb)
+        if batch_override is not None:
+            bs = max(1, min(64, batch_override))
         gpu_infos.append(
             {
                 "index": gi,
@@ -236,6 +245,7 @@ def main():
         cmd = [
             sys.executable, "-u", os.path.join(repo_dir, "scripts", "narrate.py"),
             "--all", "--stream-drafts", "--clean-work",
+            "--backend", backend,
             "--batch-size", str(worker_info["batch_size"]),
             "--server", server,
             "--library-dir", library_dir,
