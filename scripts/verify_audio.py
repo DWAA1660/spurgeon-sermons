@@ -342,13 +342,22 @@ def detect_repetitions(expected: list[str], heard: list[str]) -> list[dict]:
                 (a, b) for a, b in zip(idxs, idxs[1:]) if (b - a) <= 24
             ]
             if close_pairs:
+                # Guard against homophone substitutions (e.g. "this do" -> "this due" twice):
+                # count how many expected n-grams share >= (n - 1) words in matching positions.
+                fuzzy_exp = 0
+                for k in range(max(0, len(expected) - n + 1)):
+                    matches = sum(1 for a, b in zip(gram, expected[k : k + n]) if a == b)
+                    if matches >= n - 1:
+                        fuzzy_exp += 1
+                if heard_counts[gram] <= fuzzy_exp:
+                    continue
                 start, end = close_pairs[0][0], close_pairs[0][1] + n
                 if not overlaps(start, end):
                     findings.append({
                         "kind": "nearby_phrase",
                         "phrase": " ".join(gram),
                         "count": heard_counts[gram],
-                        "expectedCount": exp_counts[gram],
+                        "expectedCount": max(exp_counts[gram], fuzzy_exp),
                         "heardIndex": start,
                     })
                     seen_spans.append((start, end))
@@ -760,7 +769,10 @@ def whisper_verify_sermon(
             categories.append("critical_word_mismatch")
         if exp_words and len(hrd_words) == 0:
             categories.append("empty_transcript")
-        elif exp_words and len(exp_words) >= 8 and diff["ratio"] < min_ratio:
+        elif exp_words and (
+            (len(exp_words) >= 12 and diff["ratio"] < min_ratio)
+            or (8 <= len(exp_words) < 12 and diff["ratio"] < min(min_ratio, 0.82))
+        ):
             categories.append("low_similarity")
 
         if categories:

@@ -58,6 +58,15 @@ class TestRepetitionDetector(unittest.TestCase):
         reps = va.detect_repetitions(expected, heard)
         self.assertTrue(any(r["kind"] == "nearby_phrase" for r in reps))
 
+    def test_ignores_homophone_pair_in_nearby_phrase(self):
+        expected = va.normalize_words(
+            "thirdly the gracious help to our memory this do in remembrance of me and fourthly the gentle command this do in remembrance of me"
+        )
+        heard = va.normalize_words(
+            "thirdly the gracious help to our memory this due in remembrance of me and fourthly the gentle command this due in remembrance of me"
+        )
+        self.assertEqual(va.detect_repetitions(expected, heard), [])
+
 
 class TestDiffClassification(unittest.TestCase):
     def test_detects_cutoff_tail(self):
