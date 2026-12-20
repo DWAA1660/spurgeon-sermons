@@ -23,6 +23,12 @@ class TestNormalization(unittest.TestCase):
             ["in", "chapter", "three", "verse", "sixteen", "on", "the", "first", "day"],
         )
 
+    def test_whisper_compound_splits_do_not_trigger_false_repeat(self):
+        expected = va.normalize_words("That is yourself, yes, that is yourself, holding the sceptre.")
+        heard = va.normalize_words("That is your self, yes, that is your self, holding the scepter.")
+        self.assertEqual(va.detect_repetitions(expected, heard), [])
+        self.assertEqual(va.diff_expected_heard(expected, heard)["ratio"], 1.0)
+
 
 class TestRepetitionDetector(unittest.TestCase):
     def test_catches_triple_word_repeat(self):
