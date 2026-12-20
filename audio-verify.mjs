@@ -517,6 +517,47 @@ export function buildPatchQueueFromMap(resultsMap) {
   return { items, totalSermons: items.length, totalParagraphs };
 }
 
+function probePython(bin) {
+  const pyCheck = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+  if (pyCheck.status !== 0) return null;
+  const modCheck = spawnSync(bin, ['-c',
+    'import json\n' +
+    'out={"numpy":False,"whisper":False,"cuda":False}\n' +
+    'try:\n import numpy; out["numpy"]=True\nexcept: pass\n' +
+    'try:\n import faster_whisper; out["whisper"]=True\nexcept: pass\n' +
+    'try:\n import torch; out["cuda"]=bool(torch.cuda.is_available())\nexcept:\n' +
+    ' try:\n  import ctranslate2; out["cuda"]=ctranslate2.get_cuda_device_count()>0\n except: pass\n' +
+    'print(json.dumps(out))'
+  ], { encoding: 'utf8', timeout: 10000 });
+  let parsed = { numpy: false, whisper: false, cuda: false };
+  if (modCheck.status === 0) {
+    try { parsed = JSON.parse(modCheck.stdout.trim()); } catch {}
+  }
+  return {
+    pythonBin: bin,
+    python: true,
+    pythonVersion: (pyCheck.stdout || pyCheck.stderr || '').trim(),
+    numpy: Boolean(parsed.numpy),
+    fasterWhisper: Boolean(parsed.whisper),
+    cuda: Boolean(parsed.cuda),
+  };
+}
+
+function candidatePythons(scriptPath) {
+  const appRoot = resolve(dirname(scriptPath), '..');
+  const candidates = [];
+  if (process.env.SPURGEON_PYTHON) candidates.push(process.env.SPURGEON_PYTHON);
+  for (const rel of ['.venv/bin/python', '.venv/bin/python3', 'venv/bin/python', '.work/venv/bin/python', '.work/audio-venv/bin/python']) {
+    const p = join(appRoot, rel);
+    if (existsSync(p)) candidates.push(p);
+  }
+  for (const abs of ['/opt/spurgeon-venv/bin/python', '/opt/venv/bin/python', '/usr/local/bin/python3']) {
+    if (existsSync(abs)) candidates.push(abs);
+  }
+  candidates.push('python3', 'python');
+  return [...new Set(candidates)];
+}
+
 export function createAudioVerifyManager({ audioDir, libraryDir, dataDir, scriptPath }) {
   const reportPath = join(dataDir, 'verification-report.json');
   const stateJsonlPath = join(dataDir, 'verify-state.jsonl');
@@ -575,38 +616,30 @@ export function createAudioVerifyManager({ audioDir, libraryDir, dataDir, script
   }
 
   function detectCapabilities() {
-    if (cachedCaps && Date.now() - cachedCaps.checkedAt < 60000) return cachedCaps;
-    const pyCheck = spawnSync('python3', ['--version'], { encoding: 'utf8', timeout: 5000 });
-    const hasPython = pyCheck.status === 0;
-    let hasFasterWhisper = false;
-    let hasCuda = false;
-    let hasNumpy = false;
-    if (hasPython) {
-      const modCheck = spawnSync('python3', ['-c',
-        'import json\n' +
-        'out={"numpy":False,"whisper":False,"cuda":False}\n' +
-        'try:\n import numpy; out["numpy"]=True\nexcept: pass\n' +
-        'try:\n import faster_whisper; out["whisper"]=True\nexcept: pass\n' +
-        'try:\n import torch; out["cuda"]=bool(torch.cuda.is_available())\nexcept:\n' +
-        ' try:\n  import ctranslate2; out["cuda"]=ctranslate2.get_cuda_device_count()>0\n except: pass\n' +
-        'print(json.dumps(out))'
-      ], { encoding: 'utf8', timeout: 10000 });
-      if (modCheck.status === 0) {
-        try {
-          const parsed = JSON.parse(modCheck.stdout.trim());
-          hasNumpy = Boolean(parsed.numpy);
-          hasFasterWhisper = Boolean(parsed.whisper);
-          hasCuda = Boolean(parsed.cuda);
-        } catch {}
+    const ttl = cachedCaps?.fasterWhisper ? 60000 : 10000;
+    if (cachedCaps && Date.now() - cachedCaps.checkedAt < ttl) return cachedCaps;
+    let firstWorking = null;
+    let best = null;
+    for (const bin of candidatePythons(scriptPath)) {
+      const info = probePython(bin);
+      if (!info) continue;
+      if (!firstWorking) firstWorking = info;
+      if (info.fasterWhisper) {
+        best = info;
+        break;
       }
     }
+    const chosen = best || firstWorking || {
+      pythonBin: 'python3',
+      python: false,
+      pythonVersion: null,
+      numpy: false,
+      fasterWhisper: false,
+      cuda: false,
+    };
     cachedCaps = {
       checkedAt: Date.now(),
-      python: hasPython,
-      pythonVersion: hasPython ? (pyCheck.stdout || pyCheck.stderr || '').trim() : null,
-      numpy: hasNumpy,
-      fasterWhisper: hasFasterWhisper,
-      cuda: hasCuda,
+      ...chosen,
       whisperScript: existsSync(scriptPath),
     };
     return cachedCaps;
@@ -792,7 +825,7 @@ export function createAudioVerifyManager({ audioDir, libraryDir, dataDir, script
       if (!caps.python) missing.push('python3');
       if (!caps.fasterWhisper) missing.push('faster-whisper');
       if (!caps.whisperScript) missing.push('scripts/verify_audio.py');
-      throw new Error(`Whisper verification requires ${missing.join(', ')} on the server. Install with: pip install faster-whisper numpy imageio-ffmpeg`);
+      throw new Error(`Whisper verification requires ${missing.join(', ')} on the server (checked ${caps.pythonBin}). Install in .venv or system Python with: pip install faster-whisper numpy imageio-ffmpeg — or set SPURGEON_PYTHON=/path/to/python`);
     }
 
     const allowedModels = new Set(['tiny.en', 'base.en', 'small.en', 'medium.en', 'distil-large-v3', 'large-v3-turbo']);
@@ -849,7 +882,7 @@ export function createAudioVerifyManager({ audioDir, libraryDir, dataDir, script
     };
     log(`Started Whisper (${model} on ${device}) for ${slugs.length} sermon(s)...`);
 
-    const child = spawn('python3', args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(caps.pythonBin || 'python3', args, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
     activeChild = child;
 
     let stdoutBuf = '';
