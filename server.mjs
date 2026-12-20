@@ -11,6 +11,7 @@ import { volumeEpub } from './epub.mjs';
 import { narrationStatus } from './narration-status.mjs';
 import { createWorkerApi } from './worker-api.mjs';
 import { createGapRepairManager } from './gap-repair.mjs';
+import { createBackupManager, createAudioVerifyManager, sendAudioWithRange } from './audio-verify.mjs';
 
 const root = fileURLToPath(new URL('./public/', import.meta.url));
 try { process.loadEnvFile(fileURLToPath(new URL('./.env', import.meta.url))); } catch {}
@@ -40,7 +41,18 @@ db.exec(`PRAGMA journal_mode = WAL;
   CREATE TABLE IF NOT EXISTS volunteer_token (id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, token_hash TEXT UNIQUE NOT NULL, label TEXT NOT NULL, sermons_done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0);`);
 try { db.exec('ALTER TABLE account ADD COLUMN paid_sermons INTEGER NOT NULL DEFAULT 0'); } catch {}
 const workerApi = createWorkerApi({ root, narrationWork, token: process.env.SPURGEON_WORKER_TOKEN || '', db });
-const gapRepair = createGapRepairManager({ audioDir: join(root, 'audio'), libraryDir: join(root, 'library') });
+const backupManager = createBackupManager({ audioDir: join(root, 'audio'), dataDir: data });
+const gapRepair = createGapRepairManager({
+  audioDir: join(root, 'audio'),
+  libraryDir: join(root, 'library'),
+  onBeforeModify: (slug, reason) => backupManager.createBackup(slug, reason || 'gap-repair'),
+});
+const audioVerify = createAudioVerifyManager({
+  audioDir: join(root, 'audio'),
+  libraryDir: join(root, 'library'),
+  dataDir: data,
+  scriptPath: fileURLToPath(new URL('./scripts/verify_audio.py', import.meta.url)),
+});
 const findAccount = db.prepare('SELECT * FROM account WHERE email = ?');
 const findSession = db.prepare('SELECT account.id, account.email FROM session JOIN account ON account.id = session.account WHERE token = ? AND expires > ?');
 const getActivity = db.prepare('SELECT version, changed, value FROM activity WHERE account = ? AND key = ?');
@@ -128,7 +140,7 @@ function sync(account, operations) {
   return listActivity.all(account).map(row => ({ ...row, value: JSON.parse(row.value) }));
 }
 
-async function accountApi(request, response, path) {
+async function accountApi(request, response, path, url = new URL(request.url, 'http://localhost')) {
   const token = sessionToken(request);
   const account = token && findSession.get(token, Date.now());
   const isAdmin = isAdminAccount(account);
@@ -166,11 +178,17 @@ async function accountApi(request, response, path) {
     const completed = Number(nStatus.done || 0);
     const eligible = Number(nStatus.total || 0);
     const patchStatus = await readFile(join(data, 'patch-status.json'), 'utf8').then(t => JSON.parse(t)).catch(() => null);
+    const [verifyStatus, backupsInfo] = await Promise.all([
+      audioVerify.status(),
+      backupManager.listBackups(),
+    ]);
     return json(response, 200, {
       summary: { totalAccounts, totalVolunteers: leaderboard.length, totalVolunteerSermons, totalPaidSermons, totalUnpaidSermons, totalActiveKeys },
       narration: { completed, eligible, remaining: Math.max(0, eligible - completed) },
       gapRepair: gapRepair.status(),
       patchStatus,
+      verify: verifyStatus,
+      backupSummary: { totalCount: backupsInfo.totalCount, totalBytes: backupsInfo.totalBytes },
       activeWorkers: workerApi.activeWorkers(),
       leaderboard,
       keys,
@@ -188,6 +206,69 @@ async function accountApi(request, response, path) {
       gapRepair: gapRepair.status(),
       patchStatus,
     });
+  }
+  if (path === '/api/admin/verify/status' && request.method === 'GET') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const [verifyStatus, patchStatus, backupsInfo] = await Promise.all([
+      audioVerify.status(),
+      readFile(join(data, 'patch-status.json'), 'utf8').then(t => JSON.parse(t)).catch(() => null),
+      backupManager.listBackups(),
+    ]);
+    return json(response, 200, {
+      verify: verifyStatus,
+      gapRepair: gapRepair.status(),
+      patchStatus,
+      backupSummary: { totalCount: backupsInfo.totalCount, totalBytes: backupsInfo.totalBytes },
+    });
+  }
+  if (path === '/api/admin/verify/report' && request.method === 'GET') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const report = await audioVerify.getReport({
+      filter: url.searchParams.get('filter') || 'all',
+      search: url.searchParams.get('search') || '',
+      limit: Number(url.searchParams.get('limit')) || 200,
+      offset: Number(url.searchParams.get('offset')) || 0,
+    });
+    return json(response, 200, report);
+  }
+  if (path === '/api/admin/verify/export' && request.method === 'GET') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const format = url.searchParams.get('format') === 'patch-queue' ? 'patch-queue' : 'report';
+    const report = await audioVerify.getReport({ filter: 'all', limit: 50000, offset: 0 });
+    const payload = format === 'patch-queue' ? report.patchQueue : report;
+    const filename = format === 'patch-queue' ? 'patch-queue.json' : 'verification-report.json';
+    response.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Cache-Control': 'no-store',
+    });
+    return response.end(JSON.stringify(payload, null, 2));
+  }
+  if (path === '/api/admin/backups' && request.method === 'GET') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const slugFilter = url.searchParams.get('slug') || null;
+    return json(response, 200, await backupManager.listBackups(slugFilter));
+  }
+  const adminAudioMatch = /^\/api\/admin\/audio\/([a-z0-9-]+)\.mp3$/.exec(path);
+  if (adminAudioMatch && (request.method === 'GET' || request.method === 'HEAD')) {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    return sendAudioWithRange(request, response, join(root, 'audio', `${adminAudioMatch[1]}.mp3`));
+  }
+  const adminBackupAudioMatch = /^\/api\/admin\/backups\/([a-z0-9-]+)\/([a-zA-Z0-9._-]+)\/audio\.mp3$/.exec(path);
+  if (adminBackupAudioMatch && (request.method === 'GET' || request.method === 'HEAD')) {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    try {
+      const filePath = backupManager.getBackupAudioPath(adminBackupAudioMatch[1], adminBackupAudioMatch[2]);
+      return sendAudioWithRange(request, response, filePath);
+    } catch {
+      return json(response, 400, { error: 'Invalid backup path' });
+    }
   }
   if (path === '/api/volunteer/status' && request.method === 'GET') {
     if (!account) return json(response, 401, { error: 'Sign in to volunteer your machine' });
@@ -265,13 +346,83 @@ async function accountApi(request, response, path) {
     const mode = input?.mode === 'apply' ? 'apply' : 'scan';
     const minGap = Number(input?.minGap) || 2.0;
     const force = Boolean(input?.force);
-    const slug = typeof input?.slug === 'string' && input.slug.trim() ? [input.slug.trim()] : null;
+    const backup = input?.backup !== false;
+    const slugs = Array.isArray(input?.slugs) && input.slugs.length
+      ? input.slugs
+      : (typeof input?.slug === 'string' && input.slug.trim() ? [input.slug.trim()] : null);
     try {
-      const status = await gapRepair.start({ mode, minGap, force, slugs: slug, concurrency: 4 });
+      const status = await gapRepair.start({ mode, minGap, force, slugs, concurrency: 4, backup });
       return json(response, 200, { ok: true, gapRepair: status });
     } catch (error) {
       return json(response, 409, { error: error.message, gapRepair: gapRepair.status() });
     }
+  }
+  if (path === '/api/admin/verify/start') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const input = await body(request);
+    try {
+      const verify = await audioVerify.start(input || {});
+      return json(response, 200, { ok: true, verify });
+    } catch (error) {
+      return json(response, 409, { error: error.message, verify: await audioVerify.status() });
+    }
+  }
+  if (path === '/api/admin/verify/cancel') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    return json(response, 200, { ok: audioVerify.cancel(), verify: await audioVerify.status() });
+  }
+  if (path === '/api/admin/verify/clear') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    return json(response, 200, await audioVerify.clearReport());
+  }
+  if (path === '/api/admin/backups/create') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const input = await body(request);
+    const slug = typeof input?.slug === 'string' ? input.slug.trim() : '';
+    const reason = typeof input?.reason === 'string' ? input.reason.trim() : 'manual';
+    try {
+      const created = await backupManager.createBackup(slug, reason || 'manual');
+      return json(response, 200, { ok: true, backup: created });
+    } catch (error) {
+      return json(response, 400, { error: error.message });
+    }
+  }
+  if (path === '/api/admin/backups/restore') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const input = await body(request);
+    const slug = typeof input?.slug === 'string' ? input.slug.trim() : '';
+    const backupId = typeof input?.backupId === 'string' ? input.backupId.trim() : '';
+    const safetyBackup = input?.safetyBackup !== false;
+    try {
+      const restored = await backupManager.restoreBackup(slug, backupId, { safetyBackup });
+      return json(response, 200, restored);
+    } catch (error) {
+      return json(response, 400, { error: error.message });
+    }
+  }
+  if (path === '/api/admin/backups/delete') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const input = await body(request);
+    const slug = typeof input?.slug === 'string' ? input.slug.trim() : '';
+    const backupId = typeof input?.backupId === 'string' ? input.backupId.trim() : '';
+    try {
+      return json(response, 200, await backupManager.deleteBackup(slug, backupId));
+    } catch (error) {
+      return json(response, 400, { error: error.message });
+    }
+  }
+  if (path === '/api/admin/backups/prune') {
+    if (!account) return json(response, 401, { error: 'Sign in required' });
+    if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
+    const input = await body(request);
+    const keep = input?.keepPerSermon ?? 1;
+    return json(response, 200, await backupManager.pruneBackups(keep));
   }
   if (path === '/api/admin/requeue-sermon') {
     if (!account) return json(response, 401, { error: 'Sign in required' });
@@ -280,10 +431,14 @@ async function accountApi(request, response, path) {
     const rawSlugs = Array.isArray(input?.slugs) ? input.slugs : (typeof input?.slug === 'string' ? [input.slug] : []);
     const slugs = [...new Set(rawSlugs.map(s => String(s).trim()).filter(s => /^[a-z0-9-]+$/.test(s)))];
     if (!slugs.length) return json(response, 400, { error: 'Provide at least one valid sermon slug' });
+    const backup = input?.backup !== false;
     const quarantineDir = join(narrationWork, 'quarantine');
     mkdirSync(quarantineDir, { recursive: true });
     const requeued = [];
     for (const slug of slugs) {
+      if (backup) {
+        await backupManager.createBackup(slug, 'pre-requeue').catch(() => {});
+      }
       let moved = false;
       for (const ext of ['.mp3', '.json']) {
         const src = join(root, 'audio', `${slug}${ext}`);
@@ -311,9 +466,10 @@ async function accountApi(request, response, path) {
       if (/^[a-z0-9-]+$/.test(slug) && anchors.length) items.push({ slug, anchors });
     }
     if (!items.length) return json(response, 400, { error: 'Provide at least one { slug, anchors } entry' });
+    const backup = input?.backup !== false;
     const reqPath = join(data, 'patch-request.json');
     const staged = join(data, 'patch-request.tmp.json');
-    await writeFile(staged, JSON.stringify({ requestedAt: Date.now(), items }, null, 2), 'utf8');
+    await writeFile(staged, JSON.stringify({ requestedAt: Date.now(), backup, items }, null, 2), 'utf8');
     await rename(staged, reqPath);
     const initialStatus = {
       running: true,
@@ -496,7 +652,7 @@ const server = createServer(async (request, response) => {
       response.writeHead(200, { 'Content-Type': 'application/epub+zip', 'Content-Disposition': `attachment; filename="spurgeon-volume-${Number(volume[1])}.epub"`, 'Content-Length': epub.byteLength });
       return response.end(epub);
     }
-    if (path.startsWith('/api/')) return await accountApi(request, response, path);
+    if (path.startsWith('/api/')) return await accountApi(request, response, path, url);
     if (request.method !== 'GET' && request.method !== 'HEAD') return json(response, 405, { error: 'Method unavailable' });
     if (path === '/' || /^\/sermon\/[a-z0-9-]+\/?$/.test(path)) return await staticFile(request, response, '/index.html');
     if (path.startsWith('/library/') && !/^\/library\/(catalog\.json|sermons\/[a-z0-9-]+\.json)$/.test(path)) return json(response, 404, { error: 'Not found' });

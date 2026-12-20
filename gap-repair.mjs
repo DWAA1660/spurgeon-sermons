@@ -253,7 +253,7 @@ export async function processSermonFile({
   slug, audioDir, libraryDir, ffmpeg,
   thresholdDb = -38.0, minGap = 2.0,
   targetGap = 0.55, targetParaGap = 0.70, maxEdgeSilence = 0.15,
-  apply = false, force = false,
+  apply = false, force = false, onBeforeModify = null,
 }) {
   const mp3Path = join(audioDir, `${slug}.mp3`);
   const jsonPath = join(audioDir, `${slug}.json`);
@@ -304,6 +304,9 @@ export async function processSermonFile({
   }
 
   const credit = meta.credit || "AI narration inspired by accounts of Spurgeon's preaching. CC0 1.0 Universal.";
+  if (typeof onBeforeModify === 'function') {
+    await onBeforeModify(slug, 'gap-repair');
+  }
   await encodeMp3(ffmpeg, patched, mp3Path, title, credit);
 
   const newSec = Math.round((patched.length / SAMPLE_RATE) * 1000) / 1000;
@@ -342,7 +345,7 @@ export async function processSermonFile({
   return result;
 }
 
-export function createGapRepairManager({ audioDir, libraryDir }) {
+export function createGapRepairManager({ audioDir, libraryDir, onBeforeModify = null }) {
   let ffmpeg = null;
   let state = {
     running: false,
@@ -388,7 +391,7 @@ export function createGapRepairManager({ audioDir, libraryDir }) {
     return true;
   }
 
-  async function start({ mode = 'scan', minGap = 2.0, force = false, slugs = null, concurrency = 4 } = {}) {
+  async function start({ mode = 'scan', minGap = 2.0, force = false, slugs = null, concurrency = 4, backup = true } = {}) {
     if (state.running) {
       throw new Error('A gap scan or repair job is already running.');
     }
@@ -446,6 +449,7 @@ export function createGapRepairManager({ audioDir, libraryDir }) {
             minGap: safeMinGap,
             apply: cleanMode === 'apply',
             force: Boolean(force),
+            onBeforeModify: backup ? onBeforeModify : null,
           });
           state.processed++;
           if (res.status === 'clean') state.clean++;

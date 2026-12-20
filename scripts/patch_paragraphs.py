@@ -143,6 +143,27 @@ def synthesize_paragraph(narrator_model, prompt, sermon: dict, anchor: str, ffmp
     return padded, pause_after
 
 
+def create_backup(backup_dir: Path, slug: str, mp3_path: Path, json_path: Path, meta: dict, reason: str = "paragraph-patch") -> Path:
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    suffix = f"{int(time.time() * 1000) % 1000:03d}"
+    backup_id = f"{stamp}-{suffix}-{reason}"
+    dest = backup_dir / slug / backup_id
+    dest.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(mp3_path, dest / f"{slug}.mp3")
+    shutil.copy2(json_path, dest / f"{slug}.json")
+    info = {
+        "id": backup_id,
+        "slug": slug,
+        "reason": reason,
+        "createdAt": int(time.time() * 1000),
+        "bytes": mp3_path.stat().st_size,
+        "seconds": float(meta.get("seconds") or 0.0),
+        "audioHash": meta.get("audioHash") or sha256_file(mp3_path),
+    }
+    write_json_atomic(dest / "meta.json", info)
+    return dest
+
+
 def patch_sermon_paragraphs(
     slug: str,
     anchors: list[str],
@@ -151,6 +172,7 @@ def patch_sermon_paragraphs(
     narrator_model,
     prompt,
     ffmpeg: str,
+    backup_dir: Path | None = None,
 ) -> dict:
     mp3_path = audio_dir / f"{slug}.mp3"
     json_path = audio_dir / f"{slug}.json"
@@ -200,6 +222,8 @@ def patch_sermon_paragraphs(
 
     credit = meta.get("credit") or "AI narration inspired by accounts of Spurgeon's preaching. CC0 1.0 Universal."
     title = sermon.get("title") or slug
+    if backup_dir is not None:
+        create_backup(backup_dir, slug, mp3_path, json_path, meta, reason="paragraph-patch")
     encode_mp3(ffmpeg, samples, mp3_path, title=title, credit=credit)
 
     new_sec = round(len(samples) / SAMPLE_RATE, 3)
@@ -233,7 +257,7 @@ def write_json_atomic(path: Path, payload: dict) -> None:
     staged.replace(path)
 
 
-def run_batch(items: list[dict], audio_dir: Path, library_dir: Path, reference: Path, device: str, cpu_threads: int, status_path: Path | None = None):
+def run_batch(items: list[dict], audio_dir: Path, library_dir: Path, reference: Path, device: str, cpu_threads: int, status_path: Path | None = None, backup_dir: Path | None = None):
     if cpu_threads and not device.startswith("cuda"):
         torch.set_num_threads(cpu_threads)
     ffmpeg = get_ffmpeg()
@@ -264,7 +288,7 @@ def run_batch(items: list[dict], audio_dir: Path, library_dir: Path, reference: 
             if status_path:
                 write_json_atomic(status_path, status)
             try:
-                res = patch_sermon_paragraphs(slug, anchors, audio_dir, library_dir, narrator_model, prompt, ffmpeg)
+                res = patch_sermon_paragraphs(slug, anchors, audio_dir, library_dir, narrator_model, prompt, ffmpeg, backup_dir=backup_dir)
                 status["processed"] += 1
                 status["patched"] += 1
                 status["log"].append(f"[{time.strftime('%H:%M:%S')}] Patched {slug}: {', '.join(res['patched'])}")
@@ -301,20 +325,23 @@ def main():
     parser.add_argument("--cpu-threads", type=int, default=8)
     parser.add_argument("--patch", nargs="*", help="One or more slug:anchor pairs, e.g. my-sermon:p59")
     parser.add_argument("--watch", type=Path, help="Data directory to watch for patch-request.json")
+    parser.add_argument("--backup-dir", type=Path, help="Optional directory to store backups before patching (defaults to <watch>/audio-backups in --watch mode)")
     args = parser.parse_args()
 
     if args.watch:
         req_path = args.watch / "patch-request.json"
         status_path = args.watch / "patch-status.json"
-        print(f"Watching {req_path} for server-side paragraph patch requests...", flush=True)
+        backup_dir = args.backup_dir or (args.watch / "audio-backups")
+        print(f"Watching {req_path} for server-side paragraph patch requests (backups -> {backup_dir})...", flush=True)
         while True:
             if req_path.is_file():
                 try:
                     req = json.loads(req_path.read_text(encoding="utf-8"))
                     req_path.unlink(missing_ok=True)
                     items = req.get("items") or []
+                    use_backup = backup_dir if req.get("backup", True) else None
                     if items:
-                        run_batch(items, args.audio_dir, args.library_dir, args.reference, args.device, args.cpu_threads, status_path)
+                        run_batch(items, args.audio_dir, args.library_dir, args.reference, args.device, args.cpu_threads, status_path, backup_dir=use_backup)
                 except Exception as exc:
                     print(f"Watch error: {exc}", file=sys.stderr, flush=True)
             time.sleep(3)
@@ -330,7 +357,7 @@ def main():
         slug, anchor = entry.split(":", 1)
         grouped.setdefault(slug, []).append(anchor)
     items = [{"slug": s, "anchors": a} for s, a in grouped.items()]
-    run_batch(items, args.audio_dir, args.library_dir, args.reference, args.device, args.cpu_threads)
+    run_batch(items, args.audio_dir, args.library_dir, args.reference, args.device, args.cpu_threads, backup_dir=args.backup_dir)
 
 
 if __name__ == "__main__":

@@ -884,6 +884,421 @@ async function renderLeaderboardPage(current = renderId) {
 }
 
 let gapRepairTimer = null;
+let adminVerifyTimer = null;
+const adminVerifyUi = {
+  filter: 'issues',
+  search: '',
+  backupFilter: '',
+  expanded: new Set(),
+  form: {
+    mode: 'fast',
+    slugs: '',
+    minGap: '2.0',
+    thresholdDb: '-38',
+    minWpm: '95',
+    maxWpm: '225',
+    model: 'small.en',
+    device: 'cpu',
+    beamSize: '3',
+    shard: '',
+    skipHashes: false,
+    resume: true,
+    autoBackup: true,
+  },
+  compare: null, // { slug, backupId, source: 'current'|'backup', startSec: 0, label: '' }
+  lastReport: null,
+  lastBackups: { backups: [], totalCount: 0, totalBytes: 0 },
+};
+
+function fmtBytes(n) {
+  const b = Number(n || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function fmtSec(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m >= 60
+    ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${String(r).padStart(2, '0')}`
+    : `${m}:${String(r).padStart(2, '0')}`;
+}
+
+function captureVerifyForm() {
+  const f = adminVerifyUi.form;
+  const g = (sel) => document.querySelector(sel);
+  if (g('#verify-mode-input')) f.mode = g('#verify-mode-input').value;
+  if (g('#verify-slugs-input')) f.slugs = g('#verify-slugs-input').value;
+  if (g('#verify-mingap-input')) f.minGap = g('#verify-mingap-input').value;
+  if (g('#verify-db-input')) f.thresholdDb = g('#verify-db-input').value;
+  if (g('#verify-minwpm-input')) f.minWpm = g('#verify-minwpm-input').value;
+  if (g('#verify-maxwpm-input')) f.maxWpm = g('#verify-maxwpm-input').value;
+  if (g('#verify-model-input')) f.model = g('#verify-model-input').value;
+  if (g('#verify-device-input')) f.device = g('#verify-device-input').value;
+  if (g('#verify-beam-input')) f.beamSize = g('#verify-beam-input').value;
+  if (g('#verify-shard-input')) f.shard = g('#verify-shard-input').value;
+  if (g('#verify-skiphashes-input')) f.skipHashes = g('#verify-skiphashes-input').checked;
+  if (g('#verify-resume-input')) f.resume = g('#verify-resume-input').checked;
+  if (g('#verify-autobackup-input')) f.autoBackup = g('#verify-autobackup-input').checked;
+}
+
+function renderComparePlayer() {
+  const c = adminVerifyUi.compare;
+  if (!c) return '';
+  const slugBackups = (adminVerifyUi.lastBackups?.backups || []).filter(b => b.slug === c.slug);
+  const activeBackupId = c.backupId || slugBackups[0]?.id || '';
+  const cacheBust = Date.now();
+  const srcUrl = c.source === 'backup' && activeBackupId
+    ? url(`/api/admin/backups/${encodeURIComponent(c.slug)}/${encodeURIComponent(activeBackupId)}/audio.mp3?t=${cacheBust}`)
+    : url(`/api/admin/audio/${encodeURIComponent(c.slug)}.mp3?t=${cacheBust}`);
+  const activeLabel = c.source === 'backup' && activeBackupId
+    ? `Backup (${escape(activeBackupId)})`
+    : 'Current (live)';
+  return `<div class="verify-compare" id="verify-compare-player">
+    <div class="verify-compare-head">
+      <div><strong>A/B Audio Test:</strong> <a href="#sermon/${encodeURIComponent(c.slug)}">${escape(c.slug)}</a> <span class="muted">· Playing: ${activeLabel}${c.startSec > 0 ? ` @ ${fmtSec(c.startSec)}` : ''}</span></div>
+      <div class="actions">
+        <button type="button" class="${c.source === 'current' ? 'primary' : 'quiet'}" data-action="admin-compare-switch" data-source="current">Current (live)</button>
+        ${slugBackups.length
+          ? `<button type="button" class="${c.source === 'backup' ? 'primary' : 'quiet'}" data-action="admin-compare-switch" data-source="backup" data-backup-id="${escape(activeBackupId)}">Backup (before)</button>
+             <select id="verify-compare-backup-select" aria-label="Choose backup version">
+               ${slugBackups.map(b => `<option value="${escape(b.id)}" ${b.id === activeBackupId ? 'selected' : ''}>${escape(b.reason)} · ${new Date(b.createdAt).toLocaleString()} (${fmtSec(b.seconds)})</option>`).join('')}
+             </select>
+             <button type="button" class="quiet" data-action="admin-backup-restore" data-id="${escape(c.slug)}" data-backup-id="${escape(activeBackupId)}">Restore this backup</button>`
+          : `<span class="muted" style="font-size:12px">No backup yet</span>`}
+        <button type="button" class="quiet" data-action="admin-compare-close">Close</button>
+      </div>
+    </div>
+    <audio id="verify-compare-audio" controls preload="metadata" src="${srcUrl}" data-start-sec="${c.startSec || 0}"></audio>
+  </div>`;
+}
+
+function wireCompareAudio() {
+  const el = document.querySelector('#verify-compare-audio');
+  if (!el) return;
+  const startSec = Number(el.dataset.startSec || 0);
+  if (startSec > 0) {
+    el.addEventListener('loadedmetadata', () => {
+      try { el.currentTime = Math.min(startSec, Math.max(0, el.duration - 0.5)); } catch {}
+      el.play().catch(() => {});
+    }, { once: true });
+  }
+  const sel = document.querySelector('#verify-compare-backup-select');
+  if (sel) {
+    sel.addEventListener('change', () => {
+      if (!adminVerifyUi.compare) return;
+      adminVerifyUi.compare.backupId = sel.value;
+      adminVerifyUi.compare.source = 'backup';
+      adminVerifyUi.compare.startSec = el.currentTime || 0;
+      const host = document.querySelector('#verify-compare-player');
+      if (host) {
+        host.outerHTML = renderComparePlayer();
+        wireCompareAudio();
+      }
+    });
+  }
+}
+
+function issueSummaryChips(r) {
+  const chips = [];
+  if (r.gapCount > 0) chips.push(`<span class="v-chip v-chip-warn">${r.gapCount} gap${r.gapCount === 1 ? '' : 's'} (max ${r.maxGap}s)</span>`);
+  const wf = r.whisperFindings || [];
+  const repCount = wf.filter(f => (f.categories || []).includes('repetition')).length;
+  const tailCount = wf.filter(f => (f.categories || []).includes('cut_off_tail')).length;
+  const missCount = wf.filter(f => (f.categories || []).includes('missing_phrase') || (f.categories || []).includes('empty_transcript')).length;
+  const critCount = wf.filter(f => (f.categories || []).includes('critical_word_mismatch')).length;
+  if (repCount) chips.push(`<span class="v-chip v-chip-fail">${repCount} repeat${repCount === 1 ? '' : 's'}</span>`);
+  if (tailCount) chips.push(`<span class="v-chip v-chip-fail">${tailCount} cut-off</span>`);
+  if (missCount) chips.push(`<span class="v-chip v-chip-fail">${missCount} missing</span>`);
+  if (critCount) chips.push(`<span class="v-chip v-chip-fail">${critCount} word flip</span>`);
+  if (r.flaggedParagraphs?.length) chips.push(`<span class="v-chip v-chip-warn">${r.flaggedParagraphs.length} DSP para</span>`);
+  for (const it of r.issues || []) {
+    if (['audio_hash_mismatch', 'source_hash_mismatch', 'duration_mismatch', 'corrupt_mp3', 'missing_mp3', 'missing_json', 'missing_paragraph_anchors', 'bad_paragraph_timestamps', 'clipping', 'nearly_silent_audio'].includes(it.type)) {
+      chips.push(`<span class="v-chip v-chip-fail">${escape(it.type.replaceAll('_', ' '))}</span>`);
+    }
+  }
+  if (!chips.length && r.status === 'pass') chips.push(`<span class="v-chip v-chip-pass">${r.tier === 'whisper' ? 'Verified (Whisper)' : 'Clean (DSP)'}</span>`);
+  return chips.join(' ');
+}
+
+function renderVerifyResults(report, backupsInfo, patchRunning) {
+  const items = report?.items || [];
+  const backupsBySlug = new Map();
+  for (const b of backupsInfo?.backups || []) {
+    if (!backupsBySlug.has(b.slug)) backupsBySlug.set(b.slug, []);
+    backupsBySlug.get(b.slug).push(b);
+  }
+  const s = report?.summary || { total: 0, pass: 0, warn: 0, fail: 0, gaps: 0, repetitions: 0, cutoffs: 0, whisperChecked: 0 };
+  const filters = [
+    ['issues', `Issues (${(s.fail || 0) + (s.warn || 0)})`],
+    ['fail', `FAIL (${s.fail || 0})`],
+    ['warn', `WARN (${s.warn || 0})`],
+    ['gaps', `Gaps (${s.gaps || 0})`],
+    ['repetitions', `Repeats (${s.repetitions || 0})`],
+    ['cutoffs', `Cut-offs (${s.cutoffs || 0})`],
+    ['whisper', `Whisper (${s.whisperChecked || 0})`],
+    ['pass', `PASS (${s.pass || 0})`],
+    ['all', `All (${s.total || 0})`],
+  ];
+  const gapSlugs = items.filter(r => r.gapCount > 0).map(r => r.slug);
+  const patchItems = items
+    .map(r => ({ slug: r.slug, anchors: [...new Set([...(r.patchAnchors || []), ...(r.flaggedAnchors || [])])] }))
+    .filter(x => x.anchors.length);
+
+  const rowsHtml = items.length
+    ? items.map(r => {
+        const isOpen = adminVerifyUi.expanded.has(r.slug);
+        const slugBackups = backupsBySlug.get(r.slug) || [];
+        const allAnchors = [...new Set([...(r.patchAnchors || []), ...(r.flaggedAnchors || [])])];
+        const gapIssue = (r.issues || []).find(it => it.type === 'silence_gaps');
+        const detailHtml = isOpen
+          ? `<div class="verify-row-detail">
+              ${gapIssue?.gaps?.length ? `<div class="verify-sub"><strong>Silence gaps (${gapIssue.gaps.length})</strong><div class="verify-mini-list">${gapIssue.gaps.slice(0, 30).map(g => `<div class="verify-mini-row"><span>${fmtSec(g.start)} → ${fmtSec(g.end)} (${g.duration}s)</span><button type="button" class="quiet" data-action="admin-compare-play" data-id="${escape(r.slug)}" data-start="${Math.max(0, g.start - 1.5)}">▶ Play</button></div>`).join('')}</div></div>` : ''}
+              ${r.flaggedParagraphs?.length ? `<div class="verify-sub"><strong>DSP-flagged paragraphs (${r.flaggedParagraphs.length})</strong><div class="verify-mini-list">${r.flaggedParagraphs.map(p => `<div class="verify-mini-row"><span><strong>${escape(p.anchor)}</strong> · ${escape(p.reasons.join(', '))} · ${p.wpm} WPM · ${p.words}w · ${p.activeSeconds}s active / ${p.silentSeconds}s silent</span><button type="button" class="quiet" data-action="admin-compare-play" data-id="${escape(r.slug)}" data-start="${Math.max(0, p.start - 0.5)}">▶ Play</button></div>`).join('')}</div></div>` : ''}
+              ${r.whisperFindings?.length ? `<div class="verify-sub"><strong>Whisper findings (${r.whisperFindings.length})</strong><div class="verify-mini-list">${r.whisperFindings.map(f => `<div class="verify-whisper-card">
+                <div class="verify-mini-row"><span><strong>${escape(f.anchor)}</strong> · <span class="v-chip v-chip-fail">${escape((f.categories || []).join(', '))}</span> · match ${Math.round((f.ratio ?? 1) * 100)}%</span><button type="button" class="quiet" data-action="admin-compare-play" data-id="${escape(r.slug)}" data-start="${Math.max(0, f.start - 0.5)}">▶ Play</button></div>
+                ${f.repetitions?.length ? `<div class="verify-diff-line"><strong>Repeated:</strong> ${f.repetitions.map(rep => `"${escape(rep.phrase)}" ×${rep.count} (expected ${rep.expectedCount})`).join('; ')}</div>` : ''}
+                ${f.criticalFlips?.length ? `<div class="verify-diff-line"><strong>Critical word flip:</strong> ${f.criticalFlips.map(cf => `${escape(cf.words.join('/'))} (exp: "${escape(cf.expected)}" vs heard: "${escape(cf.heard)}")`).join('; ')}</div>` : ''}
+                <div class="verify-diff-grid"><div><small class="muted">Expected</small><p>${escape(f.expected || '')}</p></div><div><small class="muted">Heard (Whisper)</small><p>${escape(f.heard || '(empty)')}</p></div></div>
+              </div>`).join('')}</div></div>` : ''}
+              ${(r.issues || []).filter(it => it.type !== 'silence_gaps' && it.type !== 'flagged_paragraphs_dsp').length
+                ? `<div class="verify-sub"><strong>Integrity / technical issues</strong><pre class="gap-repair-log">${escape(JSON.stringify((r.issues || []).filter(it => it.type !== 'silence_gaps' && it.type !== 'flagged_paragraphs_dsp'), null, 2))}</pre></div>`
+                : ''}
+              ${slugBackups.length ? `<div class="verify-sub"><small class="muted">Backups for this sermon: ${slugBackups.length} (latest: ${escape(slugBackups[0].reason)} · ${new Date(slugBackups[0].createdAt).toLocaleString()})</small></div>` : ''}
+            </div>`
+          : '';
+        return `<div class="verify-row verify-row-${escape(r.status)}">
+          <div class="verify-row-main">
+            <div class="verify-row-info">
+              <span class="v-status v-status-${escape(r.status)}">${escape(r.status.toUpperCase())}</span>
+              <a href="#sermon/${encodeURIComponent(r.slug)}"><strong>${escape(r.slug)}</strong></a>
+              <small class="muted">${fmtSec(r.seconds || 0)}${slugBackups.length ? ` · ${slugBackups.length} backup${slugBackups.length === 1 ? '' : 's'}` : ''}</small>
+              <div class="verify-chips">${issueSummaryChips(r)}</div>
+            </div>
+            <div class="actions verify-row-actions">
+              <button type="button" class="quiet" data-action="admin-verify-toggle" data-id="${escape(r.slug)}">${isOpen ? 'Hide' : 'Details'}</button>
+              <button type="button" class="quiet" data-action="admin-compare-play" data-id="${escape(r.slug)}" data-start="0">A/B Play</button>
+              <button type="button" class="quiet" data-action="admin-verify-one-fast" data-id="${escape(r.slug)}">Re-check</button>
+              <button type="button" class="quiet" data-action="admin-verify-one-whisper" data-id="${escape(r.slug)}">Whisper</button>
+              ${r.gapCount > 0 ? `<button type="button" data-action="admin-gap-fix-one" data-id="${escape(r.slug)}">Fix gaps</button>` : ''}
+              ${allAnchors.length ? `<button type="button" data-action="admin-patch-sermon" data-id="${escape(r.slug)}" data-anchors="${escape(allAnchors.join(','))}" ${patchRunning ? 'disabled' : ''}>Patch (${allAnchors.length})</button>` : ''}
+              <button type="button" class="quiet" data-action="admin-backup-create-one" data-id="${escape(r.slug)}">Backup</button>
+              <button type="button" class="quiet" data-action="admin-requeue-sermon" data-id="${escape(r.slug)}">Re-queue</button>
+            </div>
+          </div>
+          ${detailHtml}
+        </div>`;
+      }).join('')
+    : `<p class="muted" style="margin-top:8px">${s.total ? 'No sermons match this filter.' : 'No verification results yet. Click "Run verification" above to scan.'}</p>`;
+
+  return `<div class="verify-results-wrap" id="verify-results-wrap">
+    <div class="verify-filter-bar">
+      <div class="switches">${filters.map(([key, label]) => `<button type="button" class="quiet" data-action="admin-verify-filter" data-filter="${key}" aria-pressed="${adminVerifyUi.filter === key}">${label}</button>`).join('')}</div>
+      <input id="verify-search-input" type="search" placeholder="Filter by slug…" value="${escape(adminVerifyUi.search)}">
+    </div>
+    ${(gapSlugs.length || patchItems.length) ? `<div class="actions" style="margin:8px 0">
+      ${gapSlugs.length ? `<button type="button" data-action="admin-gap-fix-batch" data-slugs="${escape(gapSlugs.join(','))}">Fix gaps on ${gapSlugs.length} shown</button>` : ''}
+      ${patchItems.length ? `<button type="button" class="primary" data-action="admin-patch-all" data-items="${escape(JSON.stringify(patchItems))}" ${patchRunning ? 'disabled' : ''}>Patch paragraphs on ${patchItems.length} shown</button>` : ''}
+    </div>` : ''}
+    <div class="verify-list">${rowsHtml}</div>
+  </div>`;
+}
+
+function renderVerifySection(verify, backupSummary, patchStatus = null) {
+  adminVerifyUi.patchRunning = Boolean(patchStatus?.running);
+  const f = adminVerifyUi.form;
+  const s = verify?.summary || { total: 0, pass: 0, warn: 0, fail: 0, gaps: 0, repetitions: 0, cutoffs: 0, dspFlaggedParagraphs: 0, whisperChecked: 0 };
+  const caps = verify?.capabilities || {};
+  const pct = verify?.total ? Math.round((verify.processed / verify.total) * 100) : 0;
+  const statusBadge = verify?.running
+    ? `<span class="badge-owed">${escape(verify.mode)}… ${verify.processed} / ${verify.total} (${pct}%)</span>`
+    : (s.fail > 0 ? `<span class="badge-owed">${s.fail} FAIL · ${s.warn} WARN</span>` : s.total > 0 ? `<span class="badge-paid">${s.pass} / ${s.total} PASS</span>` : '<span class="muted">Not run yet</span>');
+
+  const capsHtml = caps.fasterWhisper
+    ? `<span class="v-chip v-chip-pass">Whisper ready (${caps.cuda ? 'CUDA GPU' : 'CPU'})</span>`
+    : `<span class="v-chip v-chip-warn">Whisper not installed on server (Tier 1 DSP ready; install: pip install faster-whisper numpy imageio-ffmpeg)</span>`;
+
+  const progressHtml = (verify?.running || verify?.finishedAt)
+    ? `<div class="gap-repair-progress">
+        <div class="narration-worker-row">
+          <strong>${verify.running ? `Verifying (${escape(verify.mode)}): ${escape(verify.currentSlug || 'starting…')}` : `Last verification finished (${escape(verify.mode || 'fast')})`}</strong>
+          <span>${verify.processed} / ${verify.total} (${pct}%)</span>
+        </div>
+        <progress max="${Math.max(1, verify.total || 1)}" value="${verify.processed || 0}"></progress>
+        ${verify.lastError ? `<small style="color:var(--accent-deep)">Error: ${escape(verify.lastError)}</small>` : ''}
+      </div>`
+    : '';
+
+  const logHtml = verify?.recentLog?.length
+    ? `<details class="gap-repair-details" ${verify.running ? 'open' : ''}><summary>Verification log (${verify.recentLog.length})</summary><pre class="gap-repair-log">${escape(verify.recentLog.join('\n'))}</pre></details>`
+    : '';
+
+  return `<section class="panel" id="admin-verify">
+    <div class="narration-heading"><h2>Full sermon verification suite</h2><div class="actions" style="gap:8px;align-items:center">${capsHtml}${statusBadge}</div></div>
+    <p class="muted">Checks every finished MP3 for <strong>(1) long silence gaps</strong>, <strong>(2) missing/cut-off paragraphs</strong>, <strong>(3) repeated words/loops</strong>, plus hashes, duration, clipping, and timestamps. All fixes automatically create backups first so you can A/B test and restore anytime.</p>
+
+    <div class="admin-stats verify-stats">
+      <div class="admin-stat"><strong>${s.total.toLocaleString()}</strong><span>Checked</span></div>
+      <div class="admin-stat"><strong>${s.pass.toLocaleString()}</strong><span>PASS</span></div>
+      <div class="admin-stat${s.warn ? ' admin-stat-owed' : ''}"><strong>${s.warn.toLocaleString()}</strong><span>WARN</span></div>
+      <div class="admin-stat${s.fail ? ' admin-stat-owed' : ''}"><strong>${s.fail.toLocaleString()}</strong><span>FAIL</span></div>
+      <div class="admin-stat"><strong>${s.gaps.toLocaleString()}</strong><span>With gaps</span></div>
+      <div class="admin-stat"><strong>${s.repetitions.toLocaleString()}</strong><span>Repeats</span></div>
+      <div class="admin-stat"><strong>${s.cutoffs.toLocaleString()}</strong><span>Cut-offs</span></div>
+      <div class="admin-stat"><strong>${(backupSummary?.totalCount || 0).toLocaleString()}</strong><span>Backups (${fmtBytes(backupSummary?.totalBytes || 0)})</span></div>
+    </div>
+
+    <div class="verify-controls">
+      <label class="gap-repair-field"><span>Mode</span>
+        <select id="verify-mode-input" ${verify?.running ? 'disabled' : ''}>
+          <option value="fast" ${f.mode === 'fast' ? 'selected' : ''}>Fast scan (Tier 1: integrity, gaps, WPM)</option>
+          <option value="whisper-targeted" ${f.mode === 'whisper-targeted' ? 'selected' : ''}>Whisper targeted (flagged paragraphs only)</option>
+          <option value="whisper" ${f.mode === 'whisper' ? 'selected' : ''}>Whisper full (Tier 2: repeats, cut-offs, diffs)</option>
+        </select>
+      </label>
+      <label class="gap-repair-field gap-repair-slug"><span>Slug(s) (blank = all, comma-separated)</span><input id="verify-slugs-input" type="text" placeholder="e.g. the-remembrance-of-christ" value="${escape(f.slugs)}" ${verify?.running ? 'disabled' : ''}></label>
+      <label class="gap-repair-field"><span>Min gap (s)</span><input id="verify-mingap-input" type="number" step="0.1" min="1.2" max="10" value="${escape(f.minGap)}" ${verify?.running ? 'disabled' : ''}></label>
+      <label class="gap-repair-field"><span>Silence dB</span><input id="verify-db-input" type="number" step="1" min="-60" max="-15" value="${escape(f.thresholdDb)}" ${verify?.running ? 'disabled' : ''}></label>
+      <label class="gap-repair-field"><span>Min WPM</span><input id="verify-minwpm-input" type="number" step="5" min="40" max="150" value="${escape(f.minWpm)}" ${verify?.running ? 'disabled' : ''}></label>
+      <label class="gap-repair-field"><span>Max WPM</span><input id="verify-maxwpm-input" type="number" step="5" min="160" max="350" value="${escape(f.maxWpm)}" ${verify?.running ? 'disabled' : ''}></label>
+    </div>
+
+    <details class="gap-repair-details">
+      <summary>Whisper &amp; advanced options</summary>
+      <div class="verify-controls" style="margin-top:8px">
+        <label class="gap-repair-field"><span>Whisper model</span>
+          <select id="verify-model-input" ${verify?.running ? 'disabled' : ''}>
+            ${['tiny.en', 'base.en', 'small.en', 'medium.en', 'distil-large-v3', 'large-v3-turbo'].map(m => `<option value="${m}" ${f.model === m ? 'selected' : ''}>${m}</option>`).join('')}
+          </select>
+        </label>
+        <label class="gap-repair-field"><span>Device</span>
+          <select id="verify-device-input" ${verify?.running ? 'disabled' : ''}>
+            <option value="cpu" ${f.device === 'cpu' ? 'selected' : ''}>CPU</option>
+            <option value="cuda" ${f.device === 'cuda' ? 'selected' : ''}>CUDA GPU</option>
+          </select>
+        </label>
+        <label class="gap-repair-field"><span>Beam size</span><input id="verify-beam-input" type="number" min="1" max="8" value="${escape(f.beamSize)}" ${verify?.running ? 'disabled' : ''}></label>
+        <label class="gap-repair-field"><span>Shard (optional)</span><input id="verify-shard-input" type="text" placeholder="e.g. 1/4" value="${escape(f.shard)}" ${verify?.running ? 'disabled' : ''}></label>
+        <div class="filter-checks">
+          <label><input id="verify-skiphashes-input" type="checkbox" ${f.skipHashes ? 'checked' : ''} ${verify?.running ? 'disabled' : ''}> Skip SHA-256</label>
+          <label><input id="verify-resume-input" type="checkbox" ${f.resume ? 'checked' : ''} ${verify?.running ? 'disabled' : ''}> Resume checkpoint</label>
+          <label><input id="verify-autobackup-input" type="checkbox" ${f.autoBackup ? 'checked' : ''}> Auto-backup before fixes</label>
+        </div>
+      </div>
+    </details>
+
+    <div class="actions" style="margin-top:10px">
+      ${verify?.running
+        ? `<button type="button" class="primary" data-action="admin-verify-cancel" ${verify.cancelRequested ? 'disabled' : ''}>${verify.cancelRequested ? 'Cancelling…' : 'Cancel verification'}</button>`
+        : `<button type="button" class="primary" data-action="admin-verify-start">Run verification</button>
+           <button type="button" data-action="admin-verify-recheck-failed" ${(s.fail + s.warn) ? '' : 'disabled'}>Re-verify failed/warn</button>`}
+      <a class="button quiet" href="${escape(url('/api/admin/verify/export?format=report'))}" download="verification-report.json">Export report</a>
+      <a class="button quiet" href="${escape(url('/api/admin/verify/export?format=patch-queue'))}" download="patch-queue.json">Export patch queue</a>
+      <button type="button" class="quiet" data-action="admin-verify-clear" ${s.total && !verify?.running ? '' : 'disabled'}>Clear report</button>
+    </div>
+
+    ${progressHtml}
+    ${logHtml}
+    ${renderComparePlayer()}
+    ${renderVerifyResults(adminVerifyUi.lastReport, adminVerifyUi.lastBackups, Boolean(patchStatus?.running))}
+  </section>`;
+}
+
+function renderBackupsSection(backupsInfo) {
+  const all = backupsInfo?.backups || [];
+  const q = adminVerifyUi.backupFilter.trim().toLowerCase();
+  const list = q ? all.filter(b => b.slug.toLowerCase().includes(q) || b.reason.toLowerCase().includes(q)) : all;
+  return `<section class="panel" id="admin-backups">
+    <div class="narration-heading"><h2>Audio backups &amp; restore (${backupsInfo?.totalCount || 0})</h2><span class="muted">Disk used: <strong>${fmtBytes(backupsInfo?.totalBytes || 0)}</strong></span></div>
+    <p class="muted">Backups are saved automatically before gap repairs, paragraph patches, re-queues, and restores. Use A/B Play to compare any backup against the live file before keeping or restoring.</p>
+    <div class="verify-controls">
+      <label class="gap-repair-field gap-repair-slug"><span>Manual backup slug</span><input id="backup-slug-input" type="text" placeholder="the-remembrance-of-christ"></label>
+      <label class="gap-repair-field"><span>Label</span><input id="backup-reason-input" type="text" value="manual"></label>
+      <button type="button" data-action="admin-backup-create">Create backup</button>
+      <label class="gap-repair-field"><span>Filter backups</span><input id="backup-filter-input" type="search" placeholder="Search slug or reason…" value="${escape(adminVerifyUi.backupFilter)}"></label>
+      <button type="button" class="quiet" data-action="admin-backup-prune" ${all.length ? '' : 'disabled'}>Prune (keep latest 1/sermon)</button>
+    </div>
+    ${list.length
+      ? `<div class="gap-repair-list" style="max-height:280px;margin-top:10px">${list.slice(0, 150).map(b => `<div class="gap-repair-row">
+          <div><a href="#sermon/${encodeURIComponent(b.slug)}"><strong>${escape(b.slug)}</strong></a> <span class="v-chip">${escape(b.reason)}</span> <small class="muted">${new Date(b.createdAt).toLocaleString()} · ${fmtSec(b.seconds)} · ${fmtBytes(b.bytes)}${b.audioHash ? ` · ${escape(b.audioHash.slice(0, 8))}` : ''}</small></div>
+          <div class="actions">
+            <button type="button" class="quiet" data-action="admin-compare-play-backup" data-id="${escape(b.slug)}" data-backup-id="${escape(b.id)}">A/B Play</button>
+            <button type="button" data-action="admin-backup-restore" data-id="${escape(b.slug)}" data-backup-id="${escape(b.id)}">Restore</button>
+            <button type="button" class="quiet" data-action="admin-backup-delete" data-id="${escape(b.slug)}" data-backup-id="${escape(b.id)}">Delete</button>
+          </div>
+        </div>`).join('')}</div>`
+      : `<p class="muted" style="margin-top:8px">No backups saved yet.</p>`}
+  </section>`;
+}
+
+async function refreshAdminVerifyPanel() {
+  if (location.hash !== '#admin') return;
+  captureVerifyForm();
+  const [statusData, reportData, backupsData] = await Promise.all([
+    request('/api/admin/verify/status'),
+    request(`/api/admin/verify/report?filter=${encodeURIComponent(adminVerifyUi.filter)}&search=${encodeURIComponent(adminVerifyUi.search)}&limit=200`),
+    request('/api/admin/backups'),
+  ]);
+  adminVerifyUi.lastReport = reportData;
+  adminVerifyUi.lastBackups = backupsData;
+  const host = document.querySelector('#admin-verify');
+  if (host && location.hash === '#admin') {
+    host.outerHTML = renderVerifySection(statusData.verify, statusData.backupSummary, statusData.patchStatus);
+    wireAdminVerifyInputs();
+    wireCompareAudio();
+  }
+  const bHost = document.querySelector('#admin-backups');
+  if (bHost && location.hash === '#admin') {
+    bHost.outerHTML = renderBackupsSection(backupsData);
+    wireAdminBackupInputs();
+  }
+  scheduleAdminVerifyPoll(Boolean(statusData.verify?.running || statusData.gapRepair?.running || statusData.patchStatus?.running));
+}
+
+function wireAdminVerifyInputs() {
+  const s = document.querySelector('#verify-search-input');
+  if (s) {
+    let t = null;
+    s.addEventListener('input', () => {
+      adminVerifyUi.search = s.value;
+      clearTimeout(t);
+      t = setTimeout(() => refreshAdminVerifyPanel().catch(() => {}), 250);
+    });
+  }
+  const m = document.querySelector('#verify-mode-input');
+  if (m) m.addEventListener('change', () => { adminVerifyUi.form.mode = m.value; });
+}
+
+function wireAdminBackupInputs() {
+  const f = document.querySelector('#backup-filter-input');
+  if (f) {
+    f.addEventListener('input', () => {
+      adminVerifyUi.backupFilter = f.value;
+      const bHost = document.querySelector('#admin-backups');
+      if (bHost) {
+        const pos = f.selectionStart;
+        bHost.outerHTML = renderBackupsSection(adminVerifyUi.lastBackups);
+        wireAdminBackupInputs();
+        const next = document.querySelector('#backup-filter-input');
+        if (next) { next.focus(); try { next.setSelectionRange(pos, pos); } catch {} }
+      }
+    });
+  }
+}
+
+function scheduleAdminVerifyPoll(running) {
+  if (adminVerifyTimer) {
+    clearTimeout(adminVerifyTimer);
+    adminVerifyTimer = null;
+  }
+  if (!running || location.hash !== '#admin') return;
+  adminVerifyTimer = setTimeout(() => {
+    refreshAdminVerifyPanel().catch(() => scheduleAdminVerifyPoll(false));
+  }, 2500);
+}
 
 function renderGapRepairSection(narration, gr, patchStatus = null) {
   const completed = Number(narration?.completed ?? narration?.done ?? 0);
@@ -1039,16 +1454,30 @@ async function renderAdminPage(current = renderId) {
         ? `<div class="volunteer-keys">${data.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong> <small class="muted">(${escape(k.email)})</small><small class="muted">${k.sermonsDone.toLocaleString()} sermons · Created ${dateString(k.createdAt)}${k.lastSeenAt ? ` · Last active ${dateString(k.lastSeenAt)}` : ''}${k.revoked ? ' · Revoked' : ''}</small></div>${k.revoked ? '<small class="muted">Revoked</small>' : `<button type="button" class="quiet" data-action="admin-revoke" data-id="${k.id}">Revoke</button>`}</div>`).join('')}</div>`
         : '<p class="muted">No volunteer machines registered yet.</p>'}</section>`;
 
+    const [reportData, backupsData] = await Promise.all([
+      request(`/api/admin/verify/report?filter=${encodeURIComponent(adminVerifyUi.filter)}&search=${encodeURIComponent(adminVerifyUi.search)}&limit=200`).catch(() => ({ summary: {}, items: [] })),
+      request('/api/admin/backups').catch(() => ({ backups: [], totalCount: 0, totalBytes: 0 })),
+    ]);
+    adminVerifyUi.lastReport = reportData;
+    adminVerifyUi.lastBackups = backupsData;
+    const verifyHtml = renderVerifySection(data.verify, data.backupSummary, data.patchStatus);
+    const backupsHtml = renderBackupsSection(backupsData);
     const gapRepairHtml = renderGapRepairSection(data.narration, data.gapRepair || { running: false, total: 0, processed: 0, clean: 0, needsRepair: 0, repaired: 0, alreadyRepaired: 0, errors: 0, totalGaps: 0, secondsRemoved: 0, topAffected: [], silentParagraphSermons: [], recentLog: [] }, data.patchStatus);
 
     main.innerHTML = `<div class="stack">
       <div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Admin panel</h1></div><div class="actions"><button type="button" data-action="admin-refresh">Refresh</button></div></div>
       ${stats}
+      ${verifyHtml}
+      ${backupsHtml}
       ${gapRepairHtml}
       ${leadersHtml}
       ${activeHtml}
       ${keysHtml}
     </div>`;
+    wireAdminVerifyInputs();
+    wireAdminBackupInputs();
+    wireCompareAudio();
+    scheduleAdminVerifyPoll(Boolean(data.verify?.running || data.gapRepair?.running || data.patchStatus?.running));
     scheduleGapRepairPoll(Boolean(data.gapRepair?.running || data.patchStatus?.running));
 
     main.querySelectorAll('.admin-payout-form').forEach(form => {
@@ -1227,7 +1656,123 @@ document.addEventListener('click', async event => {
       await request('/api/admin/revoke', { id: Number(id) });
       notify('Volunteer key revoked');
       await renderAdminPage(renderId);
+    } else if (action === 'admin-verify-start' || action === 'admin-verify-recheck-failed' || action === 'admin-verify-one-fast' || action === 'admin-verify-one-whisper') {
+      captureVerifyForm();
+      const f = adminVerifyUi.form;
+      const slugList = action === 'admin-verify-one-fast' || action === 'admin-verify-one-whisper'
+        ? [id]
+        : f.slugs.split(',').map(s => s.trim()).filter(Boolean);
+      const mode = action === 'admin-verify-one-fast'
+        ? 'fast'
+        : action === 'admin-verify-one-whisper'
+          ? 'whisper'
+          : f.mode;
+      await request('/api/admin/verify/start', {
+        mode,
+        slugs: slugList.length ? slugList : undefined,
+        onlyFailedFromReport: action === 'admin-verify-recheck-failed',
+        minGap: Number(f.minGap) || 2.0,
+        thresholdDb: Number(f.thresholdDb) || -38,
+        minWpm: Number(f.minWpm) || 95,
+        maxWpm: Number(f.maxWpm) || 225,
+        model: f.model,
+        device: f.device,
+        beamSize: Number(f.beamSize) || 3,
+        shard: f.shard || undefined,
+        skipHashes: f.skipHashes,
+        resume: f.resume,
+      });
+      notify(`Started ${mode} verification${slugList.length === 1 ? ` for ${slugList[0]}` : ''}`);
+      await refreshAdminVerifyPanel();
+    } else if (action === 'admin-verify-cancel') {
+      await request('/api/admin/verify/cancel', {});
+      notify('Cancelling verification…');
+      await refreshAdminVerifyPanel();
+    } else if (action === 'admin-verify-clear') {
+      if (!window.confirm('Clear the saved verification report? Backups will NOT be deleted.')) return;
+      await request('/api/admin/verify/clear', {});
+      adminVerifyUi.expanded.clear();
+      notify('Cleared verification report');
+      await refreshAdminVerifyPanel();
+    } else if (action === 'admin-verify-filter') {
+      adminVerifyUi.filter = button.dataset.filter || 'all';
+      await refreshAdminVerifyPanel();
+    } else if (action === 'admin-verify-toggle') {
+      if (adminVerifyUi.expanded.has(id)) adminVerifyUi.expanded.delete(id);
+      else adminVerifyUi.expanded.add(id);
+      const wrap = document.querySelector('#verify-results-wrap');
+      if (wrap) {
+        wrap.outerHTML = renderVerifyResults(adminVerifyUi.lastReport, adminVerifyUi.lastBackups, Boolean(adminVerifyUi.patchRunning));
+        wireAdminVerifyInputs();
+      }
+    } else if (action === 'admin-compare-play' || action === 'admin-compare-play-backup') {
+      const slugBackups = (adminVerifyUi.lastBackups?.backups || []).filter(b => b.slug === id);
+      const chosenBackup = action === 'admin-compare-play-backup' ? button.dataset.backupId : (slugBackups[0]?.id || '');
+      adminVerifyUi.compare = {
+        slug: id,
+        backupId: chosenBackup,
+        source: action === 'admin-compare-play-backup' ? 'backup' : 'current',
+        startSec: Number(button.dataset.start || 0),
+      };
+      const host = document.querySelector('#verify-compare-player');
+      if (host) {
+        host.outerHTML = renderComparePlayer();
+      } else {
+        const resWrap = document.querySelector('#verify-results-wrap');
+        if (resWrap) resWrap.insertAdjacentHTML('beforebegin', renderComparePlayer());
+      }
+      wireCompareAudio();
+      document.querySelector('#verify-compare-player')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } else if (action === 'admin-compare-switch') {
+      if (!adminVerifyUi.compare) return;
+      const curTime = document.querySelector('#verify-compare-audio')?.currentTime || 0;
+      adminVerifyUi.compare.source = button.dataset.source || 'current';
+      if (button.dataset.backupId) adminVerifyUi.compare.backupId = button.dataset.backupId;
+      adminVerifyUi.compare.startSec = curTime;
+      const host = document.querySelector('#verify-compare-player');
+      if (host) {
+        host.outerHTML = renderComparePlayer();
+        wireCompareAudio();
+      }
+    } else if (action === 'admin-compare-close') {
+      adminVerifyUi.compare = null;
+      document.querySelector('#verify-compare-player')?.remove();
+    } else if (action === 'admin-gap-fix-one' || action === 'admin-gap-fix-batch') {
+      captureVerifyForm();
+      const slugs = action === 'admin-gap-fix-batch' ? (button.dataset.slugs || '').split(',').filter(Boolean) : [id];
+      const minGap = Number(adminVerifyUi.form.minGap) || 2.0;
+      const backup = adminVerifyUi.form.autoBackup !== false;
+      if (!slugs.length) return;
+      await request('/api/admin/gap-repair', { action: 'start', mode: 'apply', minGap, slugs, force: true, backup });
+      notify(`Fixing gaps on ${slugs.length} sermon(s)${backup ? ' (auto-backup enabled)' : ''}`);
+      scheduleGapRepairPoll(true);
+      await refreshAdminVerifyPanel();
+    } else if (action === 'admin-backup-create' || action === 'admin-backup-create-one') {
+      const slug = action === 'admin-backup-create-one' ? id : (document.querySelector('#backup-slug-input')?.value || '').trim();
+      const reason = action === 'admin-backup-create-one' ? 'manual' : ((document.querySelector('#backup-reason-input')?.value || '').trim() || 'manual');
+      if (!slug) { notify('Enter a sermon slug to back up'); return; }
+      await request('/api/admin/backups/create', { slug, reason });
+      notify(`Backed up ${slug} (${reason})`);
+      await refreshAdminVerifyPanel();
+    } else if (action === 'admin-backup-restore') {
+      const backupId = button.dataset.backupId;
+      if (!backupId || !window.confirm(`Restore ${id} from backup ${backupId}? Current audio will be saved as a pre-restore backup first.`)) return;
+      await request('/api/admin/backups/restore', { slug: id, backupId, safetyBackup: true });
+      notify(`Restored ${id} from ${backupId}. Click "Re-check" or "A/B Play" to verify.`);
+      await refreshAdminVerifyPanel();
+    } else if (action === 'admin-backup-delete') {
+      const backupId = button.dataset.backupId;
+      if (!backupId || !window.confirm(`Permanently delete backup ${backupId} for ${id}?`)) return;
+      await request('/api/admin/backups/delete', { slug: id, backupId });
+      notify(`Deleted backup ${backupId}`);
+      await refreshAdminVerifyPanel();
+    } else if (action === 'admin-backup-prune') {
+      if (!window.confirm('Delete older backups and keep only the latest 1 backup per sermon?')) return;
+      const res = await request('/api/admin/backups/prune', { keepPerSermon: 1 });
+      notify(`Pruned ${res.deleted} old backup(s), freed ${fmtBytes(res.bytesFreed)}`);
+      await refreshAdminVerifyPanel();
     } else if (action === 'admin-gap-scan' || action === 'admin-gap-apply') {
+      captureVerifyForm();
       const mode = action === 'admin-gap-apply' ? 'apply' : 'scan';
       const minGap = Number(document.querySelector('#gap-min-input')?.value) || 2.0;
       const slug = (document.querySelector('#gap-slug-input')?.value || '').trim();
@@ -1236,8 +1781,8 @@ document.addEventListener('click', async event => {
         const ok = window.confirm(`Narration is not finished yet (${remaining.toLocaleString()} sermons remaining). Run full-library gap repair anyway?`);
         if (!ok) return;
       }
-      const res = await request('/api/admin/gap-repair', { action: 'start', mode, minGap, slug: slug || undefined });
-      notify(mode === 'apply' ? 'Gap repair started' : 'Gap scan started');
+      const res = await request('/api/admin/gap-repair', { action: 'start', mode, minGap, slug: slug || undefined, backup: adminVerifyUi.form.autoBackup !== false });
+      notify(mode === 'apply' ? 'Gap repair started (auto-backup enabled)' : 'Gap scan started');
       const host = document.querySelector('#admin-gap-repair');
       if (host) {
         const statusData = await request('/api/admin/gap-repair');
@@ -1253,7 +1798,7 @@ document.addEventListener('click', async event => {
         ? JSON.parse(button.dataset.items || '[]')
         : [{ slug: id, anchors: (button.dataset.anchors || '').split(',').filter(Boolean) }];
       if (!items.length) return;
-      const res = await request('/api/admin/patch-paragraphs', { items });
+      const res = await request('/api/admin/patch-paragraphs', { items, backup: adminVerifyUi.form.autoBackup !== false });
       notify(`Queued ${items.length} sermon(s) for server-side paragraph patching`);
       const host = document.querySelector('#admin-gap-repair');
       if (host) {
@@ -1263,7 +1808,7 @@ document.addEventListener('click', async event => {
       }
     } else if (action === 'admin-requeue-sermon') {
       if (!window.confirm(`Move ${id} out of the library so active workers re-render it cleanly?`)) return;
-      const res = await request('/api/admin/requeue-sermon', { slug: id });
+      const res = await request('/api/admin/requeue-sermon', { slug: id, backup: adminVerifyUi.form.autoBackup !== false });
       notify(res.requeued?.length ? `Re-queued ${id} for re-render` : `${id} was already removed`);
       button.disabled = true;
       button.textContent = 'Re-queued';
@@ -1271,7 +1816,7 @@ document.addEventListener('click', async event => {
       const slugs = (button.dataset.slugs || '').split(',').filter(Boolean);
       if (!slugs.length) return;
       if (!window.confirm(`Move ${slugs.length} flagged sermon(s) out of the library so active workers re-render them cleanly?`)) return;
-      const res = await request('/api/admin/requeue-sermon', { slugs });
+      const res = await request('/api/admin/requeue-sermon', { slugs, backup: adminVerifyUi.form.autoBackup !== false });
       notify(`Re-queued ${(res.requeued || []).length} sermon(s) for re-render`);
       await renderAdminPage(renderId);
     }
