@@ -832,6 +832,8 @@ def select_slugs(args, audio_dir: Path) -> list[str]:
     if args.from_report:
         prev = json.loads(args.from_report.read_text(encoding="utf-8"))
         entries = prev["results"] if isinstance(prev, dict) and "results" in prev else prev
+        if args.only_flagged_paragraphs:
+            return sorted({e["slug"] for e in entries if e.get("flaggedAnchors")})
         return sorted({
             e["slug"] for e in entries
             if e.get("status") in {"warn", "fail"} or e.get("flaggedAnchors")
@@ -987,13 +989,16 @@ def main():
                 ):
                     res = t1
                 else:
-                    only_anchors = prev_flagged_map.get(slug) if args.only_flagged_paragraphs else None
-                    res = whisper_verify_sermon(
-                        slug, args.audio_dir, args.library_dir, ffmpeg, whisper_model,
-                        tier1_result=t1,
-                        only_anchors=only_anchors,
-                        beam_size=args.beam_size,
-                    )
+                    only_anchors = prev_flagged_map.get(slug, set()) if args.only_flagged_paragraphs else None
+                    if only_anchors is not None and not only_anchors:
+                        res = t1
+                    else:
+                        res = whisper_verify_sermon(
+                            slug, args.audio_dir, args.library_dir, ffmpeg, whisper_model,
+                            tier1_result=t1,
+                            only_anchors=only_anchors,
+                            beam_size=args.beam_size,
+                        )
                 results.append(res)
                 if state_fh:
                     state_fh.write(json.dumps(res) + "\n")

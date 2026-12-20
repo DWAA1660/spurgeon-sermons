@@ -683,7 +683,7 @@ export function createAudioVerifyManager({ audioDir, libraryDir, dataDir, script
 
     const total = list.length;
     const safeOffset = Math.max(0, Number(offset) || 0);
-    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 200));
+    const safeLimit = Math.max(1, Math.min(50000, Number(limit) || 200));
     return {
       generatedAt: lastMeta.generatedAt,
       summary: summarizeResults(resultsMap),
