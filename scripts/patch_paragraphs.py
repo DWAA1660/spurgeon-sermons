@@ -316,17 +316,153 @@ def run_batch(items: list[dict], audio_dir: Path, library_dir: Path, reference: 
             write_json_atomic(status_path, status)
 
 
+def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_threads: int, poll_seconds: int, worker_name: str, backend: str = "auto"):
+    """Continuously poll a Spurgeon server for queued paragraph patches, fix on GPU/CPU, and upload."""
+    if cpu_threads and not device.startswith("cuda"):
+        torch.set_num_threads(cpu_threads)
+    ffmpeg = get_ffmpeg()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    audio_dir = work_dir / "audio"
+    library_dir = work_dir / "library"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    (library_dir / "sermons").mkdir(parents=True, exist_ok=True)
+    reference_path = work_dir / "narrator-reference.wav"
+
+    hub = narrate.RemoteHub(server, token, worker_name)
+    hub.ensure_reference(reference_path)
+
+    print(f"Loading Qwen3-TTS model on {device} (backend={backend})...", flush=True)
+    narrator_model = narrate.model(narrate.BASE, device, backend=backend)
+    prompt = narrator_model.create_voice_clone_prompt(ref_audio=str(reference_path), ref_text=narrate.REFERENCE)
+    print(f"Remote patcher ready ({worker_name}) — polling {server} every {poll_seconds}s...", flush=True)
+
+    patched_count = 0
+    error_count = 0
+    idle_announced = False
+
+    while True:
+        try:
+            body = json.dumps({"worker": worker_name}).encode("utf-8")
+            _, _, payload = hub._request(
+                "POST",
+                "/api/worker/patch/claim",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                timeout=30,
+                retries=2,
+            )
+            resp = json.loads(payload.decode("utf-8"))
+        except Exception as exc:
+            print(f"[{time.strftime('%H:%M:%S')}] Poll error: {exc} — retrying in {poll_seconds}s", file=sys.stderr, flush=True)
+            time.sleep(poll_seconds)
+            continue
+
+        job = resp.get("job")
+        if not job:
+            if not idle_announced:
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] Queue empty (done: {patched_count} patched, {error_count} errors). Waiting for new sermons to patch...",
+                    flush=True,
+                )
+                idle_announced = True
+            time.sleep(poll_seconds)
+            continue
+
+        idle_announced = False
+        slug = job["slug"]
+        anchors = job["anchors"]
+        remaining = resp.get("remaining", 0)
+        t0 = time.time()
+        print(f"[{time.strftime('%H:%M:%S')}] Patching {slug} ({', '.join(anchors)}) — {remaining} in queue", flush=True)
+        mp3_path = audio_dir / f"{slug}.mp3"
+        json_path = audio_dir / f"{slug}.json"
+        sermon_path = library_dir / "sermons" / f"{slug}.json"
+        try:
+            hub.download_file(f"/audio/{slug}.mp3", mp3_path)
+            hub.download_file(f"/audio/{slug}.json", json_path)
+            hub.ensure_sermon(library_dir, slug)
+
+            res = patch_sermon_paragraphs(slug, anchors, audio_dir, library_dir, narrator_model, prompt, ffmpeg, backup_dir=None)
+            updated_meta = json.loads(json_path.read_text(encoding="utf-8"))
+            audio_sha = updated_meta["audioHash"]
+            hub._request(
+                "PUT",
+                f"/api/worker/patch/audio/{slug}.mp3",
+                data=mp3_path.read_bytes(),
+                headers={"Content-Type": "audio/mpeg", "X-Audio-Sha256": audio_sha},
+                timeout=300,
+                retries=3,
+            )
+            hub._request(
+                "PUT",
+                f"/api/worker/patch/audio/{slug}.json",
+                data=json.dumps(updated_meta, indent=2).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                timeout=60,
+                retries=3,
+            )
+            patched_count += 1
+            print(
+                f"[{time.strftime('%H:%M:%S')}] Uploaded patched {slug}: {', '.join(res['patched'])} ({time.time() - t0:.1f}s, total patched={patched_count})",
+                flush=True,
+            )
+        except Exception as exc:
+            error_count += 1
+            print(f"[{time.strftime('%H:%M:%S')}] ERROR {slug}: {exc}", file=sys.stderr, flush=True)
+            try:
+                fail_body = json.dumps({"slug": slug, "error": str(exc)[:300]}).encode("utf-8")
+                hub._request(
+                    "POST",
+                    "/api/worker/patch/fail",
+                    data=fail_body,
+                    headers={"Content-Type": "application/json"},
+                    timeout=30,
+                    retries=2,
+                )
+            except Exception:
+                pass
+        finally:
+            mp3_path.unlink(missing_ok=True)
+            json_path.unlink(missing_ok=True)
+            sermon_path.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--audio-dir", type=Path, required=True)
-    parser.add_argument("--library-dir", type=Path, required=True)
-    parser.add_argument("--reference", type=Path, required=True)
+    parser.add_argument("--audio-dir", type=Path)
+    parser.add_argument("--library-dir", type=Path)
+    parser.add_argument("--reference", type=Path)
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--cpu-threads", type=int, default=8)
+    parser.add_argument("--backend", choices=("auto", "faster", "standard"), default="auto")
     parser.add_argument("--patch", nargs="*", help="One or more slug:anchor pairs, e.g. my-sermon:p59")
     parser.add_argument("--watch", type=Path, help="Data directory to watch for patch-request.json")
     parser.add_argument("--backup-dir", type=Path, help="Optional directory to store backups before patching (defaults to <watch>/audio-backups in --watch mode)")
+    parser.add_argument("--server", help="Remote Spurgeon server URL to continuously poll for queued paragraph patches")
+    parser.add_argument("--token", help="Admin or admin-account Bearer token (or set SPURGEON_WORKER_TOKEN)")
+    parser.add_argument("--work-dir", type=Path, default=Path("/content/patch-work"), help="Temporary working directory for --server mode")
+    parser.add_argument("--poll-seconds", type=int, default=15, help="Seconds between polls when the remote patch queue is empty")
+    parser.add_argument("--worker-name", default=os.environ.get("SPURGEON_WORKER_NAME") or "colab-patcher", help="Worker label reported when claiming patch jobs")
     args = parser.parse_args()
+
+    if args.server:
+        token = (args.token or os.environ.get("SPURGEON_WORKER_TOKEN") or "").strip()
+        if not token:
+            parser.error("--server requires --token or SPURGEON_WORKER_TOKEN")
+        run_remote_poll(
+            server=args.server.rstrip("/"),
+            token=token,
+            work_dir=args.work_dir,
+            device=args.device,
+            cpu_threads=args.cpu_threads,
+            poll_seconds=max(3, args.poll_seconds),
+            worker_name=args.worker_name,
+            backend=args.backend,
+        )
+        return
+
+    if not args.audio_dir or not args.library_dir or not args.reference:
+        parser.error("--audio-dir, --library-dir, and --reference are required unless using --server")
 
     if args.watch:
         req_path = args.watch / "patch-request.json"
@@ -348,7 +484,7 @@ def main():
         return
 
     if not args.patch:
-        parser.error("Provide --patch slug:anchor ... or --watch <data-dir>")
+        parser.error("Provide --patch slug:anchor ..., --watch <data-dir>, or --server <url>")
 
     grouped: dict[str, list[str]] = {}
     for entry in args.patch:

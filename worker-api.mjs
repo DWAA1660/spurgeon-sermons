@@ -47,12 +47,54 @@ async function readJsonBody(request, limit) {
   }
 }
 
-export function createWorkerApi({ root, narrationWork, token, db = null }) {
+export function createWorkerApi({ root, narrationWork, token, db = null, dataDir = null, backupManager = null, isAdminEmail = null }) {
   const expectedDigest = token ? digest(token) : null;
   const heartbeats = new Map();
+  const patchLeases = new Map(); // slug -> { worker, expiresAt }
+  const PATCH_LEASE_MS = 15 * 60 * 1000;
   const findVolunteer = db?.prepare('SELECT volunteer_token.id, volunteer_token.account, volunteer_token.label, volunteer_token.sermons_done, account.email FROM volunteer_token JOIN account ON account.id = volunteer_token.account WHERE volunteer_token.token_hash = ? AND volunteer_token.revoked = 0');
   const touchVolunteer = db?.prepare('UPDATE volunteer_token SET last_seen_at = ? WHERE id = ?');
   const creditVolunteer = db?.prepare('UPDATE volunteer_token SET sermons_done = sermons_done + 1, last_seen_at = ? WHERE id = ?');
+
+  function isPatchAuthorized(auth) {
+    if (!auth) return false;
+    if (auth.kind === 'admin') return true;
+    return Boolean(auth.email && typeof isAdminEmail === 'function' && isAdminEmail(auth.email));
+  }
+
+  async function readPatchQueue() {
+    if (!dataDir) return { items: [], total: 0 };
+    try {
+      const raw = JSON.parse(await readFile(join(dataDir, 'patch-request.json'), 'utf8'));
+      const items = Array.isArray(raw?.items) ? raw.items : [];
+      return { ...raw, items };
+    } catch {
+      return { items: [] };
+    }
+  }
+
+  async function writePatchQueue(payload) {
+    if (!dataDir) return;
+    const reqPath = join(dataDir, 'patch-request.json');
+    const staged = join(dataDir, 'patch-request.tmp.json');
+    await writeFile(staged, JSON.stringify(payload, null, 2), 'utf8');
+    await rename(staged, reqPath);
+  }
+
+  async function updatePatchStatus(mutator) {
+    if (!dataDir) return null;
+    const statusPath = join(dataDir, 'patch-status.json');
+    let cur = { running: false, startedAt: Date.now(), finishedAt: null, total: 0, processed: 0, patched: 0, errors: 0, current: null, log: [] };
+    try {
+      cur = { ...cur, ...JSON.parse(await readFile(statusPath, 'utf8')) };
+    } catch {}
+    mutator(cur);
+    if (Array.isArray(cur.log) && cur.log.length > 60) cur.log = cur.log.slice(-60);
+    const staged = join(dataDir, 'patch-status.tmp.json');
+    await writeFile(staged, JSON.stringify(cur, null, 2), 'utf8');
+    await rename(staged, statusPath);
+    return cur;
+  }
 
   function authenticate(request) {
     const header = request.headers.authorization || '';
@@ -244,6 +286,140 @@ export function createWorkerApi({ root, narrationWork, token, db = null }) {
         if (entry.slug === slug) heartbeats.delete(worker);
       }
       return json(response, 200, { ok: true, slug });
+    }
+
+    if (path === '/api/worker/patch/claim' && request.method === 'POST') {
+      if (!isPatchAuthorized(auth)) return json(response, 403, { error: 'Admin or admin-account token required for patching' });
+      const input = await readJsonBody(request, 8192).catch(() => ({}));
+      const workerName = typeof input?.worker === 'string' && input.worker.trim() ? input.worker.trim().slice(0, 64) : (auth.label || 'colab-patcher');
+      const now = Date.now();
+      for (const [k, lease] of patchLeases) {
+        if (lease.expiresAt <= now) patchLeases.delete(k);
+      }
+      const q = await readPatchQueue();
+      const pending = q.items.filter(it => it?.slug && Array.isArray(it.anchors) && it.anchors.length);
+      const next = pending.find(it => !patchLeases.has(it.slug));
+      if (!next) {
+        return json(response, 200, { job: null, remaining: pending.length, leased: patchLeases.size });
+      }
+      patchLeases.set(next.slug, { worker: workerName, expiresAt: now + PATCH_LEASE_MS });
+      await updatePatchStatus(st => {
+        st.running = true;
+        st.finishedAt = null;
+        if (!st.total || st.total < pending.length) st.total = pending.length;
+        st.current = `${next.slug} (${next.anchors.join(', ')}) via ${workerName}`;
+        st.log.push(`[${new Date().toISOString().slice(11, 19)}] Claimed ${next.slug} (${next.anchors.join(', ')}) by ${workerName}`);
+      });
+      return json(response, 200, {
+        job: { slug: next.slug, anchors: next.anchors, backup: q.backup !== false },
+        remaining: pending.length,
+      });
+    }
+
+    if (path === '/api/worker/patch/fail' && request.method === 'POST') {
+      if (!isPatchAuthorized(auth)) return json(response, 403, { error: 'Admin or admin-account token required for patching' });
+      const input = await readJsonBody(request, 16384);
+      const slug = typeof input?.slug === 'string' ? input.slug.trim() : '';
+      const errMsg = typeof input?.error === 'string' ? input.error.slice(0, 300) : 'Unknown patch error';
+      if (!slugPattern.test(slug)) return json(response, 400, { error: 'Invalid slug' });
+      patchLeases.delete(slug);
+      const q = await readPatchQueue();
+      const remainingItems = q.items.filter(it => it?.slug !== slug);
+      await writePatchQueue({ ...q, items: remainingItems });
+      await updatePatchStatus(st => {
+        st.processed = (st.processed || 0) + 1;
+        st.errors = (st.errors || 0) + 1;
+        st.log.push(`[${new Date().toISOString().slice(11, 19)}] ERROR ${slug}: ${errMsg}`);
+        if (!remainingItems.length && !patchLeases.size) {
+          st.running = false;
+          st.current = null;
+          st.finishedAt = Date.now();
+        }
+      });
+      return json(response, 200, { ok: true, slug });
+    }
+
+    const patchAudioMatch = /^\/api\/worker\/patch\/audio\/([a-z0-9-]+)\.(mp3|json)$/.exec(path);
+    if (patchAudioMatch && request.method === 'PUT') {
+      if (!isPatchAuthorized(auth)) return json(response, 403, { error: 'Admin or admin-account token required for patching' });
+      const [, slug, ext] = patchAudioMatch;
+      const audioDir = join(root, 'audio');
+      await mkdir(audioDir, { recursive: true });
+
+      if (ext === 'mp3') {
+        const expected = String(request.headers['x-audio-sha256'] || '').trim().toLowerCase();
+        if (!sha256Pattern.test(expected)) {
+          return json(response, 400, { error: 'Missing or invalid X-Audio-Sha256 header' });
+        }
+        const tempPath = join(audioDir, `${slug}.mp3.patch-${randomBytes(6).toString('hex')}.tmp`);
+        const hasher = createHash('sha256');
+        let bytes = 0;
+        const output = createWriteStream(tempPath);
+        try {
+          for await (const chunk of request) {
+            bytes += chunk.length;
+            if (bytes > MAX_AUDIO_BYTES) throw Object.assign(new Error('Audio file exceeds limit'), { status: 413 });
+            hasher.update(chunk);
+            if (!output.write(chunk)) {
+              await new Promise((resolveDrain, rejectDrain) => {
+                const onDrain = () => { output.off('error', onError); resolveDrain(); };
+                const onError = (err) => { output.off('drain', onDrain); rejectDrain(err); };
+                output.once('drain', onDrain);
+                output.once('error', onError);
+              });
+            }
+          }
+          await new Promise((resolveEnd, rejectEnd) => output.end(error => error ? rejectEnd(error) : resolveEnd()));
+          const actual = hasher.digest('hex');
+          if (actual !== expected) throw Object.assign(new Error('Audio SHA-256 mismatch'), { status: 400 });
+          const q = await readPatchQueue();
+          if (q.backup !== false && backupManager) {
+            await backupManager.createBackup(slug, 'paragraph-patch').catch(() => {});
+          }
+          await rename(tempPath, join(audioDir, `${slug}.mp3`));
+          return json(response, 200, { ok: true, slug, bytes, sha256: actual });
+        } catch (error) {
+          output.destroy();
+          await unlink(tempPath).catch(() => {});
+          throw error;
+        }
+      }
+
+      const record = await readJsonBody(request, MAX_JSON_BYTES);
+      if (!record || record.id !== slug || record.excerpt || !sha256Pattern.test(String(record.audioHash || '')) || !sha256Pattern.test(String(record.sourceHash || ''))) {
+        return json(response, 400, { error: 'Invalid patched sermon manifest' });
+      }
+      const mp3Path = join(audioDir, `${slug}.mp3`);
+      const sermonPath = join(root, 'library', 'sermons', `${slug}.json`);
+      const [mp3Info, sermonInfo] = await Promise.all([stat(mp3Path).catch(() => null), stat(sermonPath).catch(() => null)]);
+      if (!mp3Info?.isFile()) return json(response, 409, { error: 'Upload patched MP3 before manifest' });
+      if (!sermonInfo?.isFile()) return json(response, 404, { error: 'Sermon text not found on server' });
+      const [actualAudioHash, actualSourceHash] = await Promise.all([fileSha256(mp3Path), fileSha256(sermonPath)]);
+      if (actualAudioHash !== record.audioHash.toLowerCase()) {
+        return json(response, 400, { error: 'Manifest audioHash does not match uploaded MP3' });
+      }
+      if (actualSourceHash !== record.sourceHash.toLowerCase()) {
+        return json(response, 400, { error: 'Manifest sourceHash does not match server sermon text' });
+      }
+      const tempMeta = join(audioDir, `${slug}.json.patch-${randomBytes(6).toString('hex')}.tmp`);
+      await writeFile(tempMeta, JSON.stringify(record, null, 2), 'utf8');
+      await rename(tempMeta, join(audioDir, `${slug}.json`));
+      patchLeases.delete(slug);
+      const q = await readPatchQueue();
+      const remainingItems = q.items.filter(it => it?.slug !== slug);
+      await writePatchQueue({ ...q, items: remainingItems });
+      await updatePatchStatus(st => {
+        st.processed = (st.processed || 0) + 1;
+        st.patched = (st.patched || 0) + 1;
+        const patchedAnchors = Array.isArray(record.paragraphsPatched) ? record.paragraphsPatched.join(', ') : '';
+        st.log.push(`[${new Date().toISOString().slice(11, 19)}] Patched ${slug}${patchedAnchors ? ` (${patchedAnchors})` : ''}`);
+        if (!remainingItems.length && !patchLeases.size) {
+          st.running = false;
+          st.current = null;
+          st.finishedAt = Date.now();
+        }
+      });
+      return json(response, 200, { ok: true, slug, remaining: remainingItems.length });
     }
 
     return json(response, 404, { error: 'Not found' });

@@ -40,8 +40,16 @@ db.exec(`PRAGMA journal_mode = WAL;
   CREATE TABLE IF NOT EXISTS applied (account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, version TEXT NOT NULL, PRIMARY KEY(account,version));
   CREATE TABLE IF NOT EXISTS volunteer_token (id INTEGER PRIMARY KEY, account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE, token_hash TEXT UNIQUE NOT NULL, label TEXT NOT NULL, sermons_done INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_seen_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0);`);
 try { db.exec('ALTER TABLE account ADD COLUMN paid_sermons INTEGER NOT NULL DEFAULT 0'); } catch {}
-const workerApi = createWorkerApi({ root, narrationWork, token: process.env.SPURGEON_WORKER_TOKEN || '', db });
 const backupManager = createBackupManager({ audioDir: join(root, 'audio'), dataDir: data });
+const workerApi = createWorkerApi({
+  root,
+  narrationWork,
+  token: process.env.SPURGEON_WORKER_TOKEN || '',
+  db,
+  dataDir: data,
+  backupManager,
+  isAdminEmail: (email) => adminEmails.has(String(email || '').toLowerCase()),
+});
 const gapRepair = createGapRepairManager({
   audioDir: join(root, 'audio'),
   libraryDir: join(root, 'library'),
@@ -469,18 +477,32 @@ async function accountApi(request, response, path, url = new URL(request.url, 'h
     const backup = input?.backup !== false;
     const reqPath = join(data, 'patch-request.json');
     const staged = join(data, 'patch-request.tmp.json');
-    await writeFile(staged, JSON.stringify({ requestedAt: Date.now(), backup, items }, null, 2), 'utf8');
+    const mergedMap = new Map();
+    try {
+      const existingReq = JSON.parse(await readFile(reqPath, 'utf8'));
+      for (const it of Array.isArray(existingReq?.items) ? existingReq.items : []) {
+        if (it?.slug && Array.isArray(it.anchors) && it.anchors.length) {
+          mergedMap.set(it.slug, new Set(it.anchors));
+        }
+      }
+    } catch {}
+    for (const it of items) {
+      if (!mergedMap.has(it.slug)) mergedMap.set(it.slug, new Set());
+      for (const a of it.anchors) mergedMap.get(it.slug).add(a);
+    }
+    const mergedItems = [...mergedMap.entries()].map(([slug, set]) => ({ slug, anchors: [...set].sort() }));
+    await writeFile(staged, JSON.stringify({ requestedAt: Date.now(), backup, items: mergedItems }, null, 2), 'utf8');
     await rename(staged, reqPath);
     const initialStatus = {
       running: true,
       startedAt: Date.now(),
       finishedAt: null,
-      total: items.length,
+      total: mergedItems.length,
       processed: 0,
       patched: 0,
       errors: 0,
-      current: 'Queued for server-side Qwen3-TTS patcher...',
-      log: [`Queued ${items.length} sermon(s) for server-side paragraph patching...`],
+      current: 'Queued for Qwen3-TTS patcher (local or Colab)...',
+      log: [`Queued ${items.length} sermon(s) (${mergedItems.length} total pending) for paragraph patching...`],
     };
     await writeFile(join(data, 'patch-status.json'), JSON.stringify(initialStatus, null, 2), 'utf8');
     return json(response, 200, { ok: true, patchStatus: initialStatus });
