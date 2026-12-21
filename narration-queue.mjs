@@ -245,7 +245,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
         notebook.cells[1].source[0] = `SITE = ${JSON.stringify(origin)}\n`;
         return response.writeHead(200, {
           'Content-Type': 'application/x-ipynb+json',
-          'Content-Disposition': 'attachment; filename="spurgeon-narration-worker.ipynb"',
+          'Content-Disposition': 'attachment; filename="spurgeon-account-linked-worker.ipynb"',
           'Cache-Control': 'no-store',
         }).end(JSON.stringify(notebook));
       }

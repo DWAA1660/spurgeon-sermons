@@ -1,6 +1,6 @@
 // Offline support for the website. The app shell and catalog are network-first with a cached
 // fallback; sermon texts opened online are kept so they can be read again offline.
-const name = 'spurgeon-shell-v31';
+const name = 'spurgeon-shell-v32';
 const texts = 'spurgeon-texts-v1';
 const shell = ['/', '/app.js', '/store.js', '/player.js', '/data.js', '/config.js', '/theme.js', '/styles.css', '/manifest.webmanifest', '/assets/icon.png', '/assets/icon-512.png'];
 self.addEventListener('install', event => event.waitUntil(caches.open(name).then(cache => cache.addAll(shell)).then(() => self.skipWaiting())));

@@ -1162,7 +1162,8 @@ function accountView() {
       ${!native && !needsSignIn ? `<section class="panel" data-narration-contribute hidden>
         <h2>Contribute GPU time</h2>
         <p class="muted">Run a Colab worker to generate Qwen narration. Each GPU claims work from the shared queue. Finished recordings go to review.</p>
-        <div class="btn-row"><a class="btn ghost" href="/api/narration/notebook" download>${icon('download')} Download Colab notebook</a>
+        <p class="muted">Upload a fresh copy of the account-linked notebook to Colab. Older notebooks that clone the GitHub repository can fail with a missing <code>scripts/narrate.py</code> error.</p>
+        <div class="btn-row"><a class="btn ghost" href="/api/narration/notebook" download>${icon('download')} Download account-linked notebook</a>
         <button type="button" class="btn ghost" data-action="narration-code">Generate worker code</button>
         <button type="button" class="btn ghost" data-action="narration-revoke">Revoke worker code</button></div>
       </section>` : ''}

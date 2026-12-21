@@ -53,10 +53,13 @@ test('signed-in workers share leases and upload recordings for private review', 
   assert.equal((await request('notebook', 'GET')).status, 401);
   const notebook = await request('notebook', 'GET', account(1));
   assert.equal(notebook.status, 200);
-  assert.match(notebook.headers.get('content-disposition'), /spurgeon-narration-worker\.ipynb/);
+  assert.match(notebook.headers.get('content-disposition'), /spurgeon-account-linked-worker\.ipynb/);
   const notebookText = await notebook.text();
   assert.match(notebookText, /https:\/\/example\.test/);
   assert.doesNotMatch(notebookText, /nw_[a-f0-9]{64}/);
+  assert.doesNotMatch(notebookText, /git clone|\/content\/spurgeon-sermons\/scripts\/narrate\.py/);
+  assert.match(notebookText, /worker\.py/);
+  assert.match(notebookText, /renderer\.py/);
   assert.equal((await post('code', {})).status, 401);
   const a = authorize((await post('code', account(1))).code);
   const b = authorize((await post('code', account(2))).code);
