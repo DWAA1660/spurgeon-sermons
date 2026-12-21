@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createLibrarySearch } from './library-search.mjs';
 import { volumeEpub } from './epub.mjs';
+import { createNarrationQueue } from './narration-queue.mjs';
 
 const root = fileURLToPath(new URL('./public/', import.meta.url));
 try { process.loadEnvFile(fileURLToPath(new URL('./.env', import.meta.url))); } catch {}
@@ -48,6 +49,12 @@ const slugPattern = /^[a-z0-9-]{1,180}$/;
 const keyPattern = /^[a-z0-9-]{1,180}\/(read|listen|readDone|listenDone|favorite|queue|settings|days|note\/[a-z0-9-]{1,80})$/;
 const uuidPattern = /^[a-f0-9-]{36}$/;
 const attempts = new Map();
+const narration = createNarrationQueue({
+  db, root, data, json, body,
+  reference: resolve(process.env.SPURGEON_NARRATION_REFERENCE ||
+    fileURLToPath(new URL('./.work/narration/narrator-reference.wav', import.meta.url))),
+  origin: (process.env.SPURGEON_NARRATION_ORIGIN || origin || `http://127.0.0.1:${port}`).replace(/\/$/, ''),
+});
 
 function json(response, status, payload, headers = {}) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
@@ -198,6 +205,7 @@ async function accountApi(request, response, path) {
     const record = await passwordRecord(next);
     db.prepare('UPDATE account SET salt = ?, password = ? WHERE id = ?').run(record.salt, record.secret, account.id);
     db.prepare('DELETE FROM session WHERE account = ?').run(account.id);
+    narration.revoke(account.id);
     const fresh = startSession(account.id);
     return json(response, 200, { email: account.email, ...(native ? { token: fresh } : {}) }, { 'Set-Cookie': sessionCookie(fresh, ttl) });
   }
@@ -325,6 +333,11 @@ const server = createServer(async (request, response) => {
     const url = new URL(request.url, 'http://localhost');
     const path = decodeURIComponent(url.pathname);
     if (path === '/api/health' && request.method === 'GET') return json(response, 200, { ok: true });
+    if (path.startsWith('/api/narration/')) {
+      const token = sessionToken(request);
+      const account = token && findSession.get(token, Date.now());
+      return await narration.handle(request, response, path, account);
+    }
     if (path === '/api/catalog-status' && request.method === 'GET') {
       const files = await readdir(join(root, 'library', 'sermons')).catch(() => []);
       const index = await readAudioIndex();

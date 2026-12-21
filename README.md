@@ -42,6 +42,16 @@ Deploy the included Dockerfile, or run `scripts/start.sh`, behind an HTTPS rever
 
 `GET /api/catalog-status` reports the transcript and MP3 counts. `GET /api/audio-index` lists each recording's length for the apps. Passwords need at least 8 characters and are stored as scrypt hashes. Listeners can change their password, export their activity and delete their account from the Account page. The public privacy policy is at `/privacy` and the account-deletion instructions are at `/delete-account`.
 
+## Contribute narration with Colab
+
+On the website, sign in and open **Account → Contribute GPU time**. Download the notebook, open it in Colab, select a GPU, and run the code cell. Generate a worker code from your account and paste it into the hidden notebook prompt. The same code can be used in multiple Colab runtimes and expires after 48 hours. Revoke it from your account to release its current jobs.
+
+Each GPU claims one sermon, renews its lease while rendering with Qwen, and sends the recording and paragraph timings for review. An interrupted job becomes available when its lease expires. Contributor recordings are stored outside the public website until reviewed.
+
+The web server uses the collection’s synthetic narrator WAV at `.work/narration/narrator-reference.wav`. Set `SPURGEON_NARRATION_REFERENCE` to its location when provisioning the site, including a read-only mount when running in Docker. Set `SPURGEON_ORIGIN` or `SPURGEON_NARRATION_ORIGIN` to the public HTTPS website URL so the notebook connects to the correct host.
+
+On the host, `node scripts/review-narration.mjs list` shows pending submissions and their MP3 paths. After listening, run `node scripts/review-narration.mjs approve <slug>` to publish a reviewed recording or `node scripts/review-narration.mjs reject <slug>` to return the sermon to the queue.
+
 ## Content sources
 
 - Text and index data come from [The Sermon Archive](https://thesermonarchive.org/data/), which identifies the text as public domain and publishes its metadata under CC0. Individual sermon records preserve attribution and source links.

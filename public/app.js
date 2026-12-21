@@ -1159,9 +1159,20 @@ function accountView() {
         <div class="stat-row"><div class="stat"><strong>${st.finished.toLocaleString()}</strong><small>finished</small></div><div class="stat"><strong>${hoursLabel(st.seconds)}</strong><small>listened</small></div><div class="stat"><strong>${st.saved}</strong><small>saved</small></div><div class="stat"><strong>${st.notes}</strong><small>notes</small></div></div>
         <div class="btn-row">${needsSignIn ? '<button type="button" class="btn primary" data-action="reauth">Sign in again</button>' : `<button type="button" class="btn ghost" data-action="sync-now">${icon('sync')} Sync now</button>`}<button type="button" class="btn ghost" data-action="export">${icon('download')} Export my data</button><button type="button" class="btn ghost" data-action="change-password">Change password</button><button type="button" class="btn ghost" data-action="logout">Sign out</button></div>
       </section>
+      ${!native && !needsSignIn ? `<section class="panel" data-narration-contribute hidden>
+        <h2>Contribute GPU time</h2>
+        <p class="muted">Run a Colab worker to generate Qwen narration. Each GPU claims work from the shared queue. Finished recordings go to review.</p>
+        <div class="btn-row"><a class="btn ghost" href="/api/narration/notebook" download>${icon('download')} Download Colab notebook</a>
+        <button type="button" class="btn ghost" data-action="narration-code">Generate worker code</button>
+        <button type="button" class="btn ghost" data-action="narration-revoke">Revoke worker code</button></div>
+      </section>` : ''}
       ${settingsHtml}
       <section class="panel danger-zone"><h2>Delete account</h2><p class="muted">Permanently deletes your account, progress, saved sermons and notes from our server.</p><button type="button" class="btn danger" data-action="delete-account">Delete my account</button></section>
       ${about}`;
+    const contribution = $('[data-narration-contribute]');
+    if (contribution) S.request('/api/narration/availability').then(({ enabled }) => {
+      contribution.hidden = !enabled;
+    }).catch(() => {});
   } else {
     main.innerHTML = `${pageHead('Account')}
       <section class="panel auth">
@@ -1215,6 +1226,26 @@ function wireAuthForm() {
       error.textContent = err.message || 'Something went wrong. Try again.';
     } finally { button.disabled = false; }
   };
+}
+
+async function narrationCode() {
+  if (!await confirmSheet({
+    title: 'Generate worker code',
+    body: 'Paste the new code into Colab when prompted. It expires after 48 hours. Any workers using your previous code will release their jobs.',
+    confirm: 'Generate code',
+  })) return;
+  const { code, expires } = await S.request('/api/narration/code', {});
+  openSheet(`<h2 id="sheet-title">Colab worker code</h2>
+    <p class="muted">The code grants access to the narration queue until ${escape(new Date(expires).toLocaleString())}. Paste it into the hidden Colab prompt.</p>
+    <label class="field"><span>Worker code</span><input readonly data-worker-code value="${escape(code)}" spellcheck="false" autocomplete="off"></label>
+    <div class="sheet-actions"><button type="button" class="btn ghost" data-action="close-sheet">Close</button><button type="button" class="btn primary" data-copy-worker>Copy code</button></div>`, root => {
+      const input = root.querySelector('[data-worker-code]');
+      root.querySelector('[data-copy-worker]').onclick = async () => {
+        try { await navigator.clipboard.writeText(input.value); toast('Worker code copied'); }
+        catch { input.select(); }
+      };
+      return () => { input.value = ''; };
+    });
 }
 
 async function signedIn(result, merge) {
@@ -1313,6 +1344,7 @@ function privacyView() {
     <p>Spurgeon’s Sermons is a free library of Charles Haddon Spurgeon’s sermons, available on the web and as a mobile app. This policy explains what information the service handles.</p>
     <h2>Without an account</h2><p>You can listen and read without an account. Your progress, saved sermons, notes, queue and settings are stored only on your device.</p>
     <h2>With an account</h2><p>If you create an account we store your email address, a salted and hashed password (never the password itself), sign-in sessions, and the library activity you choose to sync: listening positions, finished and saved sermons, your queue, private notes, playback settings and daily listening totals. This is used only to sync your library between your devices.</p>
+    <h2>If you contribute GPU time</h2><p>We link the worker code, claimed recording jobs and submitted narrations to your account so we can coordinate work and review recordings. Deleting your account removes that link. Submitted recordings can remain in the public-domain collection.</p>
     <h2>What we don’t do</h2><p>We do not show ads, sell data, use third-party analytics or tracking, or share your information with anyone. Searches are processed on our server and are not stored with your account.</p>
     <h2>Server logs</h2><p>Like any web service, our host may briefly keep technical logs such as IP addresses to keep the service secure and working.</p>
     <h2>Deleting your data</h2><p>You can export your data or delete your account at any time from the Account page. Deleting your account immediately removes your email, password, sessions and all synced activity from our server. See <a href="/delete-account">deleting your account</a>.</p>
@@ -1555,6 +1587,13 @@ document.addEventListener('click', async event => {
         return toast('Note deleted');
       }
       case 'sync-now': await synchronize(); toast(needsSignIn ? 'Sign in again to sync' : 'Synced'); return render({ keepScroll: true });
+      case 'narration-code': return await narrationCode();
+      case 'narration-revoke':
+        if (await confirmSheet({ title: 'Revoke worker code', body: 'Workers using this code will release their jobs.', confirm: 'Revoke code' })) {
+          await S.request('/api/narration/revoke', {});
+          toast('Worker code revoked');
+        }
+        return;
       case 'reauth': return reauthSheet();
       case 'export': {
         await synchronize();

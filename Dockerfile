@@ -2,7 +2,9 @@ FROM node:24-bookworm-slim
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY server.mjs library-search.mjs epub.mjs ./
+COPY server.mjs library-search.mjs epub.mjs narration-queue.mjs ./
+COPY colab/worker.py colab/spurgeon-worker.ipynb ./colab/
+COPY scripts/narrate.py scripts/review-narration.mjs ./scripts/
 COPY scripts/import.mjs scripts/catalog-audit.mjs scripts/chronology.mjs scripts/editorial.mjs scripts/editorial-corrections.json ./scripts/
 COPY scripts/export-library.mjs scripts/validate-library.mjs ./scripts/
 COPY public ./public

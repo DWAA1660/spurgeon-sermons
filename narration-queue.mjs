@@ -1,0 +1,297 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { createReadStream, createWriteStream, existsSync, readFileSync } from 'node:fs';
+import { mkdir, readFile, readdir, rename, stat, truncate, unlink } from 'node:fs/promises';
+import { join } from 'node:path';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+
+const hour = 60 * 60 * 1000;
+const leaseTime = 12 * 60 * 1000;
+const maxAudioBytes = 240 * 1024 * 1024;
+const maxChunkBytes = 8 * 1024 * 1024;
+const slugPattern = /^[a-z0-9-]{1,180}$/;
+const model = 'Qwen/Qwen3-TTS-12Hz-1.7B-Base';
+const license = 'https://creativecommons.org/publicdomain/zero/1.0/';
+const digest = value => createHash('sha256').update(value).digest('hex');
+const random = size => randomBytes(size).toString('hex');
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const workerRoot = new URL('./colab/', import.meta.url);
+const downloadFiles = new Map([
+  ['worker.py', new URL('worker.py', workerRoot)],
+  ['renderer.py', new URL('./scripts/narrate.py', import.meta.url)],
+]);
+
+export function createNarrationQueue({ db, root, data, reference, origin, json, body }) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS narration_grant (
+      account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+      digest TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS narration_job (
+      slug TEXT PRIMARY KEY, owner INTEGER REFERENCES account(id) ON DELETE SET NULL,
+      worker TEXT, grant TEXT, lease TEXT UNIQUE, lease_until INTEGER NOT NULL DEFAULT 0,
+      source_hash TEXT, reference_hash TEXT, upload TEXT, bytes INTEGER, total_bytes INTEGER,
+      manifest TEXT, submitted INTEGER, published INTEGER
+    );
+  `);
+  const stage = join(data, 'narration-staging');
+  const audioDir = join(root, 'audio');
+  const sourcePath = slug => join(root, 'library', 'sermons', `${slug}.json`);
+  const getJob = db.prepare('SELECT * FROM narration_job WHERE slug = ?');
+  const findGrant = db.prepare('SELECT account, digest, expires FROM narration_grant WHERE digest = ? AND expires > ?');
+  const activeForWorker = db.prepare('SELECT * FROM narration_job WHERE grant = ? AND worker = ? AND submitted IS NULL AND lease_until > ?');
+  const countLeases = db.prepare('SELECT count(*) AS count FROM narration_job WHERE grant = ? AND submitted IS NULL AND lease_until > ?');
+  const reserve = db.prepare(`
+    INSERT INTO narration_job(slug, owner, worker, grant, lease, lease_until, source_hash, reference_hash)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(slug) DO UPDATE SET owner=excluded.owner, worker=excluded.worker, grant=excluded.grant,
+      lease=excluded.lease, lease_until=excluded.lease_until, source_hash=excluded.source_hash,
+      reference_hash=excluded.reference_hash, upload=NULL, bytes=NULL, total_bytes=NULL`);
+  const releaseGrant = db.prepare('UPDATE narration_job SET lease_until = 0 WHERE owner = ? AND submitted IS NULL');
+  const uploads = new Set();
+  const enabled = () => Boolean(reference && existsSync(reference) && origin);
+  const removeDraft = id => id && unlink(join(stage, `${id}.mp3`)).catch(error => {
+    if (error.code !== 'ENOENT') console.error('Could not clean narration staging file', error.code);
+  });
+
+  function revoke(account) {
+    db.prepare('DELETE FROM narration_grant WHERE account = ?').run(account);
+    releaseGrant.run(account);
+  }
+
+  function authorize(request) {
+    const token = /^Bearer (nw_[a-f0-9]{64})$/.exec(request.headers.authorization || '')?.[1];
+    const grant = token && findGrant.get(digest(token), Date.now());
+    if (!grant) throw fail(401, 'Get a current worker code from your account');
+    return grant;
+  }
+
+  function leaseFor(slug, request, grant, allowSubmitted = false) {
+    const job = getJob.get(slug);
+    if (!findGrant.get(grant.digest, Date.now()) || !job || !job.lease || job.grant !== grant.digest ||
+        job.owner !== grant.account || request.headers['x-narration-lease'] !== job.lease ||
+        (job.submitted ? !allowSubmitted : job.lease_until <= Date.now())) {
+      throw fail(409, 'This worker no longer holds the job');
+    }
+    return job;
+  }
+
+  function describe(job) {
+    return { slug: job.slug, lease: job.lease, sourceHash: job.source_hash, referenceHash: job.reference_hash };
+  }
+
+  async function claim(grant, worker, skip = []) {
+    if (typeof worker !== 'string' || !/^[a-f0-9]{32}$/.test(worker)) throw fail(400, 'Invalid worker identifier');
+    if (!Array.isArray(skip) || skip.length > 100 || skip.some(slug => !validNarrationSlug(slug))) throw fail(400, 'Invalid skipped jobs');
+    const skipped = new Set(skip);
+    const [catalog, files, voice] = await Promise.all([
+      readFile(join(root, 'library', 'catalog.json')).then(JSON.parse),
+      readdir(audioDir).catch(error => error.code === 'ENOENT' ? [] : Promise.reject(error)),
+      readFile(reference),
+    ]);
+    const source = new Set(files);
+    const pending = catalog.items
+      .filter(item => validNarrationSlug(item.id) && !item.linkOnly && !skipped.has(item.id) &&
+        !(source.has(`${item.id}.mp3`) && source.has(`${item.id}.json`)))
+      .sort((a, b) => (Number(b.words) || 0) - (Number(a.words) || 0));
+    const now = Date.now();
+    const oldUploads = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!findGrant.get(grant.digest, now)) throw fail(401, 'Worker code expired');
+      const existing = activeForWorker.get(grant.digest, worker, now);
+      if (existing) {
+        db.exec('COMMIT');
+        return { job: describe(existing), remaining: pending.length };
+      }
+      if (countLeases.get(grant.digest, now).count >= 16) throw fail(429, 'This account has 16 active workers');
+      let remaining = 0;
+      let job = null;
+      for (const item of pending) {
+        const prev = getJob.get(item.id);
+        if (prev?.submitted || prev?.published) continue;
+        if (!existsSync(sourcePath(item.id))) continue;
+        remaining++;
+        if (job || (prev?.owner !== null && prev?.lease_until > now)) continue;
+        const sourceHash = digest(readFileSync(sourcePath(item.id)));
+        reserve.run(item.id, grant.account, worker, grant.digest, random(24), now + leaseTime, sourceHash, digest(voice));
+        if (prev?.upload) oldUploads.push(prev.upload);
+        job = describe(getJob.get(item.id));
+      }
+      db.exec('COMMIT');
+      for (const upload of oldUploads) void removeDraft(upload);
+      return { job, remaining };
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  async function receiveAudio(request, slug, grant) {
+    const current = leaseFor(slug, request, grant);
+    const length = Number(request.headers['content-length']);
+    const offset = Number(request.headers['x-narration-offset']);
+    const total = Number(request.headers['x-narration-size']);
+    if (!Number.isSafeInteger(length) || length < 1 || length > maxChunkBytes ||
+        !Number.isSafeInteger(total) || total < 4 || total > maxAudioBytes ||
+        !Number.isSafeInteger(offset) || offset < 0 || offset + length > total ||
+        (offset === 0 && length < 4)) throw fail(413, 'Invalid MP3 size');
+    if (request.headers['content-type'] !== 'audio/mpeg') throw fail(415, 'Expected an MP3');
+    const received = current.bytes ?? 0;
+    if (current.total_bytes !== null && current.total_bytes !== total) throw fail(409, 'Upload size changed');
+    if (offset + length <= received) {
+      for await (const _ of request) { /* Consume a retried chunk without appending it twice. */ }
+      return { received };
+    }
+    if (offset !== received) throw fail(409, 'Upload chunks arrived out of order');
+    if (uploads.has(current.lease)) throw fail(409, 'Upload already in progress');
+    uploads.add(current.lease);
+    const id = current.upload ?? random(24);
+    const chunkId = random(24);
+    const chunkPath = join(stage, `${chunkId}.mp3`);
+    const target = join(stage, `${id}.mp3`);
+    let wroteTarget = false;
+    try {
+      await mkdir(stage, { recursive: true, mode: 0o700 });
+      let size = 0;
+      let first = Buffer.alloc(0);
+      await pipeline(request, new Transform({
+        transform(chunk, _, callback) {
+          size += chunk.length;
+          if (size > length) return callback(fail(413, 'Invalid MP3 size'));
+          if (first.length < 4) first = Buffer.concat([first, chunk.subarray(0, 4 - first.length)]);
+          callback(null, chunk);
+        },
+      }), createWriteStream(chunkPath, { flags: 'wx', mode: 0o600 }));
+      if (size !== length || (offset === 0 &&
+          !(first.toString('ascii', 0, 3) === 'ID3' || (first[0] === 0xff && (first[1] & 0xe0) === 0xe0)))) {
+        throw fail(400, 'Invalid MP3');
+      }
+      leaseFor(slug, request, grant);
+      if (offset === 0) {
+        await rename(chunkPath, target);
+        wroteTarget = true;
+      } else {
+        const info = await stat(target);
+        if (info.size < offset) throw fail(409, 'Staged audio was truncated');
+        // A restart may have interrupted an append before SQLite recorded it.
+        await truncate(target, offset);
+        wroteTarget = true;
+        await pipeline(createReadStream(chunkPath), createWriteStream(target, { flags: 'a' }));
+      }
+      leaseFor(slug, request, grant);
+      db.prepare('UPDATE narration_job SET upload = ?, bytes = ?, total_bytes = ? WHERE slug = ?')
+        .run(id, offset + length, total, slug);
+      return { received: offset + length };
+    } catch (error) {
+      if (wroteTarget) {
+        if (offset === 0) await removeDraft(id);
+        else await truncate(target, offset).catch(() => {});
+      }
+      throw error;
+    } finally {
+      uploads.delete(current.lease);
+      await removeDraft(chunkId);
+    }
+  }
+
+  async function complete(request, slug, grant) {
+    const input = await body(request);
+    const job = leaseFor(slug, request, grant, true);
+    if (job.submitted) return { submitted: true };
+    if (!job.upload || job.bytes !== job.total_bytes || uploads.has(job.lease)) throw fail(409, 'Finish uploading the MP3 first');
+    const [source, voice, audioHash] = await Promise.all([
+      readFile(sourcePath(slug)), readFile(reference), sha256File(join(stage, `${job.upload}.mp3`)),
+    ]);
+    const latest = leaseFor(slug, request, grant, true);
+    if (latest.submitted) return { submitted: true };
+    if (uploads.has(latest.lease) || latest.upload !== job.upload) throw fail(409, 'Upload changed; retry submission');
+    const anchors = new Set(JSON.parse(source).blocks.map(block => block.id));
+    let previous = -1;
+    const seen = new Set();
+    if (!input || input.id !== slug || input.model !== model || input.excerpt !== false ||
+        input.sourceHash !== latest.source_hash || digest(source) !== latest.source_hash ||
+        input.referenceHash !== latest.reference_hash || digest(voice) !== latest.reference_hash ||
+        input.audioHash !== audioHash || input.bytes !== latest.bytes ||
+        typeof input.edition !== 'string' || !/^[a-f0-9]{20}$/.test(input.edition) ||
+        !Number.isFinite(input.seconds) || input.seconds <= 0 || input.seconds > 8 * 3600 ||
+        !Array.isArray(input.paragraphs) || !input.paragraphs.length ||
+        !input.paragraphs.every(row => {
+          if (!row || typeof row.anchor !== 'string' || !anchors.has(row.anchor) || seen.has(row.anchor) ||
+              !Number.isFinite(row.seconds) || row.seconds < 0 || row.seconds >= input.seconds || row.seconds <= previous) return false;
+          previous = row.seconds;
+          seen.add(row.anchor);
+          return true;
+        })) throw fail(400, 'Narration metadata does not match the job');
+    const manifest = {
+      id: slug, edition: input.edition, seconds: input.seconds, bytes: latest.bytes, sourceHash: latest.source_hash,
+      audioHash, model, voiceDesign: 'Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign', referenceHash: latest.reference_hash,
+      paragraphs: input.paragraphs.map(({ anchor, seconds }) => ({ anchor, seconds })), excerpt: false, draft: true,
+      credit: "AI narration inspired by accounts of Spurgeon's preaching. CC0 1.0 Universal.", license,
+    };
+    db.prepare('UPDATE narration_job SET submitted = ?, manifest = ?, lease_until = 0 WHERE slug = ?')
+      .run(Date.now(), JSON.stringify(manifest), slug);
+    return { submitted: true };
+  }
+
+  async function handle(request, response, path, account) {
+    const route = path.slice('/api/narration/'.length);
+    if (route === 'availability' && request.method === 'GET') return json(response, 200, { enabled: enabled() });
+    if (!enabled()) return json(response, 503, { error: 'Narration workers are unavailable' });
+    if (route === 'notebook' || route === 'code' || route === 'revoke') {
+      if (!account) throw fail(401, 'Sign in to contribute');
+      if (route === 'notebook' && request.method === 'GET') {
+        const notebook = JSON.parse(await readFile(new URL('spurgeon-worker.ipynb', workerRoot)));
+        notebook.cells[1].source[0] = `SITE = ${JSON.stringify(origin)}\n`;
+        return response.writeHead(200, {
+          'Content-Type': 'application/x-ipynb+json',
+          'Content-Disposition': 'attachment; filename="spurgeon-narration-worker.ipynb"',
+          'Cache-Control': 'no-store',
+        }).end(JSON.stringify(notebook));
+      }
+      if (request.method !== 'POST' || route === 'notebook') throw fail(405, 'Method unavailable');
+      await body(request);
+      revoke(account.id);
+      if (route === 'revoke') return json(response, 200, { revoked: true });
+      const code = `nw_${random(32)}`;
+      const expires = Date.now() + 48 * hour;
+      db.prepare('INSERT INTO narration_grant VALUES (?, ?, ?)').run(account.id, digest(code), expires);
+      return json(response, 201, { code, expires });
+    }
+
+    const grant = authorize(request);
+    const filename = downloadFiles.get(route);
+    if (filename && request.method === 'GET') {
+      const content = await readFile(filename);
+      return response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }).end(content);
+    }
+    if (route === 'reference' && request.method === 'GET') {
+      return response.writeHead(200, { 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' }).end(await readFile(reference));
+    }
+    if (route === 'claim' && request.method === 'POST') {
+      const input = await body(request);
+      return json(response, 200, await claim(grant, input?.worker, input?.skip));
+    }
+    const match = /^jobs\/([a-z0-9-]{1,180})\/(heartbeat|release|audio|complete)$/.exec(route);
+    if (!match) return json(response, 404, { error: 'Not found' });
+    const [, slug, operation] = match;
+    if (operation === 'audio' && request.method === 'PUT') return json(response, 200, await receiveAudio(request, slug, grant));
+    if (request.method !== 'POST' || operation === 'audio') throw fail(405, 'Method unavailable');
+    if (operation === 'complete') return json(response, 200, await complete(request, slug, grant));
+    await body(request);
+    const job = leaseFor(slug, request, grant);
+    db.prepare('UPDATE narration_job SET lease_until = ? WHERE slug = ?')
+      .run(operation === 'heartbeat' ? Date.now() + leaseTime : 0, job.slug);
+    return json(response, 200, { ok: true });
+  }
+
+  return { handle, revoke };
+}
+
+export async function sha256File(path) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+export const validNarrationSlug = value => typeof value === 'string' && slugPattern.test(value);
