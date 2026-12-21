@@ -176,7 +176,13 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
   function holdsLease(auth, slug) {
     if (isPatchAdmin(auth)) return true;
     const lease = patchLeases.get(slug);
-    return Boolean(lease && lease.owner === leaseOwner(auth));
+    if (!lease || lease.expiresAt <= Date.now()) {
+      // Leases live in memory, so a server restart forgets them while workers are still busy.
+      // A worker finishing a job nobody else holds keeps it rather than losing its work.
+      patchLeases.set(slug, { worker: auth.label || 'volunteer', owner: leaseOwner(auth), anchors: lease?.anchors, expiresAt: Date.now() + PATCH_LEASE_MS });
+      return true;
+    }
+    return lease.owner === leaseOwner(auth);
   }
 
   function stagedPatchPath(audioDir, slug) {
