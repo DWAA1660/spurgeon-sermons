@@ -539,11 +539,16 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
       const input = await readJsonBody(request, 4096);
       const slug = typeof input?.slug === 'string' ? input.slug.trim() : '';
       if (!slugPattern.test(slug)) return json(response, 400, { error: 'Invalid slug' });
-      const lease = patchLeases.get(slug);
-      if (!lease || (lease.owner !== leaseOwner(auth) && !isPatchAdmin(auth))) {
+      if (!holdsLease(auth, slug)) {
         return json(response, 409, { error: 'Lease is no longer held by this worker' });
       }
-      lease.expiresAt = Date.now() + PATCH_LEASE_MS;
+      const lease = patchLeases.get(slug);
+      if (!lease) {
+        // An admin worker renewing after a restart: give it the lease back.
+        patchLeases.set(slug, { worker: auth.label || 'admin worker', owner: leaseOwner(auth), expiresAt: Date.now() + PATCH_LEASE_MS });
+      } else {
+        lease.expiresAt = Date.now() + PATCH_LEASE_MS;
+      }
       if (auth.kind === 'volunteer') touchVolunteer?.run(Date.now(), auth.id);
       return json(response, 200, { ok: true, slug, expiresAt: lease.expiresAt });
     }

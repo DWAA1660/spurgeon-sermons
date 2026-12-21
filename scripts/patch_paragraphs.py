@@ -161,6 +161,10 @@ def join_split_words(sermon: dict, anchors: list[str]) -> list[str]:
     return ordered + [a for a in anchors if a not in position]
 
 
+class LeaseLost(RuntimeError):
+    """Raised mid-job when the server says another worker now holds the sermon."""
+
+
 class TranscriptGate:
     """Accept a synthesized clip only if Whisper hears the expected words, with no loops."""
 
@@ -465,6 +469,9 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
             hub._request("POST", "/api/worker/patch/renew", data=json.dumps({"slug": slug}).encode("utf-8"),
                          headers={"Content-Type": "application/json"}, timeout=20, retries=1)
         except Exception as exc:
+            if "(409)" in str(exc):
+                # Another worker owns this sermon now; stop rather than duplicate its work.
+                raise LeaseLost(f"{slug} is now held by another worker") from exc
             print(f"  lease renew failed for {slug}: {exc}", file=sys.stderr, flush=True)
 
     ON_CLIP = on_clip
@@ -548,7 +555,7 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
         except Exception as exc:
             error_count += 1
             print(f"[{time.strftime('%H:%M:%S')}] ERROR {slug}: {exc}", file=sys.stderr, flush=True)
-            if "(409)" in str(exc):
+            if isinstance(exc, LeaseLost) or "(409)" in str(exc):
                 continue  # another worker owns this job now; nothing to report
             try:
                 fail_body = json.dumps({"slug": slug, "error": str(exc)[:300]}).encode("utf-8")
