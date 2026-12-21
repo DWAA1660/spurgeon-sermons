@@ -112,3 +112,87 @@ test('worker API enforces auth, verifies hashes, publishes audio, and tracks hea
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('community volunteers can patch only leased sermons, uploads are staged and sanity-checked', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'spurgeon-patch-'));
+  const root = join(dir, 'public');
+  const work = join(dir, '.work');
+  const data = join(dir, 'data');
+  await mkdir(join(root, 'library', 'sermons'), { recursive: true });
+  await mkdir(join(root, 'audio'), { recursive: true });
+  await mkdir(work, { recursive: true });
+  await mkdir(data, { recursive: true });
+
+  const sermonText = Buffer.from(JSON.stringify({ id: 'patch-me', title: 'Patch Me', blocks: [] }));
+  const liveMp3 = Buffer.from('ID3live-original-audio');
+  const paragraphs = [{ anchor: 'p1', seconds: 0 }, { anchor: 'p2', seconds: 30 }];
+  const liveMeta = { id: 'patch-me', seconds: 600, referenceHash: 'r'.repeat(64), audioHash: sha256(liveMp3), sourceHash: sha256(sermonText), paragraphs };
+  await writeFile(join(root, 'library', 'sermons', 'patch-me.json'), sermonText);
+  await writeFile(join(root, 'audio', 'patch-me.mp3'), liveMp3);
+  await writeFile(join(root, 'audio', 'patch-me.json'), JSON.stringify(liveMeta));
+  await writeFile(join(data, 'patch-request.json'), JSON.stringify({ backup: true, items: [{ slug: 'patch-me', anchors: ['p2'] }] }));
+
+  const tokens = { 'vol-alice-token': { id: 1, account: 1, email: 'alice@example.com', label: 'alice-pc' }, 'vol-bob-token': { id: 2, account: 2, email: 'bob@example.com', label: 'bob-pc' } };
+  const byHash = new Map(Object.entries(tokens).map(([t, row]) => [sha256(t), row]));
+  const db = { prepare: sql => ({ get: hash => (sql.startsWith('SELECT') ? byHash.get(hash) : undefined), run: () => {} }) };
+  const backups = [];
+  const backupManager = { createBackup: async (slug, reason) => { backups.push([slug, reason]); } };
+  const workerApi = createWorkerApi({ root, narrationWork: work, token: 'admin-token-xyz', db, dataDir: data, backupManager, isAdminEmail: () => false });
+  const server = createServer(async (req, res) => {
+    try {
+      await workerApi.handle(req, res, new URL(req.url, 'http://localhost').pathname);
+    } catch (error) {
+      res.writeHead(error.status || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: error.message }));
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const as = token => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
+  const post = (path, token, body) => fetch(`${base}${path}`, { method: 'POST', headers: as(token), body: JSON.stringify(body) });
+  const putMp3 = (token, bytes) => fetch(`${base}/api/worker/patch/audio/patch-me.mp3`, { method: 'PUT', headers: { ...as(token), 'Content-Type': 'audio/mpeg', 'X-Audio-Sha256': sha256(bytes) }, body: bytes });
+  const putMeta = (token, meta) => fetch(`${base}/api/worker/patch/audio/patch-me.json`, { method: 'PUT', headers: as(token), body: JSON.stringify(meta) });
+  const { readFile } = await import('node:fs/promises');
+
+  try {
+    // Alice claims the job; Bob cannot upload, renew, or fail it.
+    const claim = await (await post('/api/worker/patch/claim', 'vol-alice-token', { worker: 'laptop' })).json();
+    assert.deepEqual(claim.job.anchors, ['p2']);
+    const patched = Buffer.from('ID3patched-audio');
+    assert.equal((await putMp3('vol-bob-token', patched)).status, 409);
+    assert.equal((await post('/api/worker/patch/renew', 'vol-bob-token', { slug: 'patch-me' })).status, 409);
+    assert.equal((await post('/api/worker/patch/fail', 'vol-bob-token', { slug: 'patch-me', error: 'x' })).status, 409);
+    assert.equal((await post('/api/worker/patch/renew', 'vol-alice-token', { slug: 'patch-me' })).status, 200);
+
+    // Alice's MP3 is staged, not live, until the manifest validates.
+    assert.equal((await putMp3('vol-alice-token', patched)).status, 200);
+    assert.deepEqual(await readFile(join(root, 'audio', 'patch-me.mp3')), liveMp3);
+
+    // A manifest that drops a paragraph or wildly changes length is refused and nothing goes live.
+    const bad = await putMeta('vol-alice-token', { ...liveMeta, audioHash: sha256(patched), paragraphs: [paragraphs[0]] });
+    assert.equal(bad.status, 422);
+    assert.deepEqual(await readFile(join(root, 'audio', 'patch-me.mp3')), liveMp3);
+
+    // A failure from a community worker sends the job back to the queue instead of dropping it.
+    assert.equal((await post('/api/worker/patch/fail', 'vol-alice-token', { slug: 'patch-me', error: 'gate failed' })).status, 200);
+    const queued = JSON.parse(await readFile(join(data, 'patch-request.json'), 'utf8'));
+    assert.deepEqual(queued.items.map(it => it.slug), ['patch-me']);
+
+    // Bob now claims it and completes a valid patch: backup taken, files swapped, queue emptied.
+    const claimBob = await (await post('/api/worker/patch/claim', 'vol-bob-token', { worker: 'desktop' })).json();
+    assert.equal(claimBob.job.slug, 'patch-me');
+    assert.equal((await putMp3('vol-bob-token', patched)).status, 200);
+    const ok = await putMeta('vol-bob-token', { ...liveMeta, audioHash: sha256(patched), seconds: 602, paragraphs: [paragraphs[0], { anchor: 'p2', seconds: 32 }], paragraphsPatched: ['p2'] });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await readFile(join(root, 'audio', 'patch-me.mp3')), patched);
+    const meta = JSON.parse(await readFile(join(root, 'audio', 'patch-me.json'), 'utf8'));
+    assert.equal(meta.lastPatch.community, true);
+    assert.match(meta.lastPatch.worker, /^bob · desktop$/);
+    assert.deepEqual(backups, [['patch-me', 'paragraph-patch']]);
+    const after = JSON.parse(await readFile(join(data, 'patch-request.json'), 'utf8'));
+    assert.equal(after.items.length, 0);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

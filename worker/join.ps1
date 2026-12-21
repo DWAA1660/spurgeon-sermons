@@ -137,12 +137,34 @@ if (-not (Test-Path $Py)) {
   }
 }
 
+# Older installs predate the transcript gate used by paragraph repairs.
+& $Py -c "import faster_whisper" 2>$null
+if ($LASTEXITCODE -ne 0) {
+  Write-Host 'Installing faster-whisper (checks each repaired paragraph)...' -ForegroundColor Cyan
+  & $UvExe pip install --python $Py "faster-whisper>=1.2,<2"
+}
+
 # 5. Run worker at BelowNormal priority in this console (Ctrl+C to stop anytime)
+# SPURGEON_WORKER_MODE: auto (default) repairs queued paragraphs first, then renders a few new
+# sermons, and repeats; "patch" only repairs; "narrate" only renders new sermons.
+$mode = if ($env:SPURGEON_WORKER_MODE) { $env:SPURGEON_WORKER_MODE } else { 'auto' }
+$narrateBatch = if ($env:SPURGEON_NARRATE_BATCH) { $env:SPURGEON_NARRATE_BATCH } else { '2' }
 Write-Host ''
-Write-Host "Starting worker '$workerName' -> $Server (press Ctrl+C anytime to stop safely)" -ForegroundColor Cyan
-$Script = "$Base\app\scripts\narrate.py"
-$argsList = @(
-  '-u', $Script,
+Write-Host "Starting worker '$workerName' -> $Server in $mode mode (press Ctrl+C anytime to stop safely)" -ForegroundColor Cyan
+$deviceArgs = @()
+if (-not $useCuda) {
+  $deviceArgs = @('--device', 'cpu', '--cpu-threads', "$threads")
+}
+$patchArgs = @(
+  '-u', "$Base\app\scripts\patch_paragraphs.py",
+  '--server', $Server,
+  '--env-file', $EnvPath,
+  '--work-dir', "$Base\patch-work",
+  '--worker-name', $workerName,
+  '--poll-seconds', '20'
+) + $deviceArgs
+$narrateArgs = @(
+  '-u', "$Base\app\scripts\narrate.py",
   '--all', '--shuffle', '--stream-drafts', '--clean-work',
   '--batch-size', "$batchSize",
   '--server', $Server,
@@ -150,15 +172,27 @@ $argsList = @(
   '--library-dir', "$Base\library",
   '--work-dir', "$Base\work",
   '--worker-name', $workerName
-)
-if (-not $useCuda) {
-  $argsList += @('--device', 'cpu', '--cpu-threads', "$threads")
+) + $deviceArgs
+
+function Invoke-Worker([string[]]$argsList) {
+  $proc = Start-Process -FilePath $Py -ArgumentList $argsList -WorkingDirectory "$Base\app" -NoNewWindow -PassThru
+  try { $proc.PriorityClass = 'BelowNormal' } catch {}
+  try {
+    $proc.WaitForExit()
+  } finally {
+    if (-not $proc.HasExited) { $proc.Kill() }
+  }
 }
 
-$proc = Start-Process -FilePath $Py -ArgumentList $argsList -WorkingDirectory "$Base\app" -NoNewWindow -PassThru
-try { $proc.PriorityClass = 'BelowNormal' } catch {}
-try {
-  $proc.WaitForExit()
-} finally {
-  if (-not $proc.HasExited) { $proc.Kill() }
+switch ($mode) {
+  'patch' { Invoke-Worker $patchArgs }
+  'narrate' { Invoke-Worker $narrateArgs }
+  default {
+    while ($true) {
+      # Repairs to published audio come first; the patcher exits after 2 idle minutes.
+      Invoke-Worker ($patchArgs + @('--exit-when-idle', '120'))
+      Invoke-Worker ($narrateArgs + @('--limit', "$narrateBatch"))
+      Start-Sleep -Seconds 30
+    }
+  }
 }

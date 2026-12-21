@@ -139,19 +139,63 @@ elif [ "$USE_CUDA" -eq 1 ]; then
   fi
 fi
 
+# Older installs predate the transcript gate used by paragraph repairs.
+if ! "$PY" -c "import faster_whisper" >/dev/null 2>&1; then
+  echo "Installing faster-whisper (checks each repaired paragraph)..."
+  "$BASE/bin/uv" pip install --python "$PY" "faster-whisper>=1.2,<2" || true
+fi
+
+# SPURGEON_WORKER_MODE: auto (default) repairs queued paragraphs first, then renders a few
+# new sermons, and repeats; "patch" only repairs; "narrate" only renders new sermons.
+MODE="${SPURGEON_WORKER_MODE:-auto}"
+NARRATE_BATCH="${SPURGEON_NARRATE_BATCH:-2}"
+
 echo ""
-echo "Starting worker '$WORKER_NAME' -> $SERVER (press Ctrl+C anytime to stop safely)"
+echo "Starting worker '$WORKER_NAME' -> $SERVER in $MODE mode (press Ctrl+C anytime to stop safely)"
 EXTRA_ARGS=()
 if [ "$USE_CUDA" -eq 0 ]; then
   EXTRA_ARGS=(--device cpu --cpu-threads "$THREADS")
 fi
 
-exec nice -n 15 "$PY" -u "$BASE/app/scripts/narrate.py" \
-  --all --shuffle --stream-drafts --clean-work \
-  --batch-size "$BATCH_SIZE" \
-  --server "$SERVER" \
-  --env-file "$ENV_FILE" \
-  --library-dir "$BASE/library" \
-  --work-dir "$BASE/work" \
-  --worker-name "$WORKER_NAME" \
-  "${EXTRA_ARGS[@]}"
+run_patcher() {
+  nice -n 15 "$PY" -u "$BASE/app/scripts/patch_paragraphs.py" \
+    --server "$SERVER" \
+    --env-file "$ENV_FILE" \
+    --work-dir "$BASE/patch-work" \
+    --worker-name "$WORKER_NAME" \
+    --poll-seconds 20 \
+    "$@" \
+    "${EXTRA_ARGS[@]}"
+}
+
+run_narrator() {
+  nice -n 15 "$PY" -u "$BASE/app/scripts/narrate.py" \
+    --all --shuffle --stream-drafts --clean-work \
+    --batch-size "$BATCH_SIZE" \
+    --server "$SERVER" \
+    --env-file "$ENV_FILE" \
+    --library-dir "$BASE/library" \
+    --work-dir "$BASE/work" \
+    --worker-name "$WORKER_NAME" \
+    "$@" \
+    "${EXTRA_ARGS[@]}"
+}
+
+trap 'echo; echo "Worker stopped."; exit 0' INT TERM
+
+case "$MODE" in
+  patch)
+    run_patcher
+    ;;
+  narrate)
+    run_narrator
+    ;;
+  *)
+    while true; do
+      # Repairs to published audio come first; the patcher exits after 2 idle minutes.
+      run_patcher --exit-when-idle 120 || echo "Paragraph repair stopped with an error; continuing."
+      run_narrator --limit "$NARRATE_BATCH" || echo "Narration stopped with an error; continuing."
+      sleep 30
+    done
+    ;;
+esac

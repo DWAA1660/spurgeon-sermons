@@ -22,6 +22,7 @@ import gc
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -112,33 +113,129 @@ def encode_mp3(ffmpeg: str, samples: np.ndarray, dest: Path, title: str, credit:
     staged.replace(dest)
 
 
+SPLIT_TAIL = re.compile(r"(\w+)-\s*$")
+SPLIT_HEAD = re.compile(r"^([a-z]+)\b")
+ALL_CAPS = re.compile(r"\b(?![IVXLCDM]+\b)[A-Z]{3,}(?:[’'][A-Z]+)?\b")
+PATCH_CHUNK_CHARS = 235
+GATE_SEEDS = (None, 31, 433, 971, 2179)
+
+# Optional hooks set by run_remote_poll: a Whisper transcript gate and a per-clip callback
+# (used to renew the server lease and send heartbeats while slow CPU workers render).
+TRANSCRIPT_GATE = None
+ON_CLIP = None
+
+
+def patch_text(text: str) -> str:
+    """Text actually spoken for a patched paragraph: narrator rules plus no shouted capitals."""
+    spoken = narrate.spoken_text(text)
+    return ALL_CAPS.sub(lambda match: match[0].lower(), spoken)
+
+
+def join_split_words(sermon: dict, anchors: list[str]) -> list[str]:
+    """Rejoin words the source splits across paragraphs ("contin-" / "ued").
+
+    Re-rendering only one side leaves a stutter, so any patched paragraph that starts or
+    ends inside a split word pulls in its neighbour, and the whole word is spoken once,
+    at the start of the later paragraph. Block text in `sermon` is rewritten in place.
+    """
+    blocks = sermon.get("blocks") or []
+    position = {block["id"]: i for i, block in enumerate(blocks)}
+    wanted = set(anchors)
+    for anchor in list(anchors):
+        i = position.get(anchor)
+        if i is None:
+            continue
+        if i > 0 and SPLIT_HEAD.match(blocks[i]["text"]) and SPLIT_TAIL.search(blocks[i - 1]["text"]):
+            wanted.add(blocks[i - 1]["id"])
+        if i + 1 < len(blocks) and SPLIT_TAIL.search(blocks[i]["text"]) and SPLIT_HEAD.match(blocks[i + 1]["text"]):
+            wanted.add(blocks[i + 1]["id"])
+    ordered = [block["id"] for block in blocks if block["id"] in wanted]
+    for before, after in zip(ordered, ordered[1:]):
+        b, a = blocks[position[before]], blocks[position[after]]
+        if position[after] != position[before] + 1:
+            continue
+        tail, head = SPLIT_TAIL.search(b["text"]), SPLIT_HEAD.match(a["text"])
+        if tail and head:
+            b["text"] = b["text"][: tail.start()].rstrip()
+            a["text"] = tail[1] + a["text"]
+    return ordered + [a for a in anchors if a not in position]
+
+
+class TranscriptGate:
+    """Accept a synthesized clip only if Whisper hears the expected words, with no loops."""
+
+    def __init__(self, model_name: str = "small.en", cpu_threads: int = 3):
+        from faster_whisper import WhisperModel
+        import verify_audio
+        self.verify = verify_audio
+        self.asr = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=max(1, cpu_threads))
+
+    def check(self, samples: np.ndarray, text: str) -> tuple[bool, float]:
+        positions = np.arange(0, len(samples), 1.5)  # 24 kHz -> 16 kHz
+        speech = np.interp(positions, np.arange(len(samples)), samples).astype(np.float32)
+        segments, _ = self.asr.transcribe(speech, language="en", beam_size=3, temperature=0,
+                                          condition_on_previous_text=False, vad_filter=False)
+        heard = " ".join(segment.text.strip() for segment in segments)
+        expected_words = self.verify.normalize_words(text)
+        heard_words = self.verify.normalize_words(heard)
+        diff = self.verify.diff_expected_heard(expected_words, heard_words)
+        import difflib
+        tail = difflib.SequenceMatcher(a=expected_words[-4:], b=heard_words[-5:], autojunk=False).ratio()
+        passed = (
+            diff["ratio"] >= 0.89
+            and tail >= 0.64
+            and not diff["repetitions"]
+            and not diff["criticalFlips"]
+            and not any(
+                edit["kind"] in {"delete", "replace"}
+                and len(edit["expected"].split()) > len(edit["heard"].split()) + 2
+                for edit in diff["edits"]
+            )
+        )
+        return passed, diff["ratio"]
+
+
 def synthesize_paragraph(narrator_model, prompt, sermon: dict, anchor: str, ffmpeg: str) -> tuple[np.ndarray, float]:
-    """Synthesize all segments belonging to `anchor` with retry + silence trimming."""
-    all_segments = narrate.narration_segments(sermon)
-    para_segs = [seg for seg in all_segments if seg[0] == anchor]
-    if not para_segs:
+    """Synthesize one paragraph, retrying each chunk until it passes the checks."""
+    block = next((block for block in sermon.get("blocks") or [] if block["id"] == anchor), None)
+    if block is None:
         raise ValueError(f"Anchor {anchor} not found in sermon {sermon['id']}")
+    parts = list(narrate.split_text(patch_text(block["text"]), limit=PATCH_CHUNK_CHARS))
+    if len(parts) > 1 and len(parts[-1].split()) < 5:
+        parts[-2] = f"{parts[-2]} {parts.pop()}"
+    if not parts:
+        raise ValueError(f"No speakable text in {sermon['id']}:{anchor}")
 
     chunks = []
-    for idx, (_, text, kind, _) in enumerate(para_segs):
+    for idx, text in enumerate(parts):
         budget = narrate.token_budget(text)
-        clip = narrate.synthesize(narrator_model, prompt, text)
-        reason = narrate.clip_needs_retry(clip, text, budget)
-        for attempt in range(3):
-            if not reason:
-                break
-            print(f"    {sermon['id']}:{anchor} seg {idx + 1} {reason}; retry {attempt + 1}/3", flush=True)
-            clip = narrate.synthesize(narrator_model, prompt, text, seed=31 + idx + attempt * 1009)
+        accepted = None
+        for attempt, seed in enumerate(GATE_SEEDS, start=1):
+            clip = narrate.synthesize(narrator_model, prompt, text, seed=None if seed is None else seed + idx)
             reason = narrate.clip_needs_retry(clip, text, budget)
-        clip = narrate.trim_segment_silence(clip, SAMPLE_RATE)
-        if idx > 0:
+            if not reason:
+                clip = narrate.trim_segment_silence(clip, SAMPLE_RATE)
+                if TRANSCRIPT_GATE is None:
+                    accepted = clip
+                else:
+                    passed, score = TRANSCRIPT_GATE.check(clip, text)
+                    reason = None if passed else f"transcript {score:.3f}"
+                    if passed:
+                        accepted = clip
+            print(f"  {sermon['id']}:{anchor} clip {idx + 1}/{len(parts)} attempt {attempt}: "
+                  f"{'accepted' if accepted is not None else reason + ', retry'}", flush=True)
+            if ON_CLIP is not None:
+                ON_CLIP()
+            if accepted is not None:
+                break
+        if accepted is None:
+            raise ValueError(f"No clean take for {sermon['id']}:{anchor} clip {idx + 1} after {len(GATE_SEEDS)} attempts")
+        if chunks:
             chunks.append(np.zeros(int(round(SAMPLE_RATE * 0.11)), dtype=np.float32))
-        chunks.append(clip)
+        chunks.append(accepted)
 
-    raw = np.concatenate(chunks) if len(chunks) > 1 else chunks[0]
-    normed = normalize_clip(ffmpeg, raw)
-    # Append natural paragraph trailing pause (0.27s)
-    pause_after = 0.55 if para_segs[0][2] == "heading" else 0.27
+    normed = normalize_clip(ffmpeg, np.concatenate(chunks))
+    pause_after = 0.55 if block.get("type") == "heading" else 0.27
     padded = np.concatenate([normed, np.zeros(int(round(SAMPLE_RATE * pause_after)), dtype=np.float32)])
     return padded, pause_after
 
@@ -182,6 +279,7 @@ def patch_sermon_paragraphs(
 
     meta = json.loads(json_path.read_text(encoding="utf-8"))
     sermon = json.loads(sermon_path.read_text(encoding="utf-8"))
+    anchors = join_split_words(sermon, list(anchors))
     paras = meta.get("paragraphs") or []
     samples = decode_mp3(ffmpeg, mp3_path)
     fade_len = int(round(SAMPLE_RATE * FADE_MS / 1000))
@@ -316,8 +414,14 @@ def run_batch(items: list[dict], audio_dir: Path, library_dir: Path, reference: 
             write_json_atomic(status_path, status)
 
 
-def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_threads: int, poll_seconds: int, worker_name: str, backend: str = "auto"):
-    """Continuously poll a Spurgeon server for queued paragraph patches, fix on GPU/CPU, and upload."""
+def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_threads: int, poll_seconds: int, worker_name: str, backend: str = "auto",
+                    gate: bool = True, gate_model: str = "small.en", exit_when_idle: int = 0):
+    """Continuously poll a Spurgeon server for queued paragraph patches, fix on GPU/CPU, and upload.
+
+    With exit_when_idle > 0 the worker returns once the queue has stayed empty that many
+    seconds, so the volunteer script can go back to rendering new sermons.
+    """
+    global TRANSCRIPT_GATE, ON_CLIP
     if cpu_threads and not device.startswith("cuda"):
         torch.set_num_threads(cpu_threads)
     ffmpeg = get_ffmpeg()
@@ -329,7 +433,14 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
     reference_path = work_dir / "narrator-reference.wav"
 
     hub = narrate.RemoteHub(server, token, worker_name)
+    # Ask the server for work before loading several GiB of models.
+    if exit_when_idle > 0 and not peek_patch_queue(hub):
+        print(f"[{time.strftime('%H:%M:%S')}] No paragraph patches queued.", flush=True)
+        return 0
     hub.ensure_reference(reference_path)
+    if gate:
+        print(f"Loading transcript gate (faster-whisper {gate_model}, CPU)...", flush=True)
+        TRANSCRIPT_GATE = TranscriptGate(gate_model, cpu_threads=3 if device.startswith("cuda") else max(1, cpu_threads // 2))
 
     print(f"Loading Qwen3-TTS model on {device} (backend={backend})...", flush=True)
     narrator_model = narrate.model(narrate.BASE, device, backend=backend)
@@ -339,6 +450,24 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
     patched_count = 0
     error_count = 0
     idle_announced = False
+    idle_since = None
+    current = {"slug": None, "renewed": 0.0, "clips": 0}
+
+    def on_clip():
+        """Keep the 15-minute lease alive and show progress while a slow worker renders."""
+        current["clips"] += 1
+        slug = current["slug"]
+        if not slug or time.time() - current["renewed"] < 60:
+            return
+        current["renewed"] = time.time()
+        hub.heartbeat(slug, current["clips"], current["clips"] + 1)
+        try:
+            hub._request("POST", "/api/worker/patch/renew", data=json.dumps({"slug": slug}).encode("utf-8"),
+                         headers={"Content-Type": "application/json"}, timeout=20, retries=1)
+        except Exception as exc:
+            print(f"  lease renew failed for {slug}: {exc}", file=sys.stderr, flush=True)
+
+    ON_CLIP = on_clip
 
     while True:
         try:
@@ -353,12 +482,19 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
             )
             resp = json.loads(payload.decode("utf-8"))
         except Exception as exc:
+            if exit_when_idle > 0 and ("(401)" in str(exc) or "(403)" in str(exc)):
+                print(f"[{time.strftime('%H:%M:%S')}] This token cannot take paragraph repairs on {server}; skipping.", flush=True)
+                return patched_count
             print(f"[{time.strftime('%H:%M:%S')}] Poll error: {exc} — retrying in {poll_seconds}s", file=sys.stderr, flush=True)
             time.sleep(poll_seconds)
             continue
 
         job = resp.get("job")
         if not job:
+            idle_since = idle_since or time.time()
+            if exit_when_idle > 0 and time.time() - idle_since >= exit_when_idle:
+                print(f"[{time.strftime('%H:%M:%S')}] Patch queue empty; patched {patched_count}, errors {error_count}.", flush=True)
+                return patched_count
             if not idle_announced:
                 print(
                     f"[{time.strftime('%H:%M:%S')}] Queue empty (done: {patched_count} patched, {error_count} errors). Waiting for new sermons to patch...",
@@ -369,7 +505,10 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
             continue
 
         idle_announced = False
+        idle_since = None
         slug = job["slug"]
+        current.update(slug=slug, renewed=time.time(), clips=0)
+        hub.heartbeat(slug, 0, 1)
         anchors = job["anchors"]
         remaining = resp.get("remaining", 0)
         t0 = time.time()
@@ -409,6 +548,8 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
         except Exception as exc:
             error_count += 1
             print(f"[{time.strftime('%H:%M:%S')}] ERROR {slug}: {exc}", file=sys.stderr, flush=True)
+            if "(409)" in str(exc):
+                continue  # another worker owns this job now; nothing to report
             try:
                 fail_body = json.dumps({"slug": slug, "error": str(exc)[:300]}).encode("utf-8")
                 hub._request(
@@ -422,9 +563,20 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
             except Exception:
                 pass
         finally:
+            current["slug"] = None
             mp3_path.unlink(missing_ok=True)
             json_path.unlink(missing_ok=True)
             sermon_path.unlink(missing_ok=True)
+
+
+def peek_patch_queue(hub) -> bool:
+    """True when the server has (or may have) queued patches; avoids loading models for nothing."""
+    try:
+        _, _, payload = hub._request("GET", "/api/worker/patch/queue", timeout=30, retries=2)
+        return int(json.loads(payload.decode("utf-8")).get("remaining", 0)) > 0
+    except Exception as exc:
+        # Refused (token not allowed) or an older server without this endpoint: no repairs here.
+        return not any(code in str(exc) for code in ("(401)", "(403)", "(404)"))
 
 
 def main():
@@ -443,10 +595,19 @@ def main():
     parser.add_argument("--work-dir", type=Path, default=Path("/content/patch-work"), help="Temporary working directory for --server mode")
     parser.add_argument("--poll-seconds", type=int, default=15, help="Seconds between polls when the remote patch queue is empty")
     parser.add_argument("--worker-name", default=os.environ.get("SPURGEON_WORKER_NAME") or "colab-patcher", help="Worker label reported when claiming patch jobs")
+    parser.add_argument("--env-file", type=Path, help="File with SPURGEON_WORKER_TOKEN=... (as written by the volunteer join scripts)")
+    parser.add_argument("--no-gate", action="store_true", help="Skip the Whisper transcript check on each synthesized clip")
+    parser.add_argument("--gate-model", default="small.en", help="faster-whisper model used by the transcript gate")
+    parser.add_argument("--exit-when-idle", type=int, default=0, help="In --server mode, exit after the queue stays empty this many seconds")
     args = parser.parse_args()
 
     if args.server:
         token = (args.token or os.environ.get("SPURGEON_WORKER_TOKEN") or "").strip()
+        if not token and args.env_file and args.env_file.is_file():
+            for line in args.env_file.read_text(encoding="utf-8").splitlines():
+                key, _, value = line.partition("=")
+                if key.strip() == "SPURGEON_WORKER_TOKEN":
+                    token = value.strip()
         if not token:
             parser.error("--server requires --token or SPURGEON_WORKER_TOKEN")
         run_remote_poll(
@@ -458,6 +619,9 @@ def main():
             poll_seconds=max(3, args.poll_seconds),
             worker_name=args.worker_name,
             backend=args.backend,
+            gate=not args.no_gate,
+            gate_model=args.gate_model,
+            exit_when_idle=max(0, args.exit_when_idle),
         )
         return
 

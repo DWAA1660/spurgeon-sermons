@@ -182,8 +182,16 @@ def ordinal_to_words(n: int) -> str:
     return " ".join(tokens)
 
 
+SECTION_NUMERALS = {
+    "I": "One", "II": "Two", "III": "Three", "IV": "Four", "V": "Five",
+    "VI": "Six", "VII": "Seven", "VIII": "Eight", "IX": "Nine", "X": "Ten",
+}
+SECTION_NUMERAL_RE = re.compile(r"^(" + "|".join(sorted(SECTION_NUMERALS, key=len, reverse=True)) + r")\.\s+")
+
+
 def spoken_text(text: str) -> str:
     """Mirror scripts/narrate.py spoken_text() without importing torch/qwen_tts."""
+    text = SECTION_NUMERAL_RE.sub(lambda m: f"{SECTION_NUMERALS[m[1]]}. ", text)
     text = re.sub(r"\bC\s*\.\s*H\s*\.", "C H", text)
     titles = {"Rev": "Reverend", "Dr": "Doctor", "Mr": "Mister", "Mrs": "Missus"}
     text = re.sub(r"\b(Rev|Dr|Mr|Mrs)\.(?=\s+[A-Z])", lambda m: titles[m[1]], text)

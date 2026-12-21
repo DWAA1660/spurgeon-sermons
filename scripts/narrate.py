@@ -301,7 +301,16 @@ def split_text(text, limit=430):
         yield current
 
 
+SECTION_NUMERALS = {
+    "I": "One", "II": "Two", "III": "Three", "IV": "Four", "V": "Five",
+    "VI": "Six", "VII": "Seven", "VIII": "Eight", "IX": "Nine", "X": "Ten",
+}
+SECTION_NUMERAL = re.compile(r"^(" + "|".join(sorted(SECTION_NUMERALS, key=len, reverse=True)) + r")\.\s+")
+
+
 def spoken_text(text):
+    # Section headings such as "III. Now, thirdly" were read as letters ("Aye aye aye").
+    text = SECTION_NUMERAL.sub(lambda match: f"{SECTION_NUMERALS[match[1]]}. ", text)
     text = re.sub(r"\bC\s*\.\s*H\s*\.", "C H", text)
     titles = {"Rev": "Reverend", "Dr": "Doctor", "Mr": "Mister", "Mrs": "Missus"}
     text = re.sub(r"\b(Rev|Dr|Mr|Mrs)\.(?=\s+[A-Z])", lambda match: titles[match[1]], text)
@@ -575,6 +584,10 @@ def ordered_sermons(args, hub=None):
         titles = list(reversed(titles))
     if args.shuffle:
         random.shuffle(titles)
+    if hub and args.limit:
+        # Volunteers render in small batches; count only titles nobody has finished or claimed.
+        taken = hub.completed_slugs()
+        titles = [title for title in titles if title not in taken]
     return titles[:args.limit] if args.limit else titles
 
 
