@@ -196,3 +196,66 @@ test('community volunteers can patch only leased sermons, uploads are staged and
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('patch queue survives many simultaneous completions while the admin queues more', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'spurgeon-patch-many-'));
+  const root = join(dir, 'public');
+  const data = join(dir, 'data');
+  await mkdir(join(root, 'library', 'sermons'), { recursive: true });
+  await mkdir(join(root, 'audio'), { recursive: true });
+  await mkdir(join(dir, '.work'), { recursive: true });
+  await mkdir(data, { recursive: true });
+  const slugs = Array.from({ length: 30 }, (_, i) => `sermon-${i}`);
+  const sermon = slug => Buffer.from(JSON.stringify({ id: slug, blocks: [] }));
+  for (const slug of slugs) {
+    await writeFile(join(root, 'library', 'sermons', `${slug}.json`), sermon(slug));
+    await writeFile(join(root, 'audio', `${slug}.mp3`), Buffer.from(`ID3old-${slug}`));
+  }
+  // sermon-0 gets an extra anchor queued while its first repair is in flight.
+  await writeFile(join(data, 'patch-request.json'), JSON.stringify({ backup: false, items: slugs.map(slug => ({ slug, anchors: ['p2'] })) }));
+  const workerApi = createWorkerApi({ root, narrationWork: join(dir, '.work'), token: 'admin-token-many', dataDir: data });
+  const server = createServer(async (req, res) => {
+    try {
+      await workerApi.handle(req, res, new URL(req.url, 'http://localhost').pathname);
+    } catch (error) {
+      res.writeHead(error.status || 500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: error.message }));
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const headers = { Authorization: 'Bearer admin-token-many', 'Content-Type': 'application/json' };
+  const { readFile } = await import('node:fs/promises');
+  try {
+    const claims = await Promise.all(Array.from({ length: 20 }, (_, i) =>
+      fetch(`${base}/api/worker/patch/claim`, { method: 'POST', headers, body: JSON.stringify({ worker: `w${i}` }) }).then(r => r.json())));
+    const claimed = claims.map(c => c.job.slug);
+    assert.equal(new Set(claimed).size, 20, 'no job is handed to two workers');
+
+    const finish = async slug => {
+      const mp3 = Buffer.from(`ID3new-${slug}`);
+      const put = await fetch(`${base}/api/worker/patch/audio/${slug}.mp3`, { method: 'PUT', headers: { ...headers, 'Content-Type': 'audio/mpeg', 'X-Audio-Sha256': sha256(mp3) }, body: mp3 });
+      assert.equal(put.status, 200);
+      const meta = { id: slug, audioHash: sha256(mp3), sourceHash: sha256(sermon(slug)), paragraphs: [], paragraphsPatched: ['p2'] };
+      const res = await fetch(`${base}/api/worker/patch/audio/${slug}.json`, { method: 'PUT', headers, body: JSON.stringify(meta) });
+      assert.equal(res.status, 200);
+    };
+    const adminAdds = [
+      workerApi.mutatePatchQueue(q => ({ ...q, items: [...q.items.map(it => it.slug === 'sermon-0' ? { ...it, anchors: ['p2', 'p9'] } : it)] })),
+      workerApi.mutatePatchQueue(q => ({ ...q, items: [...q.items, { slug: 'new-a', anchors: ['p1'] }, { slug: 'new-b', anchors: ['p1'] }] })),
+    ];
+    await Promise.all([...claimed.map(finish), ...adminAdds]);
+
+    const queue = JSON.parse(await readFile(join(data, 'patch-request.json'), 'utf8'));
+    const left = Object.fromEntries(queue.items.map(it => [it.slug, it.anchors]));
+    const unclaimed = slugs.filter(s => !claimed.includes(s));
+    for (const slug of unclaimed) assert.deepEqual(left[slug], ['p2']);
+    for (const slug of claimed.filter(s => s !== 'sermon-0')) assert.equal(left[slug], undefined, `${slug} finished`);
+    assert.deepEqual(left['sermon-0'], claimed.includes('sermon-0') ? ['p9'] : ['p2', 'p9']);
+    assert.deepEqual(left['new-a'], ['p1']);
+    assert.deepEqual(left['new-b'], ['p1']);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

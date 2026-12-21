@@ -331,6 +331,7 @@ def main():
             "phase_started": time.time(),
             "respawn_at": None,
             "patched": 0,
+            "repairing": "",
             "proc": proc,
             "log_f": log_f,
             "reader": open(log_path, "r", errors="replace"),
@@ -358,8 +359,10 @@ def main():
         r"connectionerror|httperror|upload failed)",
         re.IGNORECASE,
     )
+    clip_prog_re = re.compile(r"^\s*(\S+?):(\S+) clip (\d+)/(\d+) attempt (\d+): (accepted|.*retry)")
+    patching_re = re.compile(r"Patching (\S+) \(([^)]*)\)")
     print_keywords = (
-        "Published", "Already", "Loading", "faster-qwen3-tts",
+        "Published", "Loading", "faster-qwen3-tts",
         "unavailable", "needs retry", "Error", "Traceback", "OutOfMemory",
         "Patching ", "Uploaded patched", "ERROR", "Patch queue empty",
         "No paragraph patches", "cannot take paragraph repairs",
@@ -425,7 +428,7 @@ def main():
 
         prog = " | ".join(
             f"W{i}[G{s['gpu_index']}]:"
-            + ("repair" if s["phase"] == "patch" else f"{s['cur_seg']}/{s['tot_seg']}")
+            + (f"repair {s['repairing'] or 'waiting'}" if s["phase"] == "patch" else f"{s['cur_seg']}/{s['tot_seg']}")
             + f"({s['published']}p/{s['patched']}r)"
             for i, s in state.items()
         )
@@ -478,6 +481,14 @@ def main():
                             st["published"] += 1
                         if "uploaded patched " in low:
                             st["patched"] += 1
+                            st["repairing"] = ""
+                        pm = patching_re.search(line)
+                        if pm:
+                            st["repairing"] = pm.group(1)[:28]
+                        cm = clip_prog_re.search(line)
+                        if cm:
+                            st["repairing"] = (f"{cm.group(1)[:28]} {cm.group(2)} clip {cm.group(3)}/{cm.group(4)}"
+                                               + ("" if cm.group(6) == "accepted" else f" take {int(cm.group(5)) + 1}"))
                         if "already" in low:
                             st["skipped"] += 1
                         if "needs retry" in low or "unavailable" in low:

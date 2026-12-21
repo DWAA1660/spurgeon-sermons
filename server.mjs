@@ -475,24 +475,21 @@ async function accountApi(request, response, path, url = new URL(request.url, 'h
     }
     if (!items.length) return json(response, 400, { error: 'Provide at least one { slug, anchors } entry' });
     const backup = input?.backup !== false;
-    const reqPath = join(data, 'patch-request.json');
-    const staged = join(data, 'patch-request.tmp.json');
-    const mergedMap = new Map();
-    try {
-      const existingReq = JSON.parse(await readFile(reqPath, 'utf8'));
-      for (const it of Array.isArray(existingReq?.items) ? existingReq.items : []) {
+    // Merge through the worker API so this never races workers removing finished jobs.
+    const { items: mergedItems } = await workerApi.mutatePatchQueue(existing => {
+      const mergedMap = new Map();
+      for (const it of existing.items) {
         if (it?.slug && Array.isArray(it.anchors) && it.anchors.length) {
           mergedMap.set(it.slug, new Set(it.anchors));
         }
       }
-    } catch {}
-    for (const it of items) {
-      if (!mergedMap.has(it.slug)) mergedMap.set(it.slug, new Set());
-      for (const a of it.anchors) mergedMap.get(it.slug).add(a);
-    }
-    const mergedItems = [...mergedMap.entries()].map(([slug, set]) => ({ slug, anchors: [...set].sort() }));
-    await writeFile(staged, JSON.stringify({ requestedAt: Date.now(), backup, items: mergedItems }, null, 2), 'utf8');
-    await rename(staged, reqPath);
+      for (const it of items) {
+        if (!mergedMap.has(it.slug)) mergedMap.set(it.slug, new Set());
+        for (const a of it.anchors) mergedMap.get(it.slug).add(a);
+      }
+      const merged = [...mergedMap.entries()].map(([slug, set]) => ({ slug, anchors: [...set].sort() }));
+      return { requestedAt: Date.now(), backup, items: merged };
+    });
     const initialStatus = {
       running: true,
       startedAt: Date.now(),

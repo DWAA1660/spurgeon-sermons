@@ -128,12 +128,45 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
   async function writePatchQueue(payload) {
     if (!dataDir) return;
     const reqPath = join(dataDir, 'patch-request.json');
-    const staged = join(dataDir, 'patch-request.tmp.json');
+    const staged = join(dataDir, `patch-request.${randomBytes(6).toString('hex')}.tmp`);
     await writeFile(staged, JSON.stringify(payload, null, 2), 'utf8');
     await rename(staged, reqPath);
   }
 
-  async function updatePatchStatus(mutator) {
+  // Many workers finish jobs every few seconds while the admin may be queueing more, so every
+  // read-modify-write of the queue and status files runs one at a time.
+  let patchQueueChain = Promise.resolve();
+  function serialize(task) {
+    const run = patchQueueChain.then(task, task);
+    patchQueueChain = run.catch(() => {});
+    return run;
+  }
+
+  function mutatePatchQueue(mutator) {
+    return serialize(async () => {
+      const q = await readPatchQueue();
+      const next = await mutator(q);
+      if (next) await writePatchQueue(next);
+      return next || q;
+    });
+  }
+
+  // Remove the anchors a worker just handled; anchors the admin added meanwhile stay queued.
+  function withoutHandled(items, slug, handled) {
+    const done = new Set(handled || []);
+    return items.flatMap(it => {
+      if (it?.slug !== slug) return [it];
+      if (!done.size) return [];
+      const left = (it.anchors || []).filter(a => !done.has(a));
+      return left.length ? [{ ...it, anchors: left }] : [];
+    });
+  }
+
+  function updatePatchStatus(mutator) {
+    return serialize(() => writePatchStatus(mutator));
+  }
+
+  async function writePatchStatus(mutator) {
     if (!dataDir) return null;
     const statusPath = join(dataDir, 'patch-status.json');
     let cur = { running: false, startedAt: Date.now(), finishedAt: null, total: 0, processed: 0, patched: 0, errors: 0, current: null, log: [] };
@@ -142,7 +175,7 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
     } catch {}
     mutator(cur);
     if (Array.isArray(cur.log) && cur.log.length > 60) cur.log = cur.log.slice(-60);
-    const staged = join(dataDir, 'patch-status.tmp.json');
+    const staged = join(dataDir, `patch-status.${randomBytes(6).toString('hex')}.tmp`);
     await writeFile(staged, JSON.stringify(cur, null, 2), 'utf8');
     await rename(staged, statusPath);
     return cur;
@@ -370,7 +403,7 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
       if (!next) {
         return json(response, 200, { job: null, remaining: pending.length, leased: patchLeases.size });
       }
-      patchLeases.set(next.slug, { worker: workerName, owner: leaseOwner(auth), expiresAt: now + PATCH_LEASE_MS });
+      patchLeases.set(next.slug, { worker: workerName, owner: leaseOwner(auth), anchors: [...next.anchors], expiresAt: now + PATCH_LEASE_MS });
       await updatePatchStatus(st => {
         st.running = true;
         st.finishedAt = null;
@@ -406,20 +439,19 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
       if (!slugPattern.test(slug)) return json(response, 400, { error: 'Invalid slug' });
       if (!holdsLease(auth, slug)) return json(response, 409, { error: 'Lease is no longer held by this worker' });
       patchLeases.delete(slug);
-      const q = await readPatchQueue();
-      const failedItem = q.items.find(it => it?.slug === slug);
-      let remainingItems = q.items.filter(it => it?.slug !== slug);
       // A community worker's failure only sends the job to the back of the queue so another
       // worker can try it; the job is dropped after three failures, or at once for an admin.
       const failures = (patchFailures.get(slug) || 0) + 1;
-      const requeue = Boolean(failedItem) && !isPatchAdmin(auth) && failures < MAX_COMMUNITY_PATCH_FAILURES;
-      if (requeue) {
-        patchFailures.set(slug, failures);
-        remainingItems = [...remainingItems, failedItem];
-      } else {
-        patchFailures.delete(slug);
-      }
-      await writePatchQueue({ ...q, items: remainingItems });
+      let requeue = false;
+      const { items: remainingItems } = await mutatePatchQueue(q => {
+        const failedItem = q.items.find(it => it?.slug === slug);
+        let items = q.items.filter(it => it?.slug !== slug);
+        requeue = Boolean(failedItem) && !isPatchAdmin(auth) && failures < MAX_COMMUNITY_PATCH_FAILURES;
+        if (requeue) items = [...items, failedItem];
+        return { ...q, items };
+      });
+      if (requeue) patchFailures.set(slug, failures);
+      else patchFailures.delete(slug);
       await updatePatchStatus(st => {
         if (!requeue) st.processed = (st.processed || 0) + 1;
         st.errors = (st.errors || 0) + 1;
@@ -524,10 +556,9 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
       await writeFile(tempMeta, JSON.stringify(record, null, 2), 'utf8');
       await rename(tempMeta, join(audioDir, `${slug}.json`));
       patchFailures.delete(slug);
+      const handled = patchLeases.get(slug)?.anchors;
       patchLeases.delete(slug);
-      const q = await readPatchQueue();
-      const remainingItems = q.items.filter(it => it?.slug !== slug);
-      await writePatchQueue({ ...q, items: remainingItems });
+      const { items: remainingItems } = await mutatePatchQueue(q => ({ ...q, items: withoutHandled(q.items, slug, handled) }));
       await updatePatchStatus(st => {
         st.processed = (st.processed || 0) + 1;
         st.patched = (st.patched || 0) + 1;
@@ -545,5 +576,5 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
     return json(response, 404, { error: 'Not found' });
   }
 
-  return { handle, activeWorkers };
+  return { handle, activeWorkers, mutatePatchQueue };
 }
