@@ -52,6 +52,8 @@ The web server uses the collection’s synthetic narrator WAV at `.work/narratio
 
 On the host, `node scripts/review-narration.mjs list` shows pending submissions and their MP3 paths. After listening, run `node scripts/review-narration.mjs approve <slug>` to publish a reviewed recording or `node scripts/review-narration.mjs reject <slug>` to return the sermon to the queue.
 
+The live narration monitor is at `/admin`. It shows worker heartbeats, rendering progress, upload bytes, and recordings awaiting review. A heartbeat is marked overdue after three minutes, and abandoned jobs return to the queue when their 12-minute lease expires. On the host, use `node scripts/review-narration.mjs grant-monitor <account-email>` to grant monitor access to an existing account, or `revoke-monitor <account-email>` to remove it.
+
 ## Content sources
 
 - Text and index data come from [The Sermon Archive](https://thesermonarchive.org/data/), which identifies the text as public domain and publishes its metadata under CC0. Individual sermon records preserve attribution and source links.

@@ -16,7 +16,13 @@ db.exec('PRAGMA busy_timeout = 5000');
 const [action = 'list', slug] = process.argv.slice(2);
 const pending = db.prepare('SELECT * FROM narration_job WHERE submitted IS NOT NULL AND published IS NULL');
 
-if (action === 'list') {
+if (action === 'grant-monitor' || action === 'revoke-monitor') {
+  const account = db.prepare('SELECT id FROM account WHERE email = ?').get(slug?.trim().toLowerCase() || '');
+  if (!account) throw new Error('No account was found for that email');
+  if (action === 'grant-monitor') db.prepare('INSERT OR IGNORE INTO narration_admin VALUES (?)').run(account.id);
+  else db.prepare('DELETE FROM narration_admin WHERE account = ?').run(account.id);
+  console.log(action === 'grant-monitor' ? 'Narration monitor access granted' : 'Narration monitor access revoked');
+} else if (action === 'list') {
   for (const row of pending.all()) console.log(`${row.slug}\t${join(stage, `${row.upload}.mp3`)}`);
 } else {
   if (!validNarrationSlug(slug) || !['approve', 'reject'].includes(action)) {

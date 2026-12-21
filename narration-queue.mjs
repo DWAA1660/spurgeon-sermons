@@ -7,6 +7,9 @@ import { pipeline } from 'node:stream/promises';
 
 const hour = 60 * 60 * 1000;
 const leaseTime = 12 * 60 * 1000;
+const staleHeartbeat = 3 * 60 * 1000;
+const staleProgress = 15 * 60 * 1000;
+const phases = new Set(['loading', 'rendering', 'encoding', 'uploading']);
 const maxAudioBytes = 240 * 1024 * 1024;
 const maxChunkBytes = 8 * 1024 * 1024;
 const slugPattern = /^[a-z0-9-]{1,180}$/;
@@ -27,6 +30,9 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
       account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
       digest TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS narration_admin (
+      account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS narration_job (
       slug TEXT PRIMARY KEY, owner INTEGER REFERENCES account(id) ON DELETE SET NULL,
       worker TEXT, grant TEXT, lease TEXT UNIQUE, lease_until INTEGER NOT NULL DEFAULT 0,
@@ -34,19 +40,27 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
       manifest TEXT, submitted INTEGER, published INTEGER
     );
   `);
+  const columns = new Set(db.prepare('PRAGMA table_info(narration_job)').all().map(column => column.name));
+  for (const [name, type] of [['heartbeat_at', 'INTEGER'], ['progress_at', 'INTEGER'], ['phase', 'TEXT'], ['segments_done', 'INTEGER'], ['segments_total', 'INTEGER']]) {
+    if (!columns.has(name)) db.exec(`ALTER TABLE narration_job ADD COLUMN ${name} ${type}`);
+  }
+  db.prepare('UPDATE narration_job SET heartbeat_at = lease_until - ? WHERE heartbeat_at IS NULL AND lease_until > 0 AND submitted IS NULL').run(leaseTime);
   const stage = join(data, 'narration-staging');
   const audioDir = join(root, 'audio');
   const sourcePath = slug => join(root, 'library', 'sermons', `${slug}.json`);
   const getJob = db.prepare('SELECT * FROM narration_job WHERE slug = ?');
+  const hasAdmin = db.prepare('SELECT 1 FROM narration_admin WHERE account = ?');
+  const isAdmin = account => Boolean(account && hasAdmin.get(account.id));
   const findGrant = db.prepare('SELECT account, digest, expires FROM narration_grant WHERE digest = ? AND expires > ?');
   const activeForWorker = db.prepare('SELECT * FROM narration_job WHERE grant = ? AND worker = ? AND submitted IS NULL AND lease_until > ?');
   const countLeases = db.prepare('SELECT count(*) AS count FROM narration_job WHERE grant = ? AND submitted IS NULL AND lease_until > ?');
   const reserve = db.prepare(`
-    INSERT INTO narration_job(slug, owner, worker, grant, lease, lease_until, source_hash, reference_hash)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO narration_job(slug, owner, worker, grant, lease, lease_until, source_hash, reference_hash, heartbeat_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(slug) DO UPDATE SET owner=excluded.owner, worker=excluded.worker, grant=excluded.grant,
       lease=excluded.lease, lease_until=excluded.lease_until, source_hash=excluded.source_hash,
-      reference_hash=excluded.reference_hash, upload=NULL, bytes=NULL, total_bytes=NULL`);
+      reference_hash=excluded.reference_hash, heartbeat_at=excluded.heartbeat_at, progress_at=NULL,
+      phase=NULL, segments_done=NULL, segments_total=NULL, upload=NULL, bytes=NULL, total_bytes=NULL`);
   const releaseGrant = db.prepare('UPDATE narration_job SET lease_until = 0 WHERE owner = ? AND submitted IS NULL');
   const uploads = new Set();
   const enabled = () => Boolean(reference && existsSync(reference) && origin);
@@ -114,7 +128,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
         remaining++;
         if (job || (prev?.owner !== null && prev?.lease_until > now)) continue;
         const sourceHash = digest(readFileSync(sourcePath(item.id)));
-        reserve.run(item.id, grant.account, worker, grant.digest, random(24), now + leaseTime, sourceHash, digest(voice));
+        reserve.run(item.id, grant.account, worker, grant.digest, random(24), now + leaseTime, sourceHash, digest(voice), now);
         if (prev?.upload) oldUploads.push(prev.upload);
         job = describe(getJob.get(item.id));
       }
@@ -180,8 +194,8 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
         await pipeline(createReadStream(chunkPath), createWriteStream(target, { flags: 'a' }));
       }
       leaseFor(slug, request, grant);
-      db.prepare('UPDATE narration_job SET upload = ?, bytes = ?, total_bytes = ? WHERE slug = ?')
-        .run(id, offset + length, total, slug);
+      db.prepare("UPDATE narration_job SET upload = ?, bytes = ?, total_bytes = ?, phase = 'uploading', progress_at = ? WHERE slug = ?")
+        .run(id, offset + length, total, Date.now(), slug);
       return { received: offset + length };
     } catch (error) {
       if (wroteTarget) {
@@ -234,9 +248,63 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     return { submitted: true };
   }
 
+  async function adminStatus() {
+    const [catalog, files] = await Promise.all([
+      readFile(join(root, 'library', 'catalog.json')).then(JSON.parse),
+      readdir(audioDir).catch(error => { if (error.code === 'ENOENT') return []; throw error; }),
+    ]);
+    const available = new Set(files);
+    const jobs = new Map(db.prepare('SELECT slug, owner, lease_until, heartbeat_at, progress_at, phase, segments_done, segments_total, bytes, total_bytes, submitted, published FROM narration_job').all().map(row => [row.slug, row]));
+    const now = Date.now();
+    const rows = [];
+    const counts = { queued: 0, active: 0, stalled: 0, review: 0, published: 0 };
+    for (const { id, title, linkOnly } of catalog.items) {
+      if (!validNarrationSlug(id) || linkOnly) continue;
+      const job = jobs.get(id);
+      const onSite = available.has(`${id}.mp3`) && available.has(`${id}.json`);
+      if (onSite && !job) continue;
+      const heartbeat = job?.heartbeat_at ?? null;
+      const active = job?.owner != null && job.lease_until > now;
+      const stalled = active && heartbeat !== null && now - heartbeat >= staleHeartbeat;
+      const state = onSite || job?.published ? 'published' : job?.submitted ? 'review' :
+        stalled ? 'stalled' : active ? 'active' : 'queued';
+      counts[state]++;
+      rows.push({
+        slug: id, title, state, heartbeatAt: heartbeat, phase: job?.phase ?? null,
+        leaseExpired: Boolean(job && job.lease_until > 0 && job.lease_until <= now && !job.submitted),
+        progressAt: job?.progress_at ?? null,
+        progressLate: Boolean(active && job.progress_at !== null && now - job.progress_at >= staleProgress),
+        segmentsDone: job?.segments_done ?? null, segmentsTotal: job?.segments_total ?? null,
+        bytes: job?.bytes ?? null, totalBytes: job?.total_bytes ?? null, submittedAt: job?.submitted ?? null,
+      });
+    }
+    const order = ['stalled', 'active', 'review', 'queued', 'published'];
+    rows.sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state));
+    return { checkedAt: now, counts, rows };
+  }
+
+  function renew(job, input) {
+    const now = Date.now();
+    const phase = job.bytes > 0 ? 'uploading' : phases.has(input?.phase) ? input.phase : job.phase;
+    const validSegments = phase === 'rendering' && Number.isSafeInteger(input?.segmentsTotal) &&
+      Number.isSafeInteger(input.segmentsDone) && input.segmentsTotal > 0 && input.segmentsTotal <= 20000 &&
+      input.segmentsDone >= 0 && input.segmentsDone <= input.segmentsTotal;
+    const done = validSegments ? input.segmentsDone : job.segments_done;
+    const total = validSegments ? input.segmentsTotal : job.segments_total;
+    const changed = phase !== job.phase || done !== job.segments_done || total !== job.segments_total;
+    db.prepare('UPDATE narration_job SET lease_until = ?, heartbeat_at = ?, phase = ?, progress_at = ?, segments_done = ?, segments_total = ? WHERE slug = ?')
+      .run(now + leaseTime, now, phase, changed ? now : job.progress_at, done, total, job.slug);
+  }
+
   async function handle(request, response, path, account) {
     const route = path.slice('/api/narration/'.length);
-    if (route === 'availability' && request.method === 'GET') return json(response, 200, { enabled: enabled() });
+    if (route === 'availability' && request.method === 'GET') return json(response, 200, { enabled: enabled(), admin: isAdmin(account) });
+    if (route === 'admin/status') {
+      if (!account) throw fail(401, 'Sign in as an administrator');
+      if (!isAdmin(account)) throw fail(403, 'Administrator access required');
+      if (request.method !== 'GET') throw fail(405, 'Method unavailable');
+      return json(response, 200, await adminStatus());
+    }
     if (!enabled()) return json(response, 503, { error: 'Narration workers are unavailable' });
     if (route === 'notebook' || route === 'code' || route === 'revoke') {
       if (!account) throw fail(401, 'Sign in to contribute');
@@ -278,10 +346,10 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     if (operation === 'audio' && request.method === 'PUT') return json(response, 200, await receiveAudio(request, slug, grant));
     if (request.method !== 'POST' || operation === 'audio') throw fail(405, 'Method unavailable');
     if (operation === 'complete') return json(response, 200, await complete(request, slug, grant));
-    await body(request);
+    const input = await body(request);
     const job = leaseFor(slug, request, grant);
-    db.prepare('UPDATE narration_job SET lease_until = ? WHERE slug = ?')
-      .run(operation === 'heartbeat' ? Date.now() + leaseTime : 0, job.slug);
+    if (operation === 'heartbeat') renew(job, input);
+    else db.prepare('UPDATE narration_job SET lease_until = 0 WHERE slug = ?').run(job.slug);
     return json(response, 200, { ok: true });
   }
 

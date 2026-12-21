@@ -51,6 +51,9 @@ test('signed-in workers share leases and upload recordings for private review', 
     return { status: res.status, ...(await res.json()) };
   };
   assert.equal((await request('notebook', 'GET')).status, 401);
+  assert.equal((await request('admin/status', 'GET')).status, 401);
+  assert.equal((await request('admin/status', 'GET', account(1))).status, 403);
+  db.prepare('INSERT INTO narration_admin VALUES (2)').run();
   const notebook = await request('notebook', 'GET', account(1));
   assert.equal(notebook.status, 200);
   assert.match(notebook.headers.get('content-disposition'), /spurgeon-account-linked-worker\.ipynb/);
@@ -74,6 +77,14 @@ test('signed-in workers share leases and upload recordings for private review', 
   const { slug, lease, sourceHash, referenceHash } = first.job;
   const auth = { ...a, 'X-Narration-Lease': lease };
   assert.equal((await post(`jobs/${slug}/heartbeat`, { ...b, 'X-Narration-Lease': lease })).status, 409);
+  assert.equal((await post(`jobs/${slug}/heartbeat`, auth, { phase: 'rendering', segmentsDone: 6, segmentsTotal: 12 })).status, 200);
+  db.prepare('UPDATE narration_job SET heartbeat_at = ? WHERE slug = ?').run(Date.now() - 4 * 60000, slug);
+  const monitor = () => request('admin/status', 'GET', account(2)).then(response => response.json());
+  const stalled = (await monitor()).rows.find(row => row.slug === slug);
+  assert.equal(stalled.state, 'stalled');
+  assert.equal(stalled.segmentsDone, 6);
+  assert.equal(stalled.segmentsTotal, 12);
+  assert.equal(stalled.lease, undefined);
   assert.equal((await post(`jobs/${slug}/heartbeat`, auth)).status, 200);
 
   const mp3 = Buffer.from('ID3fakeMP3data');
@@ -96,6 +107,9 @@ test('signed-in workers share leases and upload recordings for private review', 
   assert.equal((await post(`jobs/${slug}/complete`, auth, { ...record, sourceHash: 'a'.repeat(64) })).status, 400);
   assert.equal((await post(`jobs/${slug}/complete`, auth, record)).submitted, true);
   assert.equal((await post(`jobs/${slug}/complete`, auth, record)).submitted, true);
+  const reviewed = (await monitor()).rows.find(row => row.slug === slug);
+  assert.equal(reviewed.state, 'review');
+  assert.equal(reviewed.bytes, mp3.length);
   assert.deepEqual(await readdir(join(root, 'audio')), ['already-recorded.json', 'already-recorded.mp3']);
   const staged = db.prepare('SELECT upload, manifest FROM narration_job WHERE slug = ?').get(slug);
   assert.deepEqual(await readFile(join(data, 'narration-staging', `${staged.upload}.mp3`)), mp3);

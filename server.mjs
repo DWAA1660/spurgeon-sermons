@@ -309,7 +309,7 @@ async function staticFile(request, response, path) {
 }
 
 // Paths the single-page app answers itself.
-const appRoutes = /^\/(?:|sermon\/[a-z0-9-]+\/?|privacy\/?|delete-account\/?|terms\/?)$/;
+const appRoutes = /^\/(?:|sermon\/[a-z0-9-]+\/?|privacy\/?|delete-account\/?|terms\/?|admin\/?)$/;
 
 const server = createServer(async (request, response) => {
   response.setHeader('X-Content-Type-Options', 'nosniff');

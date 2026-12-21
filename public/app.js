@@ -615,6 +615,7 @@ function parseRoute() {
   if (!location.hash || location.hash === '#') {
     if (path === '/privacy') return { page: 'privacy' };
     if (path === '/terms') return { page: 'privacy' };
+    if (path === '/admin') return { page: 'admin' };
     if (path === '/delete-account') return { page: 'delete-account' };
     const direct = /^\/sermon\/([a-z0-9-]+)$/.exec(path);
     if (direct) return { page: 'sermon', a: direct[1] };
@@ -634,7 +635,7 @@ async function render({ keepScroll = false } = {}) {
   const current = ++renderId;
   const route = parseRoute();
   setNav(route.page);
-  const views = { home: homeView, browse: browseView, volume: volumeView, book: bookView, year: yearView, search: searchView, library: libraryView, queue: queueView, sermon: sermonView, account: accountView, privacy: privacyView, 'delete-account': deleteAccountView };
+  const views = { home: homeView, browse: browseView, volume: volumeView, book: bookView, year: yearView, search: searchView, library: libraryView, queue: queueView, sermon: sermonView, account: accountView, admin: adminView, privacy: privacyView, 'delete-account': deleteAccountView };
   const view = views[route.page] || homeView;
   if (route.page !== 'sermon') reading = null;
   const y = keepScroll ? window.scrollY : route.page === 'sermon' ? 0 : scrollMemory.get(location.hash);
@@ -1136,6 +1137,50 @@ function followAlong(force = false) {
 }
 
 // ── Account ──
+async function adminView(_, current) {
+  document.title = 'Narration monitor · Spurgeon’s Sermons';
+  main.innerHTML = `${pageHead('Narration monitor', 'Refreshes every 15 seconds.')}
+    <p class="muted small" data-monitor-status role="status">Checking the queue…</p>
+    <div data-monitor-rows></div>`;
+  const status = $('[data-monitor-status]');
+  const result = $('[data-monitor-rows]');
+  const labels = { stalled: 'Heartbeat overdue', active: 'Worker connected', review: 'Awaiting review', queued: 'Queued', published: 'Published' };
+  const phases = { loading: 'Loading Qwen', rendering: 'Rendering', encoding: 'Encoding', uploading: 'Uploading' };
+  const mb = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+  async function refresh() {
+    if (renderId !== current) return;
+    let delay = 15000;
+    try {
+      const data = await S.request('/api/narration/admin/status');
+      if (renderId !== current) return;
+      status.textContent = `Updated ${new Date(data.checkedAt).toLocaleTimeString()}`;
+      result.innerHTML = `<section class="panel"><div class="stat-row">${Object.entries(labels).map(([key, label]) => `<div class="stat"><strong>${data.counts[key]}</strong><small>${label}</small></div>`).join('')}</div></section>
+        ${data.rows.map(row => {
+          const info = [
+            row.leaseExpired ? 'Previous worker’s lease expired' : null,
+            (row.state === 'active' || row.state === 'stalled') && phases[row.phase],
+            row.heartbeatAt && (row.state === 'active' || row.state === 'stalled') && `Last heartbeat ${relativeTime(row.heartbeatAt)}`,
+            row.progressLate && 'No progress update in 15 minutes',
+            row.segmentsTotal && `${row.segmentsDone} of ${row.segmentsTotal} segments`,
+            row.totalBytes && `${mb.format(row.bytes / 1000000)} of ${mb.format(row.totalBytes / 1000000)} MB uploaded`,
+            row.submittedAt && `Submitted ${relativeTime(row.submittedAt)}`,
+          ].filter(Boolean);
+          return `<section class="panel"><h2>${escape(row.title || row.slug)}</h2><strong>${labels[row.state]}</strong>
+            ${info.length ? `<p class="muted small">${info.map(escape).join(' · ')}</p>` : ''}</section>`;
+        }).join('')}`;
+    } catch (error) {
+      if (renderId !== current) return;
+      status.textContent = error.message;
+      if (error.status === 401 || error.status === 403) {
+        result.innerHTML = '<a class="btn ghost" href="/#account">Go to Account</a>';
+        delay = 0;
+      }
+    }
+    if (delay) setTimeout(refresh, delay);
+  }
+  await refresh();
+}
+
 function accountView() {
   document.title = 'Account · Spurgeon’s Sermons';
   const st = stats();
@@ -1165,14 +1210,16 @@ function accountView() {
         <p class="muted">Upload a fresh copy of the account-linked notebook to Colab. Older notebooks that clone the GitHub repository can fail with a missing <code>scripts/narrate.py</code> error.</p>
         <div class="btn-row"><a class="btn ghost" href="/api/narration/notebook" download>${icon('download')} Download account-linked notebook</a>
         <button type="button" class="btn ghost" data-action="narration-code">Generate worker code</button>
-        <button type="button" class="btn ghost" data-action="narration-revoke">Revoke worker code</button></div>
+        <button type="button" class="btn ghost" data-action="narration-revoke">Revoke worker code</button>
+        <a class="btn ghost" href="/admin" data-narration-admin hidden>Narration monitor</a></div>
       </section>` : ''}
       ${settingsHtml}
       <section class="panel danger-zone"><h2>Delete account</h2><p class="muted">Permanently deletes your account, progress, saved sermons and notes from our server.</p><button type="button" class="btn danger" data-action="delete-account">Delete my account</button></section>
       ${about}`;
     const contribution = $('[data-narration-contribute]');
-    if (contribution) S.request('/api/narration/availability').then(({ enabled }) => {
-      contribution.hidden = !enabled;
+    if (contribution) S.request('/api/narration/availability').then(({ enabled, admin }) => {
+      contribution.hidden = !(enabled || admin);
+      contribution.querySelector('[data-narration-admin]').hidden = !admin;
     }).catch(() => {});
   } else {
     main.innerHTML = `${pageHead('Account')}

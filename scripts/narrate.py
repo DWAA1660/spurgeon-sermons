@@ -255,7 +255,7 @@ def synthesize_batch_safe(narrator, prompt, lines):
     return synthesize_batch_safe(narrator, prompt, lines[:mid]) + synthesize_batch_safe(narrator, prompt, lines[mid:])
 
 
-def assemble(narrator, prompt, origin, work, reference_sha, batch_size, check_lease):
+def assemble(narrator, prompt, origin, work, reference_sha, batch_size, check_lease, progress=lambda *_: None):
     sermon = json.loads(origin.read_text(encoding="utf-8"))
     slug = sermon["id"]
     segments = narration_segments(sermon)
@@ -276,6 +276,7 @@ def assemble(narrator, prompt, origin, work, reference_sha, batch_size, check_le
     if batch_size > 1 and len(pending) > batch_size:
         pending.sort(key=lambda item: len(item[1]))
     done_count = len(segments) - len(pending)
+    progress("rendering", done_count, len(segments))
     for offset in range(0, len(pending), batch_size):
         check_lease()
         batch = pending[offset : offset + batch_size]
@@ -293,6 +294,8 @@ def assemble(narrator, prompt, origin, work, reference_sha, batch_size, check_le
                 reason = clip_needs_retry(clip, text, seg_budget)
             write_segment(folder / f"{index:05d}.wav", clip)
         done_count += len(batch)
+        progress("rendering", done_count, len(segments))
     check_lease()
+    progress("encoding", done_count, len(segments))
     write_draft(sermon, origin, folder, segments, reference_sha)
     return manifest

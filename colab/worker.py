@@ -69,11 +69,16 @@ def run_gpu(site, code, root, index, startup_delay):
         endpoint = f"jobs/{slug}"
         stop_heartbeat = threading.Event()
         lease_lost = threading.Event()
+        status = {"phase": "loading"}
+
+        def progress(phase, done=None, total=None):
+            nonlocal status
+            status = {"phase": phase, "segmentsDone": done, "segmentsTotal": total}
 
         def heartbeat():
             while not stop_heartbeat.wait(45):
                 try:
-                    call(site, code, "POST", f"{endpoint}/heartbeat", job=job, payload={})
+                    call(site, code, "POST", f"{endpoint}/heartbeat", job=job, payload=status)
                 except requests.HTTPError as error:
                     if error.response.status_code in (401, 409):
                         lease_lost.set()
@@ -106,8 +111,9 @@ def run_gpu(site, code, root, index, startup_delay):
             source.write_bytes(response.content)
             if renderer.file_hash(source) != job["sourceHash"]:
                 raise ValueError("The sermon text changed while claiming the job")
-            manifest = renderer.assemble(narrator, prompt, source, cache, reference_hash, batch, check_lease)
+            manifest = renderer.assemble(narrator, prompt, source, cache, reference_hash, batch, check_lease, progress)
             check_lease()
+            progress("uploading")
             audio_path = manifest.with_suffix(".mp3")
             total = audio_path.stat().st_size
             with audio_path.open("rb") as audio:
