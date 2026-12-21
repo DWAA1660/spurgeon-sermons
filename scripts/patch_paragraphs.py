@@ -516,6 +516,7 @@ def patch_sermon_paragraphs(
         return {"slug": slug, "patched": [], "skipped": anchors}
 
     patched_anchors = []
+    failed_anchors = []
     verified_anchors = []
     swapped_anchors = []
     text_by_anchor = {block["id"]: block.get("text", "") for block in sermon.get("blocks") or []}
@@ -549,7 +550,17 @@ def patch_sermon_paragraphs(
 
         if narrator_model is None and NARRATOR_LOADER is not None:
             narrator_model, prompt = NARRATOR_LOADER()
-        replacement, _ = synthesize_paragraph(narrator_model, prompt, sermon, anchor, ffmpeg)
+        try:
+            replacement, _ = synthesize_paragraph(narrator_model, prompt, sermon, anchor, ffmpeg)
+        except LeaseLost:
+            raise
+        except Exception as exc:
+            if len(targets) == 1:
+                raise
+            # Keep the sermon's other repairs; this paragraph is reported and left as it was.
+            print(f"  {slug}:{anchor} left unchanged: {exc}", flush=True)
+            failed_anchors.append((anchor, str(exc)[:200]))
+            continue
 
         before = samples[:s_idx].copy()
         after = samples[e_idx:].copy()
@@ -568,6 +579,8 @@ def patch_sermon_paragraphs(
 
     credit = meta.get("credit") or "AI narration inspired by accounts of Spurgeon's preaching. CC0 1.0 Universal."
     title = sermon.get("title") or slug
+    if failed_anchors and not patched_anchors and not verified_anchors:
+        raise RuntimeError("; ".join(f"{a}: {e}" for a, e in failed_anchors))
     if patched_anchors:
         if backup_dir is not None:
             create_backup(backup_dir, slug, mp3_path, json_path, meta, reason="paragraph-patch")
@@ -593,7 +606,7 @@ def patch_sermon_paragraphs(
     staged_json.replace(json_path)
 
     return {"slug": slug, "patched": list(reversed(patched_anchors)), "swapped": swapped_anchors,
-            "verified": verified_anchors, "seconds": new_sec}
+            "verified": verified_anchors, "failed": [a for a, _ in failed_anchors], "seconds": new_sec}
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
@@ -816,7 +829,8 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
             patched_count += 1
             print(
                 f"[{time.strftime('%H:%M:%S')}] Uploaded patched {slug}: {', '.join(res['patched']) or 'none needed'}"
-                f" (numbers swapped {len(res.get('swapped', []))}, already right {len(res.get('verified', []))};"
+                f" (numbers swapped {len(res.get('swapped', []))}, already right {len(res.get('verified', []))},"
+                f" could not fix {', '.join(res.get('failed', [])) or 'none'};"
                 f" {time.time() - t0:.1f}s, total patched={patched_count})",
                 flush=True,
             )
