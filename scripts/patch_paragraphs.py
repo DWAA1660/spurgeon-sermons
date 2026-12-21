@@ -295,6 +295,39 @@ def _speech_islands(samples: np.ndarray, min_gap: float = 0.18) -> list[tuple[in
     return [(a * hop, b * hop) for a, b in islands if (b - a) >= 3]  # ignore clicks under 30 ms
 
 
+def _cuts_heading_word(removed: np.ndarray, expected: list[str], asr, verify) -> bool:
+    """True if the audio about to be cut contains the heading's first word rather than a numeral.
+
+    A heading that begins "I ..." cannot be told apart from a garbled "I." this way, so it is
+    left to the final check after the swap."""
+    if expected[0] == "i" or len(removed) < SAMPLE_RATE * 0.05:
+        return False
+    return expected[0] in _heard_tokens(asr, verify, removed)
+
+
+def _cut_from_word_timing(window: np.ndarray, expected: list[str], asr, verify):
+    segments, _ = asr.transcribe(_to_16k(window[: SAMPLE_RATE * 6]), language="en", beam_size=3, temperature=0,
+                                 condition_on_previous_text=False, vad_filter=False, word_timestamps=True)
+    words = []
+    for segment in segments:
+        for w in segment.words or []:
+            for token in verify.normalize_words(w.word):
+                words.append((token, float(w.start), float(w.end)))
+    tokens = [t for t, _, _ in words]
+    at = next((i for i in range(1, min(len(tokens) - 1, 5)) if tokens[i:i + 2] == expected[:2]), None)
+    if at is None or words[at][1] > MAX_GARBLE_SECONDS:
+        return None
+    hop = int(SAMPLE_RATE * 0.01)
+    lo = int(max(words[at - 1][2] - 0.05, words[at][1] - 0.25) * SAMPLE_RATE)
+    hi = int((words[at][1] + 0.05) * SAMPLE_RATE)
+    span = window[max(0, lo):hi]
+    if len(span) < hop * 2:
+        return None
+    n = len(span) // hop
+    energy = np.sqrt(np.mean(span[: n * hop].reshape(n, hop) ** 2, axis=1))
+    return (1, max(0, lo) + int(np.argmin(energy)) * hop)
+
+
 def swap_heading_numeral(samples: np.ndarray, s_idx: int, e_idx: int, text: str, slug: str, anchor: str,
                          bank: NumeralBank, asr, verify) -> tuple[str, np.ndarray | None, int]:
     """Replace only the spoken numeral at the start of a heading paragraph.
@@ -331,17 +364,26 @@ def swap_heading_numeral(samples: np.ndarray, s_idx: int, e_idx: int, text: str,
             if a > SAMPLE_RATE * MAX_GARBLE_SECONDS:
                 break
             cut = max(islands[k - 1][1] if k else 0, a - margin)
-            if _heard_tokens(asr, verify, window[cut:cut + SAMPLE_RATE * 4])[:2] == expected[:2]:
-                chosen = (k, cut)
+            if _heard_tokens(asr, verify, window[cut:cut + SAMPLE_RATE * 4])[:2] != expected[:2]:
+                continue
+            if k and _cuts_heading_word(window[islands[0][0]:cut], expected, asr, verify):
+                continue  # this cut would remove the heading's own first word ("The"), not a numeral
+            chosen = (k, cut)
         if chosen is not None and chosen[0] > 0:
             break
+    if chosen is None:
+        # No pause between the numeral and the heading ("I, nevertheless..."): cut at the
+        # quietest 10 ms just before where Whisper places the heading's first word.
+        chosen = _cut_from_word_timing(window, expected, asr, verify)
+        if chosen is not None and islands and _cuts_heading_word(window[islands[0][0]:chosen[1]], expected, asr, verify):
+            chosen = None
     if chosen is None:
         return "could not find where the heading starts", None, 0
     k, cut_rel = chosen
     cut_idx = s_idx + cut_rel
 
     # Keep the narrator's own silence before the heading, then the number at the sermon's loudness.
-    lead = islands[0][0]
+    lead = min(islands[0][0], cut_rel) if islands else 0
     clip = bank.pick(word, f"{slug}:{anchor}").copy()
     target = _active_rms(window[cut_rel:cut_rel + SAMPLE_RATE * 3])
     have = _active_rms(clip)
@@ -357,7 +399,10 @@ def swap_heading_numeral(samples: np.ndarray, s_idx: int, e_idx: int, text: str,
     # Strict check: the number, then the heading's first words, with nothing left in between.
     after = window[cut_rel:cut_rel + SAMPLE_RATE * 4].copy()
     check = _heard_tokens(asr, verify, np.concatenate([new_head, after]))
-    if not check or check[0] not in NUMBER_HEARD[word] or check[1:3] != expected[:2]:
+    heading_follows = check[1:3] == expected[:2] or (
+        # Whisper often drops a leading "the" right after a number: "Three. (The) third particular..."
+        expected[0] in {"the", "a", "an"} and check[1:3] == expected[1:3])
+    if not check or check[0] not in NUMBER_HEARD[word] or not heading_follows:
         return f"check heard {' '.join(check[:5])!r}", None, 0
     return "swapped", new_head, cut_idx
 
@@ -369,7 +414,8 @@ def synthesize_paragraph(narrator_model, prompt, sermon: dict, anchor: str, ffmp
         raise ValueError(f"Anchor {anchor} not found in sermon {sermon['id']}")
     parts = list(narrate.split_text(patch_text(block["text"]), limit=PATCH_CHUNK_CHARS))
     if len(parts) > 1 and len(parts[-1].split()) < 5:
-        parts[-2] = f"{parts[-2]} {parts.pop()}"
+        tail = parts.pop()  # popped first: parts[-2] = f"... {parts.pop()}" breaks on two parts
+        parts[-1] = f"{parts[-1]} {tail}"
     if not parts:
         raise ValueError(f"No speakable text in {sermon['id']}:{anchor}")
 
