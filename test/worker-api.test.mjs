@@ -230,6 +230,10 @@ test('patch queue survives many simultaneous completions while the admin queues 
   const headers = { Authorization: 'Bearer admin-token-many', 'Content-Type': 'application/json' };
   const { readFile } = await import('node:fs/promises');
   try {
+    // An admin worker renewing a job the server no longer remembers (after a restart) gets it back.
+    const renewLost = await fetch(`${base}/api/worker/patch/renew`, { method: 'POST', headers, body: JSON.stringify({ slug: 'sermon-29' }) });
+    assert.equal(renewLost.status, 200);
+    assert.ok((await renewLost.json()).expiresAt > Date.now());
     const claims = await Promise.all(Array.from({ length: 20 }, (_, i) =>
       fetch(`${base}/api/worker/patch/claim`, { method: 'POST', headers, body: JSON.stringify({ worker: `w${i}` }) }).then(r => r.json())));
     const claimed = claims.map(c => c.job.slug);
@@ -253,7 +257,7 @@ test('patch queue survives many simultaneous completions while the admin queues 
     const left = Object.fromEntries(queue.items.map(it => [it.slug, it.anchors]));
     const progress = await workerApi.patchProgress();
     assert.equal(progress.remainingSermons, queue.items.length);
-    assert.equal(progress.inProgress.length, 0);
+    assert.deepEqual(progress.inProgress.map(j => j.slug), ['sermon-29']); // the job renewed above
     assert.equal(progress.repairedLastHour, claimed.length);
     assert.equal(progress.workers.reduce((n, w) => n + w.repaired, 0), claimed.length);
     assert.ok(progress.etaHours > 0);

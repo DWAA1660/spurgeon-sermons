@@ -550,7 +550,7 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
         lease.expiresAt = Date.now() + PATCH_LEASE_MS;
       }
       if (auth.kind === 'volunteer') touchVolunteer?.run(Date.now(), auth.id);
-      return json(response, 200, { ok: true, slug, expiresAt: lease.expiresAt });
+      return json(response, 200, { ok: true, slug, expiresAt: patchLeases.get(slug).expiresAt });
     }
 
     if (path === '/api/worker/patch/fail' && request.method === 'POST') {
