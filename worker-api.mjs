@@ -78,6 +78,33 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
     patchWorkerStats.set(key, row);
   }
 
+  // Whole-campaign totals from the published manifests themselves (paragraphsPatched is
+  // cumulative), cached briefly because it reads every manifest.
+  let repairScan = { at: 0, sermons: new Map(), pending: null };
+  async function scanRepairedManifests() {
+    const now = Date.now();
+    if (now - repairScan.at < 2 * 60 * 1000) return repairScan.sermons;
+    if (repairScan.pending) return repairScan.pending;
+    repairScan.pending = (async () => {
+      const audioDir = join(root, 'audio');
+      const names = (await readdir(audioDir).catch(() => [])).filter(n => n.endsWith('.json'));
+      const sermons = new Map();
+      for (let i = 0; i < names.length; i += 64) {
+        await Promise.all(names.slice(i, i + 64).map(async name => {
+          try {
+            const meta = JSON.parse(await readFile(join(audioDir, name), 'utf8'));
+            if (Array.isArray(meta.paragraphsPatched) && meta.paragraphsPatched.length) {
+              sermons.set(name.slice(0, -5), meta.paragraphsPatched.length);
+            }
+          } catch {}
+        }));
+      }
+      repairScan = { at: Date.now(), sermons, pending: null };
+      return sermons;
+    })();
+    try { return await repairScan.pending; } finally { repairScan.pending = null; }
+  }
+
   // Live progress for the admin page, read from the queue itself rather than counters that
   // reset whenever more work is queued.
   async function patchProgress() {
@@ -95,6 +122,21 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
       .sort((a, b) => b.lastSeen - a.lastSeen)
       .slice(0, 60);
     const perHour = patchCompletions.filter(t => t > now - 3600 * 1000).length;
+    const repaired = await scanRepairedManifests();
+    const queuedSlugs = new Set(items.map(it => it.slug));
+    let finishedSermons = 0;
+    let repairedParagraphs = 0;
+    for (const [slug, count] of repaired) {
+      repairedParagraphs += count;
+      if (!queuedSlugs.has(slug)) finishedSermons += 1;
+    }
+    const overall = {
+      finishedSermons,
+      totalSermons: finishedSermons + items.length,
+      repairedParagraphs,
+      remainingParagraphs: items.reduce((n, it) => n + it.anchors.length, 0),
+      countedAt: repairScan.at || now,
+    };
     const waiting = Math.max(0, items.length - inProgress.length);
     return {
       remainingSermons: items.length,
@@ -103,6 +145,7 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
       inProgress,
       repairedLastHour: perHour,
       repairedLastDay: patchCompletions.length,
+      overall,
       etaHours: perHour ? Math.round((items.length / perHour) * 10) / 10 : null,
       activeWorkers: workers.filter(w => w.active).length,
       workers,

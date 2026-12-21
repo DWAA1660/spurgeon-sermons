@@ -1325,9 +1325,20 @@ function renderPatchProgress(ps) {
   const eta = live?.etaHours == null ? '' : live.etaHours < 1 ? ` · about ${Math.max(1, Math.round(live.etaHours * 60))} min left` : ` · about ${live.etaHours < 48 ? `${live.etaHours} h` : `${Math.round(live.etaHours / 24)} days`} left`;
   const inProgress = live?.inProgress || [];
   const workers = live?.workers || [];
+  const all = live?.overall;
+  const allPct = all?.totalSermons ? Math.round((all.finishedSermons / all.totalSermons) * 1000) / 10 : 0;
+  const allParas = all ? all.repairedParagraphs + all.remainingParagraphs : 0;
+  const totalHtml = all ? `<div class="narration-worker-row">
+        <strong>Total repair progress</strong>
+        <span>${all.finishedSermons.toLocaleString()} / ${all.totalSermons.toLocaleString()} sermons (${allPct}%)</span>
+      </div>
+      <progress max="${Math.max(1, all.totalSermons)}" value="${all.finishedSermons}"></progress>
+      <small class="muted">Paragraphs repaired: <strong>${all.repairedParagraphs.toLocaleString()}</strong> of ${allParas.toLocaleString()} · Still queued: <strong>${all.remainingParagraphs.toLocaleString()}</strong> paragraphs in ${remaining.toLocaleString()} sermons</small>
+      <hr>` : '';
   return `<div class="gap-repair-progress">
+      ${totalHtml}
       <div class="narration-worker-row">
-        <strong>${remaining || inProgress.length ? 'Paragraph repairs in progress' : 'Paragraph repairs finished'}</strong>
+        <strong>${remaining || inProgress.length ? 'Current repair queue' : 'Paragraph repairs finished'}</strong>
         <span>${done.toLocaleString()} / ${total.toLocaleString()} sermons (${pct}%)</span>
       </div>
       <progress max="${Math.max(1, total)}" value="${done}"></progress>

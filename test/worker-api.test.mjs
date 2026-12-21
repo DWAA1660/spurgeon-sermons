@@ -257,6 +257,10 @@ test('patch queue survives many simultaneous completions while the admin queues 
     assert.equal(progress.repairedLastHour, claimed.length);
     assert.equal(progress.workers.reduce((n, w) => n + w.repaired, 0), claimed.length);
     assert.ok(progress.etaHours > 0);
+    // Every claimed sermon now has paragraphsPatched; sermon-0 still has p9 queued if it was claimed.
+    assert.equal(progress.overall.finishedSermons, claimed.filter(s => s !== 'sermon-0').length);
+    assert.equal(progress.overall.repairedParagraphs, claimed.length);
+    assert.equal(progress.overall.totalSermons, progress.overall.finishedSermons + queue.items.length);
     const unclaimed = slugs.filter(s => !claimed.includes(s));
     for (const slug of unclaimed) assert.deepEqual(left[slug], ['p2']);
     for (const slug of claimed.filter(s => s !== 'sermon-0')) assert.equal(left[slug], undefined, `${slug} finished`);
