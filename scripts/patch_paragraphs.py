@@ -115,7 +115,12 @@ def encode_mp3(ffmpeg: str, samples: np.ndarray, dest: Path, title: str, credit:
 
 SPLIT_TAIL = re.compile(r"(\w+)-\s*$")
 SPLIT_HEAD = re.compile(r"^([a-z]+)\b")
-ALL_CAPS = re.compile(r"\b(?![IVXLCDM]+\b)[A-Z]{3,}(?:[’'][A-Z]+)?\b")
+# Shouted words ("WE BLESS OUR LORD") are spoken lower-case, or the narrator spells out "US", "HE", "IN".
+# Real Roman numerals stay as they are; "DID" or "MILD" only look like them.
+ALL_CAPS = re.compile(r"\b[A-Z]{2,}(?:[’'][A-Z]+)?\b")
+ROMAN_NUMERAL = re.compile(r"M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})")
+# Words the source text runs together, spelled out before narration.
+SOURCE_TYPOS = {"NOTLOSE": "NOT LOSE"}
 PATCH_CHUNK_CHARS = 235
 GATE_SEEDS = (None, 31, 433, 971, 2179)
 
@@ -127,8 +132,10 @@ ON_CLIP = None
 
 def patch_text(text: str) -> str:
     """Text actually spoken for a patched paragraph: narrator rules plus no shouted capitals."""
+    for typo, fixed in SOURCE_TYPOS.items():
+        text = re.sub(rf"\b{typo}\b", fixed, text)
     spoken = narrate.spoken_text(text)
-    return ALL_CAPS.sub(lambda match: match[0].lower(), spoken)
+    return ALL_CAPS.sub(lambda m: m[0] if ROMAN_NUMERAL.fullmatch(m[0]) else m[0].lower(), spoken)
 
 
 def join_split_words(sermon: dict, anchors: list[str]) -> list[str]:
@@ -185,6 +192,11 @@ class TranscriptGate:
         diff = self.verify.diff_expected_heard(expected_words, heard_words)
         import difflib
         tail = difflib.SequenceMatcher(a=expected_words[-4:], b=heard_words[-5:], autojunk=False).ratio()
+        # The tail check catches takes that stop early. Compared letter by letter too, so a rare last
+        # word Whisper misspells ("suretyship" heard as "insuritieship") does not fail a complete take.
+        letters = difflib.SequenceMatcher(a="".join(expected_words[-4:]), b="".join(heard_words[-5:])[-len("".join(expected_words[-4:])) - 4:],
+                                          autojunk=False).ratio()
+        tail = max(tail, letters)
         passed = (
             diff["ratio"] >= 0.89
             and tail >= 0.64
