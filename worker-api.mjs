@@ -53,6 +53,44 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
   const patchLeases = new Map(); // slug -> { worker, expiresAt }
   const PATCH_LEASE_MS = 15 * 60 * 1000;
   const patchFailures = new Map(); // slug -> community failure count
+  const patchWorkerStats = new Map(); // worker label -> { repaired, errors, lastSeen, current }
+  const patchCompletions = []; // timestamps of recent completed repairs, for the hourly rate
+
+  function noteWorker(name, change) {
+    const key = String(name || 'unknown').slice(0, 64);
+    const row = patchWorkerStats.get(key) || { repaired: 0, errors: 0, lastSeen: 0, current: null };
+    Object.assign(row, change(row), { lastSeen: Date.now() });
+    patchWorkerStats.set(key, row);
+  }
+
+  // Live progress for the admin page, read from the queue itself rather than counters that
+  // reset whenever more work is queued.
+  async function patchProgress() {
+    const now = Date.now();
+    for (const [k, lease] of patchLeases) if (lease.expiresAt <= now) patchLeases.delete(k);
+    while (patchCompletions.length && patchCompletions[0] < now - 3600 * 1000) patchCompletions.shift();
+    const q = await readPatchQueue();
+    const items = q.items.filter(it => it?.slug && Array.isArray(it.anchors) && it.anchors.length);
+    const inProgress = [...patchLeases.entries()].map(([slug, lease]) => ({
+      slug, worker: lease.worker, anchors: lease.anchors || [], since: lease.expiresAt - PATCH_LEASE_MS,
+    }));
+    const workers = [...patchWorkerStats.entries()]
+      .map(([worker, row]) => ({ worker, ...row, active: now - row.lastSeen < 20 * 60 * 1000 }))
+      .sort((a, b) => b.lastSeen - a.lastSeen)
+      .slice(0, 60);
+    const perHour = patchCompletions.length;
+    const waiting = Math.max(0, items.length - inProgress.length);
+    return {
+      remainingSermons: items.length,
+      remainingAnchors: items.reduce((n, it) => n + it.anchors.length, 0),
+      waiting,
+      inProgress,
+      repairedLastHour: perHour,
+      etaHours: perHour ? Math.round((items.length / perHour) * 10) / 10 : null,
+      activeWorkers: workers.filter(w => w.active).length,
+      workers,
+    };
+  }
   const MAX_COMMUNITY_PATCH_FAILURES = 3;
   const findVolunteer = db?.prepare('SELECT volunteer_token.id, volunteer_token.account, volunteer_token.label, volunteer_token.sermons_done, account.email FROM volunteer_token JOIN account ON account.id = volunteer_token.account WHERE volunteer_token.token_hash = ? AND volunteer_token.revoked = 0');
   const touchVolunteer = db?.prepare('UPDATE volunteer_token SET last_seen_at = ? WHERE id = ?');
@@ -404,6 +442,7 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
         return json(response, 200, { job: null, remaining: pending.length, leased: patchLeases.size });
       }
       patchLeases.set(next.slug, { worker: workerName, owner: leaseOwner(auth), anchors: [...next.anchors], expiresAt: now + PATCH_LEASE_MS });
+      noteWorker(workerName, () => ({ current: next.slug }));
       await updatePatchStatus(st => {
         st.running = true;
         st.finishedAt = null;
@@ -438,6 +477,8 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
       const errMsg = typeof input?.error === 'string' ? input.error.slice(0, 300) : 'Unknown patch error';
       if (!slugPattern.test(slug)) return json(response, 400, { error: 'Invalid slug' });
       if (!holdsLease(auth, slug)) return json(response, 409, { error: 'Lease is no longer held by this worker' });
+      const failedLease = patchLeases.get(slug);
+      if (failedLease) noteWorker(failedLease.worker, row => ({ errors: row.errors + 1, current: null }));
       patchLeases.delete(slug);
       // A community worker's failure only sends the job to the back of the queue so another
       // worker can try it; the job is dropped after three failures, or at once for an admin.
@@ -557,6 +598,8 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
       await rename(tempMeta, join(audioDir, `${slug}.json`));
       patchFailures.delete(slug);
       const handled = patchLeases.get(slug)?.anchors;
+      noteWorker(patchLeases.get(slug)?.worker || (isPatchAdmin(auth) ? 'admin worker' : auth.label), row => ({ repaired: row.repaired + 1, current: null }));
+      patchCompletions.push(Date.now());
       patchLeases.delete(slug);
       const { items: remainingItems } = await mutatePatchQueue(q => ({ ...q, items: withoutHandled(q.items, slug, handled) }));
       await updatePatchStatus(st => {
@@ -576,5 +619,5 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
     return json(response, 404, { error: 'Not found' });
   }
 
-  return { handle, activeWorkers, mutatePatchQueue };
+  return { handle, activeWorkers, mutatePatchQueue, patchProgress };
 }

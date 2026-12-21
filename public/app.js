@@ -1085,7 +1085,7 @@ function renderVerifyResults(report, backupsInfo, patchRunning) {
               <button type="button" class="quiet" data-action="admin-verify-one-fast" data-id="${escape(r.slug)}">Re-check</button>
               <button type="button" class="quiet" data-action="admin-verify-one-whisper" data-id="${escape(r.slug)}">Whisper</button>
               ${r.gapCount > 0 ? `<button type="button" data-action="admin-gap-fix-one" data-id="${escape(r.slug)}">Fix gaps</button>` : ''}
-              ${allAnchors.length ? `<button type="button" data-action="admin-patch-sermon" data-id="${escape(r.slug)}" data-anchors="${escape(allAnchors.join(','))}" ${patchRunning ? 'disabled' : ''}>Patch (${allAnchors.length})</button>` : ''}
+              ${allAnchors.length ? `<button type="button" data-action="admin-patch-sermon" data-id="${escape(r.slug)}" data-anchors="${escape(allAnchors.join(','))}">Patch (${allAnchors.length})</button>` : ''}
               <button type="button" class="quiet" data-action="admin-backup-create-one" data-id="${escape(r.slug)}">Backup</button>
               <button type="button" class="quiet" data-action="admin-requeue-sermon" data-id="${escape(r.slug)}">Re-queue</button>
             </div>
@@ -1102,7 +1102,7 @@ function renderVerifyResults(report, backupsInfo, patchRunning) {
     </div>
     ${(gapSlugs.length || patchItems.length) ? `<div class="actions" style="margin:8px 0">
       ${gapSlugs.length ? `<button type="button" data-action="admin-gap-fix-batch" data-slugs="${escape(gapSlugs.join(','))}">Fix gaps on ${gapSlugs.length} shown</button>` : ''}
-      ${patchItems.length ? `<button type="button" class="primary" data-action="admin-patch-all" data-items="${escape(JSON.stringify(patchItems))}" ${patchRunning ? 'disabled' : ''}>Patch paragraphs on ${patchItems.length} shown</button>` : ''}
+      ${patchItems.length ? `<button type="button" class="primary" data-action="admin-patch-all" data-items="${escape(JSON.stringify(patchItems))}">Patch paragraphs on ${patchItems.length} shown</button>` : ''}
     </div>` : ''}
     <div class="verify-list">${rowsHtml}</div>
   </div>`;
@@ -1301,6 +1301,43 @@ function scheduleAdminVerifyPoll(running) {
   }, 2500);
 }
 
+const patchDetailsOpen = new Set(['now']);
+document.addEventListener('toggle', event => {
+  const key = event.target?.dataset?.patchDetails;
+  if (!key) return;
+  if (event.target.open) patchDetailsOpen.add(key); else patchDetailsOpen.delete(key);
+}, true);
+const patchOpen = key => `data-patch-details="${key}" ${patchDetailsOpen.has(key) ? 'open' : ''}`;
+
+function patchAgo(ms) {
+  const secs = Math.max(0, Math.round((Date.now() - Number(ms || 0)) / 1000));
+  if (secs < 90) return `${secs}s ago`;
+  if (secs < 5400) return `${Math.round(secs / 60)} min ago`;
+  return `${Math.round(secs / 3600)} h ago`;
+}
+
+function renderPatchProgress(ps) {
+  const live = ps.live || null;
+  const done = ps.processed || 0;
+  const remaining = live ? live.remainingSermons : Math.max(0, (ps.total || 0) - done);
+  const total = done + remaining;
+  const pct = total ? Math.round((done / total) * 1000) / 10 : 0;
+  const eta = live?.etaHours == null ? '' : live.etaHours < 1 ? ` · about ${Math.max(1, Math.round(live.etaHours * 60))} min left` : ` · about ${live.etaHours < 48 ? `${live.etaHours} h` : `${Math.round(live.etaHours / 24)} days`} left`;
+  const inProgress = live?.inProgress || [];
+  const workers = live?.workers || [];
+  return `<div class="gap-repair-progress">
+      <div class="narration-worker-row">
+        <strong>${remaining || inProgress.length ? 'Paragraph repairs in progress' : 'Paragraph repairs finished'}</strong>
+        <span>${done.toLocaleString()} / ${total.toLocaleString()} sermons (${pct}%)</span>
+      </div>
+      <progress max="${Math.max(1, total)}" value="${done}"></progress>
+      <small class="muted">Repaired: <strong>${(ps.patched || 0).toLocaleString()}</strong>${ps.errors ? ` · Failed: <strong>${ps.errors}</strong>` : ''}${live ? ` · Remaining: <strong>${remaining.toLocaleString()}</strong> sermons (${live.remainingAnchors.toLocaleString()} paragraphs) · Last hour: <strong>${live.repairedLastHour}</strong>${eta} · Active workers: <strong>${live.activeWorkers}</strong>` : ''}</small>
+      ${inProgress.length ? `<details class="gap-repair-details" ${patchOpen('now')}><summary>Repairing now (${inProgress.length})</summary><div class="gap-repair-list">${inProgress.map(job => `<div class="gap-repair-row"><div><a href="#sermon/${encodeURIComponent(job.slug)}">${escape(job.slug)}</a> <small class="muted">${escape(job.anchors.join(', '))}</small></div><small class="muted">${escape(job.worker || '')} · started ${patchAgo(job.since)}</small></div>`).join('')}</div></details>` : ''}
+      ${workers.length ? `<details class="gap-repair-details" ${patchOpen('workers')}><summary>Workers (${workers.filter(w => w.active).length} active)</summary><div class="gap-repair-list">${workers.map(w => `<div class="gap-repair-row"><div><strong>${escape(w.worker)}</strong> <small class="muted">${w.active ? (w.current ? `on ${escape(w.current)}` : 'waiting') : 'idle'}</small></div><small class="muted">${w.repaired} repaired${w.errors ? ` · ${w.errors} failed` : ''} · ${patchAgo(w.lastSeen)}</small></div>`).join('')}</div></details>` : ''}
+      ${ps.log?.length ? `<details class="gap-repair-details" ${patchOpen('log')}><summary>Patch log (${ps.log.length})</summary><pre class="gap-repair-log">${escape(ps.log.join('\n'))}</pre></details>` : ''}
+    </div>`;
+}
+
 function renderGapRepairSection(narration, gr, patchStatus = null) {
   const completed = Number(narration?.completed ?? narration?.done ?? 0);
   const eligible = Number(narration?.eligible ?? narration?.total ?? 0);
@@ -1336,23 +1373,15 @@ function renderGapRepairSection(narration, gr, patchStatus = null) {
   const silentHtml = gr.silentParagraphSermons?.length
     ? `<details class="gap-repair-details" open><summary>Sermons with silent or truncated paragraphs (${gr.silentParagraphSermons.length})</summary>
         <div class="actions" style="margin:6px 0">
-          <button type="button" class="primary" data-action="admin-patch-all" data-items="${escape(JSON.stringify(gr.silentParagraphSermons.map(item => ({ slug: item.slug, anchors: item.paragraphs.map(p => p.anchor) }))))}" ${patchStatus?.running ? 'disabled' : ''}>Patch all ${gr.silentParagraphSermons.length} on server</button>
+          <button type="button" class="primary" data-action="admin-patch-all" data-items="${escape(JSON.stringify(gr.silentParagraphSermons.map(item => ({ slug: item.slug, anchors: item.paragraphs.map(p => p.anchor) }))))}">Patch all ${gr.silentParagraphSermons.length} on server</button>
           <button type="button" class="quiet" data-action="admin-requeue-all" data-slugs="${escape(gr.silentParagraphSermons.map(item => item.slug).join(','))}">Re-queue all</button>
         </div>
-        <div class="gap-repair-list">${gr.silentParagraphSermons.map(item => `<div class="gap-repair-row"><div><a href="#sermon/${encodeURIComponent(item.slug)}">${escape(item.slug)}</a> <small class="muted">${item.paragraphs.map(p => `${p.anchor} (${p.kind || 'silent'}, ${p.duration}s)`).join(', ')}</small></div><div class="actions"><button type="button" data-action="admin-patch-sermon" data-id="${escape(item.slug)}" data-anchors="${escape(item.paragraphs.map(p => p.anchor).join(','))}" ${patchStatus?.running ? 'disabled' : ''}>Patch on server</button><button type="button" class="quiet" data-action="admin-requeue-sermon" data-id="${escape(item.slug)}">Re-queue</button></div></div>`).join('')}</div>
+        <div class="gap-repair-list">${gr.silentParagraphSermons.map(item => `<div class="gap-repair-row"><div><a href="#sermon/${encodeURIComponent(item.slug)}">${escape(item.slug)}</a> <small class="muted">${item.paragraphs.map(p => `${p.anchor} (${p.kind || 'silent'}, ${p.duration}s)`).join(', ')}</small></div><div class="actions"><button type="button" data-action="admin-patch-sermon" data-id="${escape(item.slug)}" data-anchors="${escape(item.paragraphs.map(p => p.anchor).join(','))}">Patch on server</button><button type="button" class="quiet" data-action="admin-requeue-sermon" data-id="${escape(item.slug)}">Re-queue</button></div></div>`).join('')}</div>
       </details>`
     : '';
 
-  const patchHtml = (patchStatus && (patchStatus.running || patchStatus.finishedAt))
-    ? `<div class="gap-repair-progress">
-        <div class="narration-worker-row">
-          <strong>${patchStatus.running ? `Server paragraph patcher: ${escape(patchStatus.current || 'starting…')}` : 'Server paragraph patcher finished'}</strong>
-          <span>${patchStatus.processed || 0} / ${patchStatus.total || 0}</span>
-        </div>
-        <progress max="${Math.max(1, patchStatus.total || 1)}" value="${patchStatus.processed || 0}"></progress>
-        <small class="muted">Patched: <strong>${patchStatus.patched || 0}</strong>${patchStatus.errors ? ` · Errors: <strong>${patchStatus.errors}</strong>` : ''}</small>
-        ${patchStatus.log?.length ? `<pre class="gap-repair-log">${escape(patchStatus.log.join('\n'))}</pre>` : ''}
-      </div>`
+  const patchHtml = (patchStatus && (patchStatus.running || patchStatus.finishedAt || patchStatus.live?.remainingSermons))
+    ? renderPatchProgress(patchStatus)
     : '';
 
   const logHtml = gr.recentLog?.length

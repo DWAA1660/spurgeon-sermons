@@ -248,6 +248,12 @@ test('patch queue survives many simultaneous completions while the admin queues 
 
     const queue = JSON.parse(await readFile(join(data, 'patch-request.json'), 'utf8'));
     const left = Object.fromEntries(queue.items.map(it => [it.slug, it.anchors]));
+    const progress = await workerApi.patchProgress();
+    assert.equal(progress.remainingSermons, queue.items.length);
+    assert.equal(progress.inProgress.length, 0);
+    assert.equal(progress.repairedLastHour, claimed.length);
+    assert.equal(progress.workers.reduce((n, w) => n + w.repaired, 0), claimed.length);
+    assert.ok(progress.etaHours > 0);
     const unclaimed = slugs.filter(s => !claimed.includes(s));
     for (const slug of unclaimed) assert.deepEqual(left[slug], ['p2']);
     for (const slug of claimed.filter(s => s !== 'sermon-0')) assert.equal(left[slug], undefined, `${slug} finished`);

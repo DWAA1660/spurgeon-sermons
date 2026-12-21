@@ -50,6 +50,22 @@ const workerApi = createWorkerApi({
   backupManager,
   isAdminEmail: (email) => adminEmails.has(String(email || '').toLowerCase()),
 });
+
+// Patch status plus live queue numbers. The stored counters survive new queueing; the progress
+// bar total is what has been done plus what is still queued.
+async function readPatchStatusWithProgress() {
+  const stored = await readFile(join(data, 'patch-status.json'), 'utf8').then(t => JSON.parse(t)).catch(() => null);
+  const live = await workerApi.patchProgress().catch(() => null);
+  if (!stored && !live) return null;
+  const status = { ...(stored || { processed: 0, patched: 0, errors: 0, log: [] }) };
+  if (live) {
+    status.live = live;
+    status.total = (status.processed || 0) + live.remainingSermons;
+    status.running = live.remainingSermons > 0 || live.inProgress.length > 0;
+    if (status.running) status.finishedAt = null;
+  }
+  return status;
+}
 const gapRepair = createGapRepairManager({
   audioDir: join(root, 'audio'),
   libraryDir: join(root, 'library'),
@@ -185,7 +201,7 @@ async function accountApi(request, response, path, url = new URL(request.url, 'h
     const nStatus = await narrationStatus(root, narrationWork, Date.now(), workerApi.activeWorkers());
     const completed = Number(nStatus.done || 0);
     const eligible = Number(nStatus.total || 0);
-    const patchStatus = await readFile(join(data, 'patch-status.json'), 'utf8').then(t => JSON.parse(t)).catch(() => null);
+    const patchStatus = await readPatchStatusWithProgress();
     const [verifyStatus, backupsInfo] = await Promise.all([
       audioVerify.status(),
       backupManager.listBackups(),
@@ -208,7 +224,7 @@ async function accountApi(request, response, path, url = new URL(request.url, 'h
     const nStatus = await narrationStatus(root, narrationWork, Date.now(), workerApi.activeWorkers());
     const completed = Number(nStatus.done || 0);
     const eligible = Number(nStatus.total || 0);
-    const patchStatus = await readFile(join(data, 'patch-status.json'), 'utf8').then(t => JSON.parse(t)).catch(() => null);
+    const patchStatus = await readPatchStatusWithProgress();
     return json(response, 200, {
       narration: { completed, eligible, remaining: Math.max(0, eligible - completed) },
       gapRepair: gapRepair.status(),
@@ -220,7 +236,7 @@ async function accountApi(request, response, path, url = new URL(request.url, 'h
     if (!isAdmin) return json(response, 403, { error: 'Admin access required' });
     const [verifyStatus, patchStatus, backupsInfo] = await Promise.all([
       audioVerify.status(),
-      readFile(join(data, 'patch-status.json'), 'utf8').then(t => JSON.parse(t)).catch(() => null),
+      readPatchStatusWithProgress(),
       backupManager.listBackups(),
     ]);
     return json(response, 200, {
@@ -490,16 +506,20 @@ async function accountApi(request, response, path, url = new URL(request.url, 'h
       const merged = [...mergedMap.entries()].map(([slug, set]) => ({ slug, anchors: [...set].sort() }));
       return { requestedAt: Date.now(), backup, items: merged };
     });
+    // Keep the running tallies when more work is added to a queue that is still being worked.
+    const previous = await readFile(join(data, 'patch-status.json'), 'utf8').then(t => JSON.parse(t)).catch(() => null);
+    const keep = previous && (previous.running || mergedItems.length > items.length);
+    const logLine = `[${new Date().toISOString().slice(11, 19)}] Queued ${items.length} sermon(s) (${mergedItems.length} total pending) for paragraph patching`;
     const initialStatus = {
       running: true,
-      startedAt: Date.now(),
+      startedAt: keep ? previous.startedAt || Date.now() : Date.now(),
       finishedAt: null,
-      total: mergedItems.length,
-      processed: 0,
-      patched: 0,
-      errors: 0,
-      current: 'Queued for Qwen3-TTS patcher (local or Colab)...',
-      log: [`Queued ${items.length} sermon(s) (${mergedItems.length} total pending) for paragraph patching...`],
+      total: (keep ? previous.processed || 0 : 0) + mergedItems.length,
+      processed: keep ? previous.processed || 0 : 0,
+      patched: keep ? previous.patched || 0 : 0,
+      errors: keep ? previous.errors || 0 : 0,
+      current: keep ? previous.current : 'Queued for Qwen3-TTS patcher (local or Colab)...',
+      log: [...(keep && Array.isArray(previous.log) ? previous.log : []), logLine].slice(-60),
     };
     await writeFile(join(data, 'patch-status.json'), JSON.stringify(initialStatus, null, 2), 'utf8');
     return json(response, 200, { ok: true, patchStatus: initialStatus });
