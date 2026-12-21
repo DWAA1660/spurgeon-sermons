@@ -540,7 +540,11 @@ def patch_sermon_paragraphs(
 
         # Heading with a Roman numeral: swap only the spoken number if that can be done cleanly.
         text = text_by_anchor.get(anchor, "")
-        if NUMERAL_BANK is not None and TRANSCRIPT_GATE is not None and ROMAN_HEADING.match(text):
+        # A heading already checked or repaired is queued again only when something past its number
+        # is wrong, so it is re-recorded in full rather than having its (correct) number re-checked.
+        handled_before = anchor in set(meta.get("paragraphsVerified") or []) | set(meta.get("paragraphsPatched") or [])
+        if (NUMERAL_BANK is not None and TRANSCRIPT_GATE is not None and ROMAN_HEADING.match(text)
+                and not handled_before):
             outcome, new_head, cut_idx = swap_heading_numeral(
                 samples, s_idx, e_idx, text, slug, anchor, NUMERAL_BANK, TRANSCRIPT_GATE.asr, TRANSCRIPT_GATE.verify)
             print(f"  {slug}:{anchor} numeral {outcome}", flush=True)
@@ -692,7 +696,8 @@ def run_batch(items: list[dict], audio_dir: Path, library_dir: Path, reference: 
 
 
 def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_threads: int, poll_seconds: int, worker_name: str, backend: str = "auto",
-                    gate: bool = True, gate_model: str = "small.en", exit_when_idle: int = 0):
+                    gate: bool = True, gate_model: str = "small.en", exit_when_idle: int = 0,
+                    whole_paragraphs: bool = False):
     """Continuously poll a Spurgeon server for queued paragraph patches, fix on GPU/CPU, and upload.
 
     With exit_when_idle > 0 the worker returns once the queue has stayed empty that many
@@ -730,7 +735,9 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
         return narrator["model"], narrator["prompt"]
 
     NARRATOR_LOADER = load_narrator
-    if gate:
+    if whole_paragraphs:
+        print("Re-recording whole paragraphs, headings included (no number-only swaps).", flush=True)
+    if gate and not whole_paragraphs:
         try:
             NUMERAL_BANK = NumeralBank.from_server(hub, work_dir)
             print(f"Loaded spoken section numbers ({sum(len(v) for v in NUMERAL_BANK.clips.values())} clips); "
@@ -899,6 +906,9 @@ def main():
     parser.add_argument("--env-file", type=Path, help="File with SPURGEON_WORKER_TOKEN=... (as written by the volunteer join scripts)")
     parser.add_argument("--no-gate", action="store_true", help="Skip the Whisper transcript check on each synthesized clip")
     parser.add_argument("--gate-model", default="small.en", help="faster-whisper model used by the transcript gate")
+    parser.add_argument("--whole-paragraphs", action="store_true",
+                        help="Re-record every queued paragraph in full, even ones that open with a section number. "
+                             "For paragraphs broken past their heading, which a number-only swap would leave as they are")
     parser.add_argument("--exit-when-idle", type=int, default=0, help="In --server mode, exit after the queue stays empty this many seconds")
     args = parser.parse_args()
 
@@ -923,6 +933,7 @@ def main():
             gate=not args.no_gate,
             gate_model=args.gate_model,
             exit_when_idle=max(0, args.exit_when_idle),
+            whole_paragraphs=args.whole_paragraphs,
         )
         return
 
