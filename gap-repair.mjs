@@ -365,6 +365,7 @@ export function createGapRepairManager({ audioDir, libraryDir, onBeforeModify = 
     secondsRemoved: 0,
     currentSlug: null,
     topAffected: [],
+    affected: [],
     silentParagraphSermons: [],
     recentLog: [],
     lastError: null,
@@ -431,6 +432,7 @@ export function createGapRepairManager({ audioDir, libraryDir, onBeforeModify = 
       secondsRemoved: 0,
       currentSlug: null,
       topAffected: [],
+      affected: [],
       silentParagraphSermons: [],
       recentLog: [],
       lastError: null,
@@ -464,6 +466,8 @@ export function createGapRepairManager({ audioDir, libraryDir, onBeforeModify = 
             log(`Fixed ${slug}: ${res.gapsFixed} gap(s), -${res.secondsRemoved.toFixed(1)}s (max was ${res.maxGap}s)`);
           }
           if ((res.maxGap || 0) >= safeMinGap) {
+            // Every flagged sermon, so a long scan can be followed up in full (top 25 below is for display).
+            state.affected.push({ slug, maxGap: res.maxGap, gapCount: res.gapCount });
             state.topAffected.push({
               slug,
               status: res.status,
