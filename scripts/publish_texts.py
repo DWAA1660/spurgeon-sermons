@@ -11,6 +11,7 @@ collection's index.json. Texts are sent before the indexes that point to them, a
 import argparse
 import hashlib
 import json
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -23,14 +24,20 @@ HEADERS = {"ContentType": "application/json; charset=utf-8", "CacheControl": "pu
 
 
 def live_etag(path):
-    try:
-        request = urllib.request.Request(f"{PUBLIC}/{path}", method="HEAD", headers={"User-Agent": "spurgeon-publisher/1"})
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return response.headers["ETag"].strip('"').removeprefix('W/"')
-    except urllib.error.HTTPError as error:
-        if error.code in (403, 404):  # The bucket answers 403 for a missing object.
-            return None
-        raise
+    for attempt in range(5):
+        try:
+            request = urllib.request.Request(f"{PUBLIC}/{path}", method="HEAD", headers={"User-Agent": "spurgeon-publisher/1"})
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.headers["ETag"].strip('"').removeprefix('W/"')
+        except urllib.error.HTTPError as error:
+            if error.code in (403, 404):  # The bucket answers 403 for a missing object.
+                return None
+            if error.code < 500 and error.code != 429 or attempt == 4:
+                raise
+        except OSError:  # Thousands of short requests; a dropped connection now and then is normal.
+            if attempt == 4:
+                raise
+        time.sleep(2 ** attempt)
 
 
 def order(path):
@@ -54,7 +61,7 @@ def main():
     record = json.loads(record_path.read_text()) if record_path.exists() else {}
     digests = {path: hashlib.md5((folder / path).read_bytes()).hexdigest() for path in paths}
     unknown = [path for path in paths if record.get(path) != digests[path]]
-    with ThreadPoolExecutor(24) as pool:
+    with ThreadPoolExecutor(12) as pool:
         changed = [path for path, etag in zip(unknown, pool.map(live_etag, unknown)) if etag != digests[path]]
     size = sum((folder / path).stat().st_size for path in changed)
     print(f"{len(paths)} files, {len(changed)} new or changed ({size / 1e6:.1f} MB)")
