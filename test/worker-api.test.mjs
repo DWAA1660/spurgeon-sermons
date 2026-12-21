@@ -163,6 +163,9 @@ test('community volunteers can patch only leased sermons, uploads are staged and
     assert.equal((await post('/api/worker/patch/renew', 'vol-bob-token', { slug: 'patch-me' })).status, 409);
     assert.equal((await post('/api/worker/patch/fail', 'vol-bob-token', { slug: 'patch-me', error: 'x' })).status, 409);
     assert.equal((await post('/api/worker/patch/renew', 'vol-alice-token', { slug: 'patch-me' })).status, 200);
+    // Progress heartbeats from a repair worker keep its lease but are not listed as narration jobs.
+    assert.equal((await post('/api/worker/heartbeat', 'vol-alice-token', { worker: 'laptop', slug: 'patch-me', done: 1, total: 2 })).status, 200);
+    assert.equal(workerApi.activeWorkers().length, 0);
 
     // Alice's MP3 is staged, not live, until the manifest validates.
     assert.equal((await putMp3('vol-alice-token', patched)).status, 200);

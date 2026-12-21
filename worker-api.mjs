@@ -56,6 +56,21 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
   const patchWorkerStats = new Map(); // worker label -> { repaired, errors, lastSeen, current }
   const patchCompletions = []; // timestamps of recent completed repairs, for the hourly rate
 
+  let patchStatsLoaded = false;
+  async function loadPatchStats() {
+    if (patchStatsLoaded || !dataDir) return;
+    patchStatsLoaded = true;
+    try {
+      const saved = JSON.parse(await readFile(join(dataDir, 'patch-status.json'), 'utf8'));
+      for (const [name, row] of Object.entries(saved.workers || {})) {
+        if (!patchWorkerStats.has(name)) patchWorkerStats.set(name, { repaired: 0, errors: 0, lastSeen: 0, current: null, ...row });
+      }
+      const recent = Array.isArray(saved.recentRepairs) ? saved.recentRepairs.filter(Number.isFinite) : [];
+      patchCompletions.unshift(...recent.filter(t => !patchCompletions.includes(t)));
+      patchCompletions.sort((a, b) => a - b);
+    } catch {}
+  }
+
   function noteWorker(name, change) {
     const key = String(name || 'unknown').slice(0, 64);
     const row = patchWorkerStats.get(key) || { repaired: 0, errors: 0, lastSeen: 0, current: null };
@@ -66,9 +81,10 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
   // Live progress for the admin page, read from the queue itself rather than counters that
   // reset whenever more work is queued.
   async function patchProgress() {
+    await loadPatchStats();
     const now = Date.now();
     for (const [k, lease] of patchLeases) if (lease.expiresAt <= now) patchLeases.delete(k);
-    while (patchCompletions.length && patchCompletions[0] < now - 3600 * 1000) patchCompletions.shift();
+    while (patchCompletions.length && patchCompletions[0] < now - 24 * 3600 * 1000) patchCompletions.shift();
     const q = await readPatchQueue();
     const items = q.items.filter(it => it?.slug && Array.isArray(it.anchors) && it.anchors.length);
     const inProgress = [...patchLeases.entries()].map(([slug, lease]) => ({
@@ -78,7 +94,7 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
       .map(([worker, row]) => ({ worker, ...row, active: now - row.lastSeen < 20 * 60 * 1000 }))
       .sort((a, b) => b.lastSeen - a.lastSeen)
       .slice(0, 60);
-    const perHour = patchCompletions.length;
+    const perHour = patchCompletions.filter(t => t > now - 3600 * 1000).length;
     const waiting = Math.max(0, items.length - inProgress.length);
     return {
       remainingSermons: items.length,
@@ -86,6 +102,7 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
       waiting,
       inProgress,
       repairedLastHour: perHour,
+      repairedLastDay: patchCompletions.length,
       etaHours: perHour ? Math.round((items.length / perHour) * 10) / 10 : null,
       activeWorkers: workers.filter(w => w.active).length,
       workers,
@@ -206,6 +223,7 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
 
   async function writePatchStatus(mutator) {
     if (!dataDir) return null;
+    await loadPatchStats();
     const statusPath = join(dataDir, 'patch-status.json');
     let cur = { running: false, startedAt: Date.now(), finishedAt: null, total: 0, processed: 0, patched: 0, errors: 0, current: null, log: [] };
     try {
@@ -213,6 +231,10 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
     } catch {}
     mutator(cur);
     if (Array.isArray(cur.log) && cur.log.length > 60) cur.log = cur.log.slice(-60);
+    const dayAgo = Date.now() - 24 * 3600 * 1000;
+    cur.recentRepairs = patchCompletions.filter(t => t > dayAgo).slice(-5000);
+    cur.workers = Object.fromEntries([...patchWorkerStats.entries()]
+      .sort((a, b) => b[1].lastSeen - a[1].lastSeen).slice(0, 200));
     const staged = join(dataDir, `patch-status.${randomBytes(6).toString('hex')}.tmp`);
     await writeFile(staged, JSON.stringify(cur, null, 2), 'utf8');
     await rename(staged, statusPath);
@@ -328,7 +350,14 @@ export function createWorkerApi({ root, narrationWork, token, db = null, dataDir
           displayName = `${handle} · ${worker}`;
         }
       }
-      heartbeats.set(key, { worker: displayName, rawWorker: worker, account: auth.email || null, slug, done: Math.min(done, total), total, updatedAt: Date.now() });
+      const repairLease = patchLeases.get(slug);
+      if (repairLease) {
+        // A paragraph-repair worker reporting progress: keep its lease, not a narration job.
+        repairLease.expiresAt = Math.max(repairLease.expiresAt, Date.now() + PATCH_LEASE_MS);
+        heartbeats.delete(key);
+      } else {
+        heartbeats.set(key, { worker: displayName, rawWorker: worker, account: auth.email || null, slug, done: Math.min(done, total), total, updatedAt: Date.now() });
+      }
       if (auth.kind === 'volunteer') touchVolunteer?.run(Date.now(), auth.id);
       return json(response, 200, { ok: true });
     }
