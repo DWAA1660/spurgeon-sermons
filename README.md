@@ -44,7 +44,7 @@ Deploy the included Dockerfile, or run `scripts/start.sh`, behind an HTTPS rever
 
 ## Contribute narration with Colab
 
-On the website, sign in and open **Account → Contribute GPU time**. Download the notebook, open it in Colab, select a GPU, and run the code cell. Generate a worker code from your account and paste it into the hidden notebook prompt. The same code can be used in multiple Colab runtimes and expires after 48 hours. Revoke it from your account to release its current jobs.
+On the website, sign in and open **Account → Contribute GPU time**. Download the notebook, open it in Colab, select a GPU, and run the code cell. Generate a worker code from your account and paste it into the hidden notebook prompt. The same code can be used in multiple Colab runtimes and expires after 48 hours. Revoke it from your account to release its current jobs. Running workers pick up changes to the worker scripts after their current sermon; see [Fixing workers while they run](docs/TRANSLATIONS.md#fixing-workers-while-they-run).
 
 Each GPU claims one sermon, renews its lease while rendering with Qwen, and sends the recording and paragraph timings for review. An interrupted job becomes available when its lease expires. Contributor recordings are stored outside the public website until reviewed.
 
@@ -53,6 +53,14 @@ The web server uses the collection’s synthetic narrator WAV at `.work/narratio
 On the host, `node scripts/review-narration.mjs list` shows pending submissions and their MP3 paths. After listening, run `node scripts/review-narration.mjs approve <slug>` to publish a reviewed recording or `node scripts/review-narration.mjs reject <slug>` to return the sermon to the queue.
 
 The live narration monitor is at `/admin`. It shows worker heartbeats, rendering progress, upload bytes, and recordings awaiting review. A heartbeat is marked overdue after three minutes, and abandoned jobs return to the queue when their 12-minute lease expires. On the host, use `node scripts/review-narration.mjs grant-monitor <account-email>` to grant monitor access to an existing account, or `revoke-monitor <account-email>` to remove it.
+
+## Languages
+
+Sermon texts and the interface are translated by contributors’ GPUs and shown in the language a reader chooses. [docs/TRANSLATIONS.md](docs/TRANSLATIONS.md) covers contributing, approving contributors, and publishing the texts to S3.
+
+## Podcast
+
+`/podcast.xml` is an RSS feed of every recorded sermon for Spotify and other podcast directories, and `/podcast.csv` lists the same episodes for upload tools. Both follow the recordings on disk. Set `SPURGEON_PODCAST_EMAIL` to add the owner address that Spotify writes to when you claim the show. That address is public to anyone who opens the feed, so use one meant for that, and remove it after the show is claimed if you like. Episode ids and dates must stay as they are, or directories list every sermon twice.
 
 ## Content sources
 

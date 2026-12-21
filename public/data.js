@@ -8,6 +8,9 @@ bookIndex.set('psalm', bookIndex.get('psalms'));
 bookIndex.set('song of songs', bookIndex.get('song of solomon'));
 bookIndex.set('canticles', bookIndex.get('song of solomon'));
 
+// Set by i18n.js when the interface is shown in another language.
+export const locale = { tag: 'en' };
+
 export const slugBook = name => name.toLowerCase().replace(/\s+/g, '-');
 export const bookFromSlug = slug => BOOKS.find(name => slugBook(name) === slug);
 export const testament = book => bookIndex.get(book.toLowerCase()) < OT ? 'Old Testament' : 'New Testament';
@@ -23,7 +26,7 @@ export function parseScripture(text) {
 }
 
 export const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-export const dateString = (value, style = 'medium') => value ? new Intl.DateTimeFormat('en', { dateStyle: style, timeZone: 'UTC' }).format(new Date(value)) : '';
+export const dateString = (value, style = 'medium') => value ? new Intl.DateTimeFormat(locale.tag, { dateStyle: style, timeZone: 'UTC' }).format(new Date(value)) : '';
 export const volumeName = item => item.volume ? `Volume ${item.volume}` : 'Supplement';
 export const issueNumber = item => item.issueLabel || [item.number, ...(item.issueAliases || [])].filter(n => n != null).join('–');
 export const preachingDate = item => item.dateEvidence && item.dateEvidence !== 'unknown' ? item.preachedOn : null;

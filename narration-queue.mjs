@@ -4,6 +4,7 @@ import { mkdir, readFile, readdir, rename, stat, truncate, unlink } from 'node:f
 import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { workerFiles } from './worker-files.mjs';
 
 const hour = 60 * 60 * 1000;
 const leaseTime = 12 * 60 * 1000;
@@ -19,12 +20,14 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const random = size => randomBytes(size).toString('hex');
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const workerRoot = new URL('./colab/', import.meta.url);
-const downloadFiles = new Map([
-  ['worker.py', new URL('worker.py', workerRoot)],
-  ['renderer.py', new URL('./scripts/narrate.py', import.meta.url)],
-]);
+const narrationFiles = {
+  'launcher.py': new URL('launcher.py', workerRoot),
+  'worker.py': new URL('worker.py', workerRoot),
+  'renderer.py': new URL('./scripts/narrate.py', import.meta.url),
+};
 
-export function createNarrationQueue({ db, root, data, reference, origin, json, body }) {
+export function createNarrationQueue({ db, root, data, reference, origin, json, body, files = narrationFiles }) {
+  const worker = workerFiles('worker.py', files);
   db.exec(`
     CREATE TABLE IF NOT EXISTS narration_grant (
       account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
@@ -71,6 +74,15 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
   function revoke(account) {
     db.prepare('DELETE FROM narration_grant WHERE account = ?').run(account);
     releaseGrant.run(account);
+  }
+
+  // One code per account; it admits narration and translation workers alike.
+  function issue(account) {
+    revoke(account.id);
+    const code = `nw_${random(32)}`;
+    const expires = Date.now() + 48 * hour;
+    db.prepare('INSERT INTO narration_grant VALUES (?, ?, ?)').run(account.id, digest(code), expires);
+    return { code, expires };
   }
 
   function authorize(request) {
@@ -319,25 +331,22 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
       }
       if (request.method !== 'POST' || route === 'notebook') throw fail(405, 'Method unavailable');
       await body(request);
-      revoke(account.id);
-      if (route === 'revoke') return json(response, 200, { revoked: true });
-      const code = `nw_${random(32)}`;
-      const expires = Date.now() + 48 * hour;
-      db.prepare('INSERT INTO narration_grant VALUES (?, ?, ?)').run(account.id, digest(code), expires);
-      return json(response, 201, { code, expires });
+      if (route === 'revoke') {
+        revoke(account.id);
+        return json(response, 200, { revoked: true });
+      }
+      return json(response, 201, issue(account));
     }
 
     const grant = authorize(request);
-    const filename = downloadFiles.get(route);
-    if (filename && request.method === 'GET') {
-      const content = await readFile(filename);
-      return response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }).end(content);
-    }
+    if (await worker.handle(request, response, route)) return;
     if (route === 'reference' && request.method === 'GET') {
       return response.writeHead(200, { 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' }).end(await readFile(reference));
     }
     if (route === 'claim' && request.method === 'POST') {
       const input = await body(request);
+      const update = await worker.update(input?.version);
+      if (update) return json(response, 200, { update, job: null });
       return json(response, 200, await claim(grant, input?.worker, input?.skip));
     }
     const match = /^jobs\/([a-z0-9-]{1,180})\/(heartbeat|release|audio|complete)$/.exec(route);
@@ -353,7 +362,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     return json(response, 200, { ok: true });
   }
 
-  return { handle, revoke };
+  return { handle, revoke, issue, authorize, isAdmin };
 }
 
 export async function sha256File(path) {

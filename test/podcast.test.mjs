@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { createPodcast } from '../podcast.mjs';
+
+test('the podcast feed keeps episode ids and dates stable and lists only recorded sermons', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'spurgeon-podcast-test-'));
+  await mkdir(join(root, 'library')); await mkdir(join(root, 'audio'));
+  const item = (id, number, extra = {}) => ({ id, title: `Law & Grace "${number}"`, number, kind: 'sermon', volume: 1, collection: 'Volume 1', scripture: 'John 3:16', preachedOn: '1855-01-07', publicationYear: 1855, ...extra });
+  await writeFile(join(root, 'library', 'catalog.json'), JSON.stringify({ items: [item('one', 1), item('two', 2), item('three', 3, { volume: null, kind: 'exposition' })] }));
+  for (const id of ['one', 'three']) await writeFile(join(root, 'audio', `${id}.mp3`), 'ID3data');
+  const index = { audio: { one: [3725, 'e1'], three: [59, 'e3'] } };
+  const handlers = { a: createPodcast({ root, origin: 'https://example.test', audioIndex: async () => index }), b: createPodcast({ root, origin: 'https://example.test', email: 'show@example.test', audioIndex: async () => index }) };
+  const server = createServer((req, res) => handlers[req.url[1]](req, res, req.url.slice(2))).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => { server.close(); server.closeAllConnections(); await rm(root, { recursive: true, force: true }); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const response = await fetch(`${base}/a/podcast.xml`);
+  const feed = await response.text();
+  assert.match(response.headers.get('content-type'), /rss\+xml/);
+  assert.equal(feed.match(/<item>/g).length, 2);
+  assert.match(feed, /Law &amp; Grace “1”/);
+  assert.match(feed, /<guid isPermaLink="false">spurgeon-faithcentral-one<\/guid>\s*<pubDate>Fri, 01 Jan 2016 12:00:00 \+0000/);
+  assert.match(feed, /faithcentral-three<\/guid>\s*<pubDate>Sun, 03 Jan 2016/, 'a missing recording does not move later dates');
+  assert.match(feed, /<enclosure url="https:\/\/example\.test\/audio\/one\.mp3" length="7" type="audio\/mpeg"\/>\s*<itunes:duration>01:02:05/);
+  assert.doesNotMatch(feed, /itunes:owner/);
+  assert.match(await (await fetch(`${base}/b/podcast.xml`)).text(), /<itunes:email>show@example\.test/);
+  assert.equal((await fetch(`${base}/a/podcast.xml`, { headers: { 'If-None-Match': response.headers.get('etag') } })).status, 304);
+  const table = await (await fetch(`${base}/a/podcast.csv`)).text();
+  assert.match(table, /^order,id,title/);
+  assert.match(table, /\r\n1,one,Law & Grace “1”,/);
+});

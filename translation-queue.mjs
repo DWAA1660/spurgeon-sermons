@@ -1,0 +1,351 @@
+// Shares out sermon translation between contributors' GPUs and publishes the results.
+//
+// A job is one sermon in one language. Workers sign in with the same account-linked code as the
+// narration workers, lease a few jobs, and return the text keyed by paragraph id. Published editions
+// are plain files, library/texts/<language>/<sermon>.json, with the same block ids as the English, so
+// notes, reading positions and (later) audio timings carry over.
+import { randomBytes } from 'node:crypto';
+import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { cleanSermon, segmentsHash, segmentsOf } from './text-clean.mjs';
+import { languageByCode, languages, segmentProblem, source } from './languages.mjs';
+import { workerFiles } from './worker-files.mjs';
+
+const leaseTime = 20 * 60 * 1000;
+const maxFailures = 3;
+const maxLeases = 96;
+export const interfaceSlug = 'site-interface';
+const slugPattern = /^[a-z0-9-]{1,180}$/;
+const fail = (status, message) => Object.assign(new Error(message), { status });
+const translationFiles = { 'launcher.py': new URL('./colab/launcher.py', import.meta.url), 'translator.py': new URL('./colab/translator.py', import.meta.url) };
+const notebookFile = new URL('./colab/spurgeon-translator.ipynb', import.meta.url);
+const interfaceFile = new URL('./public/i18n/source.json', import.meta.url);
+
+export function createTranslationQueue({ db, root, data, origin, json, body, grants, files = translationFiles }) {
+  const worker = workerFiles('translator.py', files);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS translation_job (
+      lang TEXT NOT NULL, slug TEXT NOT NULL, state TEXT NOT NULL,
+      owner INTEGER REFERENCES account(id) ON DELETE SET NULL,
+      grant TEXT, lease TEXT UNIQUE, lease_until INTEGER NOT NULL DEFAULT 0,
+      source_hash TEXT, failures INTEGER NOT NULL DEFAULT 0, reason TEXT, model TEXT,
+      title TEXT, subtitle TEXT, scripture TEXT, changed INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (lang, slug)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS translation_state ON translation_job(state, lang);
+    CREATE TABLE IF NOT EXISTS translation_trust (
+      account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE
+    );`);
+  const library = join(root, 'library');
+  const texts = join(library, 'texts');
+  const staging = join(data, 'translation-staging');
+  const file = (base, lang, slug) => join(base, lang, `${slug}.json`);
+  const getJob = db.prepare('SELECT * FROM translation_job WHERE lang = ? AND slug = ?');
+  const listJobs = db.prepare('SELECT slug, state, lease_until, grant, failures, source_hash FROM translation_job WHERE lang = ?');
+  const counts = db.prepare('SELECT lang, state, count(*) AS count FROM translation_job WHERE slug != ? GROUP BY lang, state');
+  const reserve = db.prepare(`
+    INSERT INTO translation_job (lang, slug, state, owner, grant, lease, lease_until, source_hash, changed)
+    VALUES (?, ?, 'leased', ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (lang, slug) DO UPDATE SET state = 'leased', owner = excluded.owner, grant = excluded.grant,
+      lease = excluded.lease, lease_until = excluded.lease_until, source_hash = excluded.source_hash, changed = excluded.changed`);
+  const activeLeases = db.prepare("SELECT count(*) AS count FROM translation_job WHERE grant = ? AND state = 'leased' AND lease_until > ?");
+  const closedJobs = db.prepare(`SELECT lang, count(*) AS count FROM translation_job
+    WHERE (state IN ('published', 'review') OR failures >= ? OR (state = 'leased' AND lease_until > ?)) AND slug != ? GROUP BY lang`);
+  const liveGrants = db.prepare('SELECT digest FROM narration_grant WHERE expires > ?');
+  const isTrusted = db.prepare('SELECT 1 FROM translation_trust WHERE account = ?');
+  const revisions = new Map();
+
+  let catalogCache = null;
+  async function catalog() {
+    if (!catalogCache || Date.now() - catalogCache.at > 60000) {
+      const { items } = JSON.parse(await readFile(join(library, 'catalog.json'), 'utf8'));
+      catalogCache = { at: Date.now(), items: items.filter(item => slugPattern.test(item.id) && !item.linkOnly) };
+    }
+    return catalogCache.items;
+  }
+
+  async function english(slug) {
+    const raw = await readFile(join(library, 'sermons', `${slug}.json`), 'utf8').catch(error => {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    });
+    return raw && cleanSermon(JSON.parse(raw));
+  }
+
+  async function interfaceSegments() {
+    const strings = JSON.parse(await readFile(interfaceFile, 'utf8'));
+    return strings.map((text, index) => ({ id: `s${index + 1}`, role: 'interface', text }));
+  }
+
+  async function sourceFor(slug) {
+    if (slug === interfaceSlug) return { segments: await interfaceSegments(), title: 'Website and app interface' };
+    const edition = await english(slug);
+    return edition && { segments: segmentsOf(edition), title: edition.title, edition };
+  }
+
+  // Files restored from a backup, or copied from another server, are listed without redoing the work.
+  async function adopt() {
+    const known = db.prepare("SELECT 1 FROM translation_job WHERE lang = ? AND slug = ? AND state = 'published'");
+    const insert = db.prepare(`INSERT OR REPLACE INTO translation_job (lang, slug, state, source_hash, model, title, subtitle, scripture, changed)
+      VALUES (?, ?, 'published', ?, ?, ?, ?, ?, ?)`);
+    for (const { code } of languages) {
+      const names = await readdir(join(texts, code)).catch(() => []);
+      for (const name of names) {
+        const slug = name.slice(0, -5);
+        if (!name.endsWith('.json') || !slugPattern.test(slug) || known.get(code, slug)) continue;
+        const edition = await readFile(join(texts, code, name), 'utf8').then(JSON.parse).catch(() => null);
+        if (edition?.id !== slug || edition.language !== code) continue;
+        insert.run(code, slug, edition.sourceHash, edition.model ?? null, edition.title ?? null, edition.subtitle ?? null, edition.scripture ?? null, Date.now());
+      }
+    }
+    revisions.clear();
+  }
+
+  function publicLanguage(language, totals = {}) {
+    const { code, tag, name, english: englishName, dir } = language;
+    return { code, tag, name, english: englishName, dir, ...totals };
+  }
+
+  async function summary() {
+    const total = (await catalog()).length;
+    const byLanguage = new Map();
+    for (const row of counts.all(interfaceSlug)) {
+      if (!byLanguage.has(row.lang)) byLanguage.set(row.lang, {});
+      byLanguage.get(row.lang)[row.state] = row.count;
+    }
+    const interfaces = new Set(db.prepare("SELECT lang FROM translation_job WHERE slug = ? AND state = 'published'").all(interfaceSlug).map(row => row.lang));
+    return {
+      total,
+      languages: [
+        publicLanguage(source, { sermons: total, interface: true }),
+        ...languages.map(language => publicLanguage(language, { sermons: byLanguage.get(language.code)?.published || 0, interface: interfaces.has(language.code), wave: language.wave })),
+      ],
+      byLanguage,
+    };
+  }
+
+  function titles(lang) {
+    if (!revisions.has(lang)) {
+      const rows = db.prepare("SELECT slug, title, scripture, subtitle FROM translation_job WHERE lang = ? AND state = 'published' AND slug != ?").all(lang, interfaceSlug);
+      revisions.set(lang, Object.fromEntries(rows.map(row => [row.slug, [row.title, row.scripture, row.subtitle]])));
+    }
+    return revisions.get(lang);
+  }
+
+  // The least-covered language of the earliest wave first, in volume order within a language.
+  async function claimNow(grant, input) {
+    const wanted = input?.languages;
+    if (wanted !== undefined && (!Array.isArray(wanted) || wanted.length > languages.length || !wanted.every(code => languageByCode.has(code)))) throw fail(400, 'Unknown language');
+    const limit = Math.min(12, Math.max(1, Number(input?.limit) || 1));
+    const items = await catalog();
+    const strings = await interfaceSegments();
+    const stringsHash = segmentsHash(strings);
+    const now = Date.now();
+    if (activeLeases.get(grant.digest, now).count + limit > maxLeases) throw fail(429, 'This account already holds the maximum number of jobs');
+    const live = new Set(liveGrants.all(now).map(row => row.digest));
+    const closed = new Map(closedJobs.all(maxFailures, now, interfaceSlug).map(row => [row.lang, row.count]));
+    const candidates = languages.filter(language => !wanted?.length || wanted.includes(language.code))
+      .map(language => ({ language, closed: closed.get(language.code) || 0 }))
+      .sort((x, y) => x.language.wave - y.language.wave || x.closed - y.closed);
+    const remaining = candidates.reduce((sum, entry) => sum + Math.max(0, items.length - entry.closed), 0);
+    const blocked = row => row && (['published', 'review'].includes(row.state) || row.failures >= maxFailures ||
+      (row.state === 'leased' && row.lease_until > now && live.has(row.grant)));
+    for (const { language } of candidates) {
+      const rows = new Map(listJobs.all(language.code).map(row => [row.slug, row]));
+      const site = rows.get(interfaceSlug);
+      const open = [];
+      // The interface comes first, and again when its English wording changes.
+      if (!blocked(site) || (site.state === 'published' && site.source_hash !== stringsHash)) open.push(interfaceSlug);
+      for (const { id } of items) {
+        if (open.length >= limit) break;
+        if (!blocked(rows.get(id))) open.push(id);
+      }
+      const jobs = [];
+      for (const slug of open) {
+        const work = await sourceFor(slug);
+        if (!work) continue;
+        const lease = randomBytes(24).toString('hex');
+        reserve.run(language.code, slug, grant.account, grant.digest, lease, Date.now() + leaseTime, segmentsHash(work.segments), Date.now());
+        jobs.push({ lang: language.code, slug, lease, title: work.title, segments: work.segments });
+      }
+      if (jobs.length) return { jobs, remaining, language };
+    }
+    return { jobs: [], remaining, language: null };
+  }
+
+  // One claim at a time, so two workers never receive the same sermon.
+  let claims = Promise.resolve();
+  function claim(grant, input) {
+    const next = claims.then(() => claimNow(grant, input));
+    claims = next.catch(() => {});
+    return next;
+  }
+
+  function heldJob(grant, lang, slug, lease) {
+    const job = getJob.get(lang, slug);
+    if (!job || job.state !== 'leased' || typeof lease !== 'string' || job.lease !== lease || job.grant !== grant.digest || job.lease_until <= Date.now()) {
+      throw fail(409, 'This worker no longer holds the job');
+    }
+    return job;
+  }
+
+  async function save(path, value) {
+    await mkdir(join(path, '..'), { recursive: true });
+    const temporary = `${path}.${randomBytes(6).toString('hex')}.tmp`;
+    await writeFile(temporary, JSON.stringify(value));
+    await rename(temporary, path);
+  }
+
+  async function complete(grant, lang, slug, input) {
+    const language = languageByCode.get(lang);
+    const job = heldJob(grant, lang, slug, input?.lease);
+    if (typeof input.model !== 'string' || !/^[\w./:-]{1,120}$/.test(input.model) || !input.segments || typeof input.segments !== 'object') throw fail(400, 'Invalid translation');
+    const work = await sourceFor(slug);
+    if (!work || segmentsHash(work.segments) !== job.source_hash) throw fail(409, 'The English text changed while this was being translated');
+    const problems = [];
+    const result = {};
+    for (const { id, text } of work.segments) {
+      const value = Object.hasOwn(input.segments, id) ? input.segments[id] : undefined;
+      const problem = segmentProblem(language, text, value);
+      if (problem) problems.push(`${id}: ${problem}`); else result[id] = value.trim();
+    }
+    if (problems.length || Object.keys(input.segments).length !== work.segments.length) {
+      throw fail(422, `Rejected ${problems.length} of ${work.segments.length} segments (${problems.slice(0, 4).join(', ') || 'unexpected segments'})`);
+    }
+    const common = { schemaVersion: 1, id: slug, language: lang, sourceLanguage: 'eng', sourceHash: job.source_hash, method: 'machine', model: input.model, translatedAt: new Date().toISOString() };
+    const edition = work.edition ? {
+      ...common, title: result.title, subtitle: result.subtitle ?? null, scripture: result.scripture ?? null,
+      license: 'https://creativecommons.org/publicdomain/zero/1.0/',
+      blocks: work.edition.blocks.map(block => ({ ...block, text: result[block.id] })),
+    } : { ...common, title: null, strings: Object.fromEntries(work.segments.map(({ id, text }) => [text, result[id]])) };
+    const publish = grants.isAdmin({ id: grant.account }) || Boolean(isTrusted.get(grant.account));
+    await save(file(publish ? texts : staging, lang, slug), edition);
+    // The lease may have lapsed while the file was being written.
+    heldJob(grant, lang, slug, input.lease);
+    db.prepare(`UPDATE translation_job SET state = ?, lease = NULL, lease_until = 0, model = ?, title = ?, subtitle = ?, scripture = ?, reason = NULL, changed = ?
+      WHERE lang = ? AND slug = ?`).run(publish ? 'published' : 'review', input.model, edition.title, edition.subtitle ?? null, edition.scripture ?? null, Date.now(), lang, slug);
+    revisions.delete(lang);
+    return { state: publish ? 'published' : 'review' };
+  }
+
+  async function publishReviewed(account) {
+    const rows = db.prepare("SELECT lang, slug FROM translation_job WHERE owner = ? AND state = 'review'").all(account);
+    const mark = db.prepare("UPDATE translation_job SET state = 'published', changed = ? WHERE lang = ? AND slug = ? AND state = 'review'");
+    for (const { lang, slug } of rows) {
+      await mkdir(join(texts, lang), { recursive: true });
+      // Staging may be on another volume, so copy through a temporary file rather than renaming.
+      await save(file(texts, lang, slug), JSON.parse(await readFile(file(staging, lang, slug), 'utf8')));
+      mark.run(Date.now(), lang, slug);
+      await rm(file(staging, lang, slug), { force: true });
+    }
+    revisions.clear();
+    return rows.length;
+  }
+
+  async function admin(request, response, route, url) {
+    if (route === 'status' && request.method === 'GET') {
+      const { total, languages: list, byLanguage } = await summary();
+      const contributors = db.prepare(`SELECT account.id, account.email, translation_trust.account IS NOT NULL AS trusted,
+          sum(state = 'review') AS review, sum(state = 'published') AS published, sum(state = 'leased' AND lease_until > ?) AS active, max(changed) AS changed
+        FROM translation_job JOIN account ON account.id = owner LEFT JOIN translation_trust ON translation_trust.account = account.id
+        GROUP BY account.id ORDER BY review DESC, changed DESC`).all(Date.now());
+      return json(response, 200, {
+        checkedAt: Date.now(), total, contributors: contributors.map(row => ({ ...row, trusted: Boolean(row.trusted) || grants.isAdmin({ id: row.id }) })),
+        languages: list.slice(1).map(language => ({ ...language, ...byLanguage.get(language.code) })),
+        failed: db.prepare('SELECT lang, slug, reason FROM translation_job WHERE failures >= ? ORDER BY changed DESC LIMIT 100').all(maxFailures),
+      });
+    }
+    if (route === 'sample' && request.method === 'GET') {
+      const row = db.prepare("SELECT lang, slug FROM translation_job WHERE owner = ? AND state = 'review' AND slug != ? ORDER BY random() LIMIT 1").get(Number(url.searchParams.get('account')), interfaceSlug);
+      if (!row) return json(response, 404, { error: 'Nothing from this contributor is waiting for review' });
+      const [edition, original] = await Promise.all([readFile(file(staging, row.lang, row.slug), 'utf8').then(JSON.parse), english(row.slug)]);
+      return json(response, 200, { ...row, title: edition.title, original: original.title, language: publicLanguage(languageByCode.get(row.lang)), blocks: edition.blocks.map((block, index) => ({ id: block.id, english: original.blocks[index]?.text, text: block.text })) });
+    }
+    if (request.method !== 'POST') throw fail(405, 'Method unavailable');
+    const input = await body(request);
+    if (route === 'trust') {
+      if (!db.prepare('SELECT 1 FROM account WHERE id = ?').get(Number(input?.account))) throw fail(404, 'Unknown contributor');
+      if (input.trusted === false) {
+        db.prepare('DELETE FROM translation_trust WHERE account = ?').run(input.account);
+        return json(response, 200, { trusted: false });
+      }
+      db.prepare('INSERT OR IGNORE INTO translation_trust VALUES (?)').run(input.account);
+      return json(response, 200, { trusted: true, published: await publishReviewed(input.account) });
+    }
+    if (route === 'reject') {
+      const rows = db.prepare("SELECT lang, slug FROM translation_job WHERE owner = ? AND state = 'review'").all(Number(input?.account));
+      for (const { lang, slug } of rows) {
+        await rm(file(staging, lang, slug), { force: true });
+        db.prepare("DELETE FROM translation_job WHERE lang = ? AND slug = ? AND state = 'review'").run(lang, slug);
+      }
+      return json(response, 200, { rejected: rows.length });
+    }
+    if (route === 'remove') {
+      const { lang, slug } = input || {};
+      if (!languageByCode.has(lang) || !slugPattern.test(slug || '')) throw fail(400, 'Unknown translation');
+      await rm(file(texts, lang, slug), { force: true });
+      db.prepare('DELETE FROM translation_job WHERE lang = ? AND slug = ?').run(lang, slug);
+      revisions.delete(lang);
+      return json(response, 200, { removed: true });
+    }
+    if (route === 'retry') return json(response, 200, { retried: db.prepare('DELETE FROM translation_job WHERE failures >= ? AND state NOT IN (\'published\', \'review\')').run(maxFailures).changes });
+    throw fail(404, 'Not found');
+  }
+
+  async function handle(request, response, path, account, url) {
+    const route = path.slice('/api/translation/'.length);
+    if (route === 'languages' && request.method === 'GET') {
+      const { total, languages: list } = await summary();
+      return json(response, 200, { total, languages: list }, { 'Cache-Control': 'public, max-age=60' });
+    }
+    const list = /^titles\/([a-z]{3})$/.exec(route);
+    if (list && request.method === 'GET') {
+      if (!languageByCode.has(list[1])) throw fail(404, 'Unknown language');
+      return json(response, 200, { language: list[1], titles: titles(list[1]) }, { 'Cache-Control': 'public, max-age=60' });
+    }
+    if (route.startsWith('admin/')) {
+      if (!account) throw fail(401, 'Sign in as an administrator');
+      if (!grants.isAdmin(account)) throw fail(403, 'Administrator access required');
+      return admin(request, response, route.slice(6), url);
+    }
+    if (route === 'notebook' && request.method === 'GET') {
+      if (!account) throw fail(401, 'Sign in to contribute');
+      const notebook = JSON.parse(await readFile(notebookFile, 'utf8'));
+      const cell = notebook.cells.find(entry => entry.cell_type === 'code');
+      cell.source = cell.source.map(line => line.startsWith('SITE = ') ? `SITE = ${JSON.stringify(origin)}\n` : line);
+      return response.writeHead(200, { 'Content-Type': 'application/x-ipynb+json', 'Content-Disposition': 'attachment; filename="spurgeon-translator.ipynb"', 'Cache-Control': 'no-store' }).end(JSON.stringify(notebook));
+    }
+    if (route === 'code' && request.method === 'POST') {
+      if (!account) throw fail(401, 'Sign in to contribute');
+      await body(request);
+      return json(response, 201, grants.issue(account));
+    }
+    const grant = grants.authorize(request);
+    if (await worker.handle(request, response, route)) return;
+    if (request.method !== 'POST') throw fail(405, 'Method unavailable');
+    if (route === 'claim') {
+      const input = await body(request);
+      const update = await worker.update(input?.version);
+      return json(response, 200, update ? { update, jobs: [] } : await claim(grant, input));
+    }
+    if (route === 'heartbeat') {
+      const input = await body(request);
+      if (!Array.isArray(input?.leases) || input.leases.length > maxLeases) throw fail(400, 'Invalid leases');
+      const renew = db.prepare("UPDATE translation_job SET lease_until = ? WHERE lease = ? AND grant = ? AND state = 'leased' AND lease_until > ?");
+      const now = Date.now();
+      return json(response, 200, { held: input.leases.filter(lease => typeof lease === 'string' && renew.run(now + leaseTime, lease, grant.digest, now).changes) });
+    }
+    const match = /^jobs\/([a-z]{3})\/([a-z0-9-]{1,180})\/(complete|release)$/.exec(route);
+    if (!match || !languageByCode.has(match[1])) throw fail(404, 'Not found');
+    const [, lang, slug, operation] = match;
+    const input = await body(request, 6 * 1024 * 1024);
+    if (operation === 'complete') return json(response, 200, await complete(grant, lang, slug, input));
+    heldJob(grant, lang, slug, input?.lease);
+    // A job that keeps failing is set aside for an administrator. Handing one back unfinished is not a failure.
+    db.prepare("UPDATE translation_job SET state = 'open', lease = NULL, lease_until = 0, failures = failures + ?, reason = ?, changed = ? WHERE lang = ? AND slug = ?")
+      .run(input.reason ? 1 : 0, input.reason ? String(input.reason).slice(0, 300) : null, Date.now(), lang, slug);
+    return json(response, 200, { ok: true });
+  }
+
+  return { handle, english, adopt, titles };
+}

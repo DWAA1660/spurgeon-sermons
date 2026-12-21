@@ -1,9 +1,11 @@
-"""Claim one sermon at a time on each GPU and submit it for review."""
+"""Claim one sermon at a time on a GPU and submit it for review. launcher.py starts it and keeps it up to date."""
 
+import argparse
 import json
-import multiprocessing as mp
+import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -14,6 +16,9 @@ import requests
 import torch
 
 import renderer
+
+UPDATE, GIVE_UP = 75, 77  # Exit statuses that launcher.py understands.
+VERSION = os.environ.get("SPURGEON_VERSION")
 
 
 def call(site, code, method, path, *, job=None, payload=None, chunk=None, offset=None, total=None):
@@ -39,21 +44,36 @@ def call(site, code, method, path, *, job=None, payload=None, chunk=None, offset
         time.sleep(3 * (attempt + 1))
 
 
-def run_gpu(site, code, root, index, startup_delay):
-    time.sleep(startup_delay)
-    device = f"cuda:{index}"
+def run_gpu(site, code, root, index):
+    device = "cuda:0"  # The launcher makes only this worker's GPU visible.
     worker = uuid.uuid4().hex
-    cache = root / f"gpu-{index}"
+    # Audio left by another version is not reused, because a fix may be the reason for the new one.
+    cache = root / f"gpu-{index}" / Path(__file__).resolve().parent.name
+    for old in cache.parent.glob("*"):
+        if old != cache:
+            shutil.rmtree(old, ignore_errors=True)
     cache.mkdir(parents=True, exist_ok=True)
-    total_memory = torch.cuda.get_device_properties(index).total_memory / 2**30
+    total_memory = torch.cuda.get_device_properties(0).total_memory / 2**30
     batch = 24 if total_memory >= 35 else 12 if total_memory >= 14 else 4
-    print(f"GPU {index}: {torch.cuda.get_device_name(index)}, batch {batch}", flush=True)
+    print(f"GPU {index}: {torch.cuda.get_device_name(0)}, batch {batch}", flush=True)
     narrator = prompt = reference_hash = None
     failures = 0
     skipped = set()
 
     while failures < 3:
-        state = call(site, code, "POST", "claim", payload={"worker": worker, "skip": sorted(skipped)[-100:]}).json()
+        try:
+            state = call(site, code, "POST", "claim", payload={"worker": worker, "skip": sorted(skipped)[-100:], "version": VERSION}).json()
+        except requests.HTTPError as error:
+            if error.response.status_code != 401:
+                raise
+            print("The worker code has expired or was revoked. Get a new one from your account.", flush=True)
+            raise SystemExit(GIVE_UP) from None
+        except (requests.ConnectionError, requests.Timeout):
+            print(f"GPU {index}: The site cannot be reached. Trying again in a minute.", flush=True)
+            time.sleep(60)
+            continue
+        if state.get("update"):
+            raise SystemExit(UPDATE)
         job = state["job"]
         if job is None:
             if not state["remaining"]:
@@ -125,6 +145,8 @@ def run_gpu(site, code, root, index, startup_delay):
             print(f"GPU {index}: Submitted {slug} for review", flush=True)
             shutil.rmtree(cache / slug)
             failures = 0
+            if proof := os.environ.get("SPURGEON_PROOF"):
+                Path(proof).touch()
         except Exception as error:
             failures += 1
             skipped.add(slug)
@@ -141,29 +163,37 @@ def run_gpu(site, code, root, index, startup_delay):
     raise SystemExit(f"GPU {index}: Stopped after three unsuccessful jobs. Check the output above.")
 
 
+def start_launcher(site, code):
+    """Notebooks saved before the launcher existed run this file directly. Hand over to the launcher."""
+    launcher = Path.cwd() / "launcher.py"
+    status = 1
+    while status not in (0, GIVE_UP):
+        if status != UPDATE:
+            launcher.write_bytes(call(site, code, "GET", "launcher.py").content)
+        status = subprocess.run([sys.executable, "-u", str(launcher), site, "narration"], input=f"{code}\n", text=True).returncode
+        if status not in (0, UPDATE, GIVE_UP):
+            print("The worker stopped unexpectedly. Trying again in five minutes.", flush=True)
+            time.sleep(300)
+    raise SystemExit(status)
+
+
 def main():
-    site = sys.argv[1].rstrip("/")
+    parser = argparse.ArgumentParser(description="Narrate Spurgeon's sermons on this GPU.")
+    parser.add_argument("site")
+    parser.add_argument("--gpu", type=int, default=0)
+    options = parser.parse_args()
+    site = options.site.rstrip("/")
     code = sys.stdin.readline().strip()
     if not re.fullmatch(r"nw_[a-f0-9]{64}", code):
-        raise SystemExit("Get a worker code from your signed-in account.")
+        print("Get a worker code from your signed-in account.", flush=True)
+        raise SystemExit(GIVE_UP)
+    if not VERSION:
+        start_launcher(site, code)
     if not torch.cuda.is_available():
-        raise SystemExit("Select a GPU in Colab under Runtime → Change runtime type.")
-    root = Path.cwd() / "work"
-    processes = [mp.Process(target=run_gpu, args=(site, code, root, i, i * 3))
-                 for i in range(torch.cuda.device_count())]
-    try:
-        for process in processes:
-            process.start()
-        for process in processes:
-            process.join()
-    finally:
-        for process in processes:
-            if process.is_alive():
-                process.terminate()
-    if any(process.exitcode != 0 for process in processes):
-        raise SystemExit(1)
+        print("Select a GPU in Colab under Runtime → Change runtime type.", flush=True)
+        raise SystemExit(GIVE_UP)
+    run_gpu(site, code, Path.cwd() / "work", options.gpu)
 
 
 if __name__ == "__main__":
-    mp.set_start_method("spawn")
     main()

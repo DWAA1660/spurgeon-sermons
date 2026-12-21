@@ -1,7 +1,8 @@
 import { apiOrigin } from './config.js';
 import * as S from './store.js';
-import { BOOKS, bookFromSlug, hue, clock, cleanTitle, cover, dailyPick, dateString, escape, hoursLabel, issueNumber, minutes, parseScripture, preachingDate, preachingYear, relativeTime, slugBook, testament, volumeCover, volumeName } from './data.js';
+import { BOOKS, bookFromSlug, hue, clock, cleanTitle, cover, dailyPick, dateString, escape, hoursLabel, issueNumber, minutes, parseScripture, preachingDate, preachingYear, locale, relativeTime, slugBook, testament, volumeCover, volumeName } from './data.js';
 import { createPlayer } from './player.js';
+import { chooseLanguage, isEnglish, language, languageList, startLanguage, t, titles } from './i18n.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -58,7 +59,10 @@ const val = (id, kind) => entry(id, kind)?.value;
 const isSaved = id => Boolean(val(id, 'favorite'));
 const isDone = id => Boolean(val(id, 'listenDone') || val(id, 'readDone'));
 const hasAudio = id => Object.keys(audioIdx).length ? Boolean(audioIdx[id]) : true;
-const titleOf = item => cleanTitle(item?.title);
+const titleOf = item => titles[item?.id]?.[0] || cleanTitle(item?.title);
+const refOf = item => titles[item?.id]?.[1] || item?.scripture;
+let readOriginal = false;
+const textLanguage = id => !isEnglish() && !readOriginal && titles[id] ? language.code : 'eng';
 const durationOf = id => audioIdx[id]?.[0] || val(id, 'listen')?.duration || Math.round(((byId.get(id)?.words || 6500) / 145) * 60);
 const listenedSeconds = id => Math.max(0, Number(val(id, 'listen')?.seconds) || 0);
 const progressOf = id => Math.min(1, listenedSeconds(id) / (durationOf(id) || 1));
@@ -68,7 +72,7 @@ const days = () => (val('account', 'days') && typeof val('account', 'days') === 
 const today = (offset = 0) => { const d = new Date(Date.now() - offset * 86400000); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const sermonLink = (id, anchor) => `#sermon/${id}${anchor ? `/${anchor}` : ''}`;
 const metaLine = (item, { volume = true, date = false } = {}) => [
-  item.scripture,
+  refOf(item),
   volume && (item.volume ? `Vol. ${item.volume}${item.number != null ? ` · No. ${issueNumber(item)}` : ''}` : item.collection ? 'Supplement' : ''),
   date && (preachingDate(item) ? dateString(preachingDate(item)) : 'Date unknown'),
 ].filter(Boolean).map(escape).join(' · ');
@@ -340,7 +344,7 @@ async function play(id, { at, autoplay = true } = {}) {
   const start = at ?? await resumeAt(id, duration, edition);
   if (queue().includes(id)) put('account', 'queue', queue().filter(other => other !== id));
   flushTally();
-  await player.load({ id, src, title: titleOf(item), subtitle: [volumeName(item), item.scripture].filter(Boolean).join(' · '), duration, at: start, autoplay, artwork });
+  await player.load({ id, src, title: titleOf(item), subtitle: [t(volumeName(item)), refOf(item)].filter(Boolean).join(' · '), duration, at: start, autoplay, artwork });
   getManifest(id).then(() => updateLiveTranscript(true));
   refreshRows();
 }
@@ -375,9 +379,9 @@ function updatePlayerUI() {
     $('#mini-sub').textContent = st.subtitle;
     $('#mini-cover').innerHTML = cover(item, 'xs');
     $('#np-title').textContent = titleOf(item);
-    $('#np-sub').innerHTML = `${item.scripture ? `<a href="#book/${slugBook(parseScripture(item.scripture)?.book || '')}" data-close-np>${escape(item.scripture)}</a> · ` : ''}<a href="#volume/${item.volume || 'supplement'}" data-close-np>${escape(volumeName(item))}</a>${item.number != null ? ` · No. ${escape(issueNumber(item))}` : ''}`;
+    $('#np-sub').innerHTML = `${item.scripture ? `<a href="#book/${slugBook(parseScripture(item.scripture)?.book || '')}" data-close-np>${escape(refOf(item))}</a> · ` : ''}<a href="#volume/${item.volume || 'supplement'}" data-close-np>${escape(volumeName(item))}</a>${item.number != null ? ` · No. ${escape(issueNumber(item))}` : ''}`;
     $('#np-art').innerHTML = cover(item, 'xl');
-    $('#np-eyebrow').textContent = preachingDate(item) ? `Preached ${dateString(preachingDate(item), 'long')}` : 'Now playing';
+    $('#np-eyebrow').textContent = preachingDate(item) ? `${t('Preached')} ${dateString(preachingDate(item), 'long')}` : 'Now playing';
     renderNpActions();
   }
   const pct = length ? Math.min(100, (time / length) * 100) : 0;
@@ -455,15 +459,21 @@ async function updateLiveTranscript(force = false) {
   if (player.state.id !== id) return;
   const block = text?.blocks?.find(b => b.id === point.anchor);
   panel.hidden = !block;
-  if (block) $('#np-live-text').textContent = block.text;
+  if (block) Object.assign($('#np-live-text'), { textContent: block.text, ...direction(text) });
 }
 
-async function sermonText(id) {
-  if (textCache.has(id)) return textCache.get(id);
+const direction = text => (text?.language === language.code ? { lang: language.tag, dir: language.dir } : { lang: 'en', dir: 'ltr' });
+
+// The reader's language when it has been translated, otherwise the English.
+async function sermonText(id, code = textLanguage(id)) {
+  const key = `${code}/${id}`;
+  if (textCache.has(key)) return textCache.get(key);
   const local = downloaded.has(id) || !navigator.onLine ? await S.download(id).catch(() => null) : null;
-  const text = local?.text || await S.content(`/library/sermons/${id}.json`).catch(() => null);
+  const kept = local?.text && (local.text.language || 'eng') === code ? local.text : null;
+  const text = kept || await S.content(`/library/texts/${code}/${id}.json`).catch(() => null) ||
+    (code === 'eng' ? await S.content(`/library/sermons/${id}.json`).catch(() => null) : await sermonText(id, 'eng'));
   if (text) {
-    textCache.set(id, text);
+    textCache.set(key, text);
     if (textCache.size > 12) textCache.delete(textCache.keys().next().value);
   }
   return text;
@@ -542,13 +552,13 @@ function row(item, opts = {}) {
   const dl = downloaded.has(id);
   const lead = opts.rank != null ? `<span class="row-rank">${opts.rank}</span>` : '';
   return `<div class="row${done ? ' is-done' : ''}${current ? ' is-current' : ''}" data-row="${id}">${lead}
-    ${audio ? `<button type="button" class="row-play" data-action="play" data-id="${id}" aria-label="${on ? 'Pause' : 'Play'} ${escape(titleOf(item))}">${cover(item, 'sm')}<span class="row-play-icon">${icon(on ? 'pause' : 'play')}</span></button>` : `<a class="row-play" href="${sermonLink(id)}" aria-hidden="true" tabindex="-1">${cover(item, 'sm')}<span class="row-play-icon">${icon('text')}</span></a>`}
+    ${audio ? `<button type="button" class="row-play" data-action="play" data-id="${id}" aria-label="${t(on ? 'Pause' : 'Play')} ${escape(titleOf(item))}">${cover(item, 'sm')}<span class="row-play-icon">${icon(on ? 'pause' : 'play')}</span></button>` : `<a class="row-play" href="${sermonLink(id)}" aria-hidden="true" tabindex="-1">${cover(item, 'sm')}<span class="row-play-icon">${icon('text')}</span></a>`}
     <a class="row-main" href="${sermonLink(id)}">
       <span class="row-title">${escape(titleOf(item))}</span>
       <span class="row-meta">${metaLine(item, opts)}</span>
       <span class="row-status">${started ? `<span class="bar" aria-label="${Math.round(p * 100)}% listened"><span style="width:${(p * 100).toFixed(1)}%"></span></span>` : ''}<span class="row-time">${done ? `${icon('check-circle', 'i tiny ok')}Finished` : escape(time)}</span>${saved ? icon('bookmark-fill', 'i tiny accent') : ''}${dl ? icon('downloaded', 'i tiny') : ''}</span>
     </a>
-    <div class="row-side">${opts.queue ? `<button type="button" class="icon-btn sm" data-action="queue-up" data-id="${id}" aria-label="Move up">${icon('up')}</button><button type="button" class="icon-btn sm" data-action="queue-down" data-id="${id}" aria-label="Move down">${icon('down')}</button><button type="button" class="icon-btn sm" data-action="queue-remove" data-id="${id}" aria-label="Remove from Up next">${icon('close')}</button>` : `<button type="button" class="icon-btn sm" data-action="menu" data-id="${id}" aria-label="More options for ${escape(titleOf(item))}">${icon('more')}</button>`}</div>
+    <div class="row-side">${opts.queue ? `<button type="button" class="icon-btn sm" data-action="queue-up" data-id="${id}" aria-label="Move up">${icon('up')}</button><button type="button" class="icon-btn sm" data-action="queue-down" data-id="${id}" aria-label="Move down">${icon('down')}</button><button type="button" class="icon-btn sm" data-action="queue-remove" data-id="${id}" aria-label="Remove from Up next">${icon('close')}</button>` : `<button type="button" class="icon-btn sm" data-action="menu" data-id="${id}" aria-label="${t('More options')}: ${escape(titleOf(item))}">${icon('more')}</button>`}</div>
   </div>`;
 }
 
@@ -603,7 +613,7 @@ function card(item, kind = 'continue') {
   const on = player.state.id === id && player.playing;
   const left = durationOf(id) - listenedSeconds(id);
   return `<div class="card" data-row-card="${id}">
-    <button type="button" class="card-art" data-action="play" data-card-play data-id="${id}" aria-label="${on ? 'Pause' : 'Play'} ${escape(titleOf(item))}">${cover(item, 'md')}<span class="card-play-icon">${icon(on ? 'pause' : 'play')}</span></button>
+    <button type="button" class="card-art" data-action="play" data-card-play data-id="${id}" aria-label="${t(on ? 'Pause' : 'Play')} ${escape(titleOf(item))}">${cover(item, 'md')}<span class="card-play-icon">${icon(on ? 'pause' : 'play')}</span></button>
     <a class="card-body" href="${sermonLink(id)}"><strong>${escape(titleOf(item))}</strong><small>${kind === 'continue' ? `${minutes(left)} left` : metaLine(item)}</small></a>
     ${kind === 'continue' ? progressBar(p, 1, `${Math.round(p * 100)}% listened`) : ''}
   </div>`;
@@ -635,7 +645,7 @@ async function render({ keepScroll = false } = {}) {
   const current = ++renderId;
   const route = parseRoute();
   setNav(route.page);
-  const views = { home: homeView, browse: browseView, volume: volumeView, book: bookView, year: yearView, search: searchView, library: libraryView, queue: queueView, sermon: sermonView, account: accountView, admin: adminView, privacy: privacyView, 'delete-account': deleteAccountView };
+  const views = { home: homeView, browse: browseView, volume: volumeView, book: bookView, year: yearView, search: searchView, library: libraryView, queue: queueView, sermon: sermonView, account: accountView, admin: adminView, translations: translationsView, privacy: privacyView, 'delete-account': deleteAccountView };
   const view = views[route.page] || homeView;
   if (route.page !== 'sermon') reading = null;
   const y = keepScroll ? window.scrollY : route.page === 'sermon' ? 0 : scrollMemory.get(location.hash);
@@ -668,7 +678,7 @@ function homeView() {
   const st = stats();
   const pick = dailyPick(listenable.filter(item => !isDone(item.id)).length ? listenable.filter(item => !isDone(item.id)) : listenable);
   const streakDays = streak();
-  const week = [...Array(7)].map((_, i) => { const key = today(6 - i); return { key, seconds: days()[key] || 0, label: new Date(Date.now() - (6 - i) * 86400000).toLocaleDateString('en', { weekday: 'narrow' }) }; });
+  const week = [...Array(7)].map((_, i) => { const key = today(6 - i); return { key, seconds: days()[key] || 0, label: new Date(Date.now() - (6 - i) * 86400000).toLocaleDateString(locale.tag, { weekday: 'narrow' }) }; });
   const weekMax = Math.max(1800, ...week.map(d => d.seconds));
   const weekTotal = week.reduce((sum, d) => sum + d.seconds, 0);
   const recentDone = Object.values(personal.entries).filter(e => e.key.endsWith('/listenDone') && e.value).sort((a, b) => b.changed - a.changed).map(e => e.key.split('/')[0]).filter(id => byId.has(id)).slice(0, 5);
@@ -686,7 +696,7 @@ function homeView() {
       </div></section>` : '';
   main.innerHTML = `
     <header class="home-head">
-      <div><p class="eyebrow">${new Date().toLocaleDateString('en', { weekday: 'long', month: 'long', day: 'numeric' })}</p><h1>${greeting()}</h1></div>
+      <div><p class="eyebrow">${new Date().toLocaleDateString(locale.tag, { weekday: 'long', month: 'long', day: 'numeric' })}</p><h1>${greeting()}</h1></div>
       ${!email && !native ? `<a class="btn ghost sm" href="#account">${icon('sync')} Sign in to sync</a>` : !email ? `<a class="btn ghost sm" href="#account">${icon('user')} Sign in</a>` : ''}
     </header>
     ${continuing.length ? `<section class="block"><div class="block-head"><h2>Continue listening</h2><a class="link" href="#library">See all</a></div><div class="cards scroller">${continuing.map(item => card(item)).join('')}</div></section>` : ''}
@@ -850,7 +860,7 @@ function searchView(route) {
       <label class="switch"><input type="checkbox" id="q-full" ${search.full ? 'checked' : ''}><span class="switch-ui"></span><span>Search inside sermon text</span></label>
     </div>
     <div class="list-tools">
-      <div class="chips" role="group" aria-label="Status">${[['any', 'All'], ['unstarted', 'Not started'], ['progress', 'In progress'], ['finished', 'Finished'], ['saved', 'Saved']].map(([k, l]) => `<button type="button" class="chip" data-status="${k}" aria-pressed="${k === search.status}">${l}</button>`).join('')}</div>
+      <div class="chips" role="group" aria-label="Status">${[['any', 'All'], ['unstarted', 'Not started'], ['progress', 'In progress'], ['finished', 'Finished'], ['saved', 'Saved'], ...(isEnglish() ? [] : [['translated', 'Translated']])].map(([k, l]) => `<button type="button" class="chip" data-status="${k}" aria-pressed="${k === search.status}">${l}</button>`).join('')}</div>
       <div class="tool-selects">
         <label class="select"><span class="sr-only">Length</span><select id="q-length">${[['any', 'Any length'], ['short', 'Under 30 min'], ['medium', '30–45 min'], ['long', 'Over 45 min']].map(([k, l]) => `<option value="${k}" ${k === search.length ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         <label class="select"><span class="sr-only">Sort</span><select id="q-sort">${[['relevance', 'Best match'], ['printed', 'Volume order'], ['preached', 'Date preached'], ['title', 'Title'], ['shortest', 'Shortest'], ['longest', 'Longest']].map(([k, l]) => `<option value="${k}" ${k === search.sort ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -888,7 +898,7 @@ async function runSearch() {
   if (search.full && q) {
     $('#q-count').textContent = 'Searching the full text…';
     try {
-      const result = await S.request(`/api/search?q=${encodeURIComponent(q)}`);
+      const result = await S.request(`/api/search?q=${encodeURIComponent(q)}&lang=${language.code}`);
       if (generation !== search.generation) return;
       ids = result.ids.filter(id => byId.has(id));
       ids.forEach((id, i) => scores.set(id, i));
@@ -905,8 +915,9 @@ async function runSearch() {
     for (const item of items) {
       let score = 0;
       if (number != null && (item.number === number || item.issueAliases?.includes(number))) score = 1000;
-      const title = norm(item.title);
-      const scripture = norm(item.scripture);
+      const translated = titles[item.id];
+      const title = translated ? `${norm(translated[0])} ${norm(item.title)}` : norm(item.title);
+      const scripture = translated ? `${norm(translated[1])} ${norm(item.scripture)}` : norm(item.scripture);
       if (ref && /\d/.test(q) && parseScripture(item.scripture)?.book === ref.book && (!ref.chapter || parseScripture(item.scripture).chapter === ref.chapter)) score += 300;
       if (terms.every(t => title.includes(t) || scripture.includes(t) || norm(item.subtitle).includes(t) || String(preachingYear(item)) === t)) {
         score += title.startsWith(terms.join(' ')) ? 200 : title.includes(terms.join(' ')) ? 120 : 60;
@@ -916,7 +927,7 @@ async function runSearch() {
   } else {
     ids = items.map(i => i.id);
   }
-  const status = { any: () => true, unstarted: id => !isDone(id) && !inProgress(id), progress: inProgress, finished: isDone, saved: isSaved }[search.status];
+  const status = { any: () => true, unstarted: id => !isDone(id) && !inProgress(id), progress: inProgress, finished: isDone, saved: isSaved, translated: id => Boolean(titles[id]) }[search.status];
   const length = { any: () => true, short: id => durationOf(id) < 1800, medium: id => durationOf(id) >= 1800 && durationOf(id) <= 2700, long: id => durationOf(id) > 2700 }[search.length];
   ids = ids.filter(id => status(id) && length(id));
   const sorters = {
@@ -945,7 +956,7 @@ async function libraryView(route) {
     <div data-list="library"></div>`;
   const target = $('[data-list="library"]');
   if (libraryTab === 'progress') mountList(target, byChange('listen').filter(inProgress), { empty: 'Sermons you start will appear here, so you can pick up where you left off.' });
-  else if (libraryTab === 'saved') mountList(target, byChange('favorite'), { empty: `Tap ${icon('bookmark', 'i tiny')} Save on any sermon to keep it here.` });
+  else if (libraryTab === 'saved') mountList(target, byChange('favorite'), { empty: 'Choose Save on any sermon to keep it here.' });
   else if (libraryTab === 'finished') {
     const ids = [...new Set([...byChange('listenDone'), ...byChange('readDone')])];
     mountList(target, ids, { empty: 'Sermons you finish will be listed here.' });
@@ -958,7 +969,7 @@ async function libraryView(route) {
     const estimate = await navigator.storage?.estimate?.().catch(() => null);
     const bytes = list.reduce((sum, d) => sum + d.bytes, 0);
     target.insertAdjacentHTML('beforebegin', `<div class="panel slim"><p>${list.filter(d => d.audio).length} sermons downloaded · ${(bytes / 1048576).toFixed(0)} MB${estimate?.quota ? ` · ${((estimate.quota - estimate.usage) / 1073741824).toFixed(1)} GB free` : ''}</p>${list.length ? '<button type="button" class="btn ghost sm" data-action="clear-downloads">Remove all</button>' : ''}</div>`);
-    mountList(target, list.filter(d => byId.has(d.id)).sort((a, b) => b.savedAt - a.savedAt).map(d => d.id), { empty: `Download sermons with ${icon('download', 'i tiny')} to listen offline.` });
+    mountList(target, list.filter(d => byId.has(d.id)).sort((a, b) => b.savedAt - a.savedAt).map(d => d.id), { empty: 'Download sermons to listen offline.' });
   }
 }
 
@@ -974,7 +985,7 @@ function queueView() {
       <label class="switch"><input type="checkbox" data-setting="continueVolume" ${settings.continueVolume ? 'checked' : ''}><span class="switch-ui"></span><span>When the queue is empty, continue through the volume</span></label>
     </section>`;
   if (now) mountList($('[data-list="now"]'), [now.id]);
-  mountList($('[data-list="queue"]'), list, { queue: true, empty: `Your queue is empty. Use ${icon('more', 'i tiny')} on any sermon and choose “Add to Up next”, or queue a whole volume.` });
+  mountList($('[data-list="queue"]'), list, { queue: true, empty: 'Your queue is empty. Open the menu on any sermon and choose “Add to Up next”, or queue a whole volume.' });
 }
 
 // ── Sermon page ──
@@ -1027,8 +1038,8 @@ async function sermonView(route, current) {
       <div class="s-info">
         <p class="eyebrow">${escape(item.volume ? `${item.volume <= 6 ? 'New Park Street Pulpit' : 'Metropolitan Tabernacle Pulpit'} · Volume ${item.volume}` : item.collection || 'Supplement')}${item.number != null ? ` · No. ${escape(issueNumber(item))}` : ''}</p>
         <h1>${escape(titleOf(item))}</h1>
-        ${item.subtitle ? `<p class="s-subtitle">${escape(item.subtitle)}</p>` : ''}
-        <p class="s-meta">${ref ? `<a href="#book/${slugBook(ref.book)}">${icon('book', 'i tiny')} ${escape(item.scripture)}</a>` : ''}${preached ? `<a href="#year/${preachingYear(item)}">${icon('calendar', 'i tiny')} ${dateString(preached, 'long')}</a>` : ''}<span>${icon('headphones', 'i tiny')} ${hasAudio(id) ? minutes(durationOf(id)) : 'Text only'}</span></p>
+        ${item.subtitle ? `<p class="s-subtitle">${escape(titles[id]?.[2] || item.subtitle)}</p>` : ''}
+        <p class="s-meta">${ref ? `<a href="#book/${slugBook(ref.book)}">${icon('book', 'i tiny')} ${escape(refOf(item))}</a>` : ''}${preached ? `<a href="#year/${preachingYear(item)}">${icon('calendar', 'i tiny')} ${dateString(preached, 'long')}</a>` : ''}<span>${icon('headphones', 'i tiny')} ${hasAudio(id) ? minutes(durationOf(id)) : 'Text only'}</span></p>
         <div class="s-play"><button type="button" class="btn primary lg" data-action="${hasAudio(id) ? 'play' : 'tab-text'}" data-id="${id}" data-hero-play></button><div class="s-progress" data-hero-progress></div></div>
         <div class="acts" data-hero-actions></div>
       </div>
@@ -1037,6 +1048,7 @@ async function sermonView(route, current) {
     <div class="s-panels">
       <section data-panel="text">
         <div class="reader-tools"><button type="button" class="chip" data-action="text-size" data-step="-1" aria-label="Smaller text">A−</button><button type="button" class="chip" data-action="text-size" data-step="1" aria-label="Larger text">A+</button>${hasAudio(id) ? `<label class="switch sm"><input type="checkbox" data-setting="followAlong" ${settings.followAlong ? 'checked' : ''}><span class="switch-ui"></span><span>Follow along</span></label><button type="button" class="chip" data-action="jump-current">${icon('headphones', 'i tiny')} Jump to audio</button>` : ''}</div>
+        <div id="edition-note"></div>
         <article class="prose" id="prose"><div class="skeleton-lines"><span></span><span></span><span></span><span></span><span></span></div></article>
       </section>
       <section data-panel="notes" hidden></section>
@@ -1044,7 +1056,7 @@ async function sermonView(route, current) {
         <dl class="facts">
           <dt>Collection</dt><dd>${escape(item.collection || 'Supplement')}</dd>
           ${item.number != null ? `<dt>Sermon number</dt><dd>${escape(issueNumber(item))}</dd>` : ''}
-          ${item.scripture ? `<dt>Text</dt><dd>${escape(item.scripture)}</dd>` : ''}
+          ${item.scripture ? `<dt>Text</dt><dd>${escape(refOf(item))}</dd>` : ''}
           <dt>Preached</dt><dd>${preached ? dateString(preached, 'full') : 'Date not recorded'}</dd>
           ${item.publicationYear ? `<dt>Published</dt><dd>${item.publicationYear}</dd>` : ''}
           ${item.words ? `<dt>Length</dt><dd>${item.words.toLocaleString()} words${hasAudio(id) ? ` · ${minutes(durationOf(id))} of audio` : ''}</dd>` : ''}
@@ -1066,10 +1078,23 @@ async function sermonView(route, current) {
   if (current !== renderId) return;
   reading.text = text;
   const prose = $('#prose');
-  prose.innerHTML = text?.blocks?.length ? text.blocks.map(block => { const tag = { heading: 'h3', quote: 'blockquote' }[block.type] || 'p'; return `<${tag} id="${escape(block.id)}" data-anchor="${escape(block.id)}">${escape(block.text)}</${tag}>`; }).join('') : `<div class="empty">The transcript couldn’t be loaded${navigator.onLine ? '' : ' while offline'}. <a href="${escape(item.source)}" target="_blank" rel="noopener">Read it at the source ↗</a></div>`;
+  Object.assign(prose, direction(text));
+  drawEditionNote(id, text);
+  const lead = text?.blocks?.find(block => ['body', 'section', undefined].includes(block.role) && block.text.length > 160)?.id;
+  prose.innerHTML = text?.blocks?.length ? text.blocks.map(block => { const tag = { heading: 'h3', quote: 'blockquote' }[block.type] || 'p'; return `<${tag} id="${escape(block.id)}" data-anchor="${escape(block.id)}" class="role-${escape(block.role || 'body')}${block.id === lead ? ' lead' : ''}">${escape(block.text)}</${tag}>`; }).join('') : `<div class="empty">The transcript couldn’t be loaded${navigator.onLine ? '' : ' while offline'}. <a href="${escape(item.source)}" target="_blank" rel="noopener">Read it at the source ↗</a></div>`;
   if (hasAudio(id)) getManifest(id).then(() => { if (reading?.id === id) followAlong(true); });
   const target = route.b || (player.state.id !== id && val(id, 'read')?.anchor);
   if (target) requestAnimationFrame(() => { const el = document.getElementById(target); if (el) { el.scrollIntoView({ block: 'start' }); window.scrollBy(0, -80); if (route.b) el.classList.add('flash'); } });
+}
+
+function drawEditionNote(id, text) {
+  const note = $('#edition-note');
+  if (isEnglish() || !text) return;
+  const translated = text.language === language.code;
+  const name = escape(language.name);
+  note.innerHTML = titles[id]
+    ? `<p class="edition-note"><span>${translated ? 'Translated from the English by AI. It may contain mistakes.' : 'You are reading the original English.'}</span> <button type="button" class="link" data-action="read-original">${translated ? 'Read the original' : `<bdi data-verbatim>${name}</bdi>`}</button></p>`
+    : `<p class="edition-note"><span>This sermon has not been translated yet, so it is shown in English.</span> <a class="link" href="#translations">Help translate</a></p>`;
 }
 
 function drawNotes(id) {
@@ -1136,6 +1161,52 @@ function followAlong(force = false) {
   }
 }
 
+// ── Languages ──
+async function languageSheet() {
+  const { languages, total } = await languageList();
+  const ready = languages.filter(entry => entry.sermons || entry.interface);
+  openSheet(`<h2 id="sheet-title">Language</h2>
+    <div class="menu">${ready.map(entry => `<button type="button" class="menu-item" data-language="${entry.code}" aria-pressed="${entry.code === language.code}">${icon('globe')}<span class="menu-two"><span data-verbatim lang="${entry.tag}" dir="${entry.dir}">${escape(entry.name)}</span><small>${entry.sermons.toLocaleString()} of ${total.toLocaleString()} sermons</small></span>${entry.code === language.code ? icon('check', 'i trail') : ''}</button>`).join('')}</div>
+    <p class="muted small">Volunteers’ GPUs are translating the sermons into ${languages.length - 1} languages. <a href="#translations">See progress or help</a></p>`, root => {
+    root.querySelectorAll('[data-language]').forEach(button => {
+      button.onclick = () => {
+        const choice = languages.find(entry => entry.code === button.dataset.language);
+        if (choice.code === language.code) return closeSheet();
+        saveReading();
+        player.report(true);
+        chooseLanguage(choice);
+      };
+    });
+  });
+}
+
+async function translationsView(_, current) {
+  document.title = 'Translations · Spurgeon’s Sermons';
+  main.innerHTML = `${pageHead('Translations', 'An open AI model, running on GPUs lent by volunteers, translates every sermon.')}<div data-translations></div>`;
+  const [{ total, languages }, status] = await Promise.all([
+    S.content(`/api/translation/languages?at=${Date.now()}`).catch(() => languageList()),
+    email ? S.request('/api/translation/admin/status').catch(() => null) : null,
+  ]);
+  if (current !== renderId) return;
+  const target = $('[data-translations]');
+  const translated = languages.filter(entry => entry.code !== 'eng');
+  const review = status?.contributors.filter(person => person.review || person.trusted || person.active) || [];
+  target.innerHTML = `
+    ${status ? `<section class="panel"><h2>Contributors</h2><p class="muted small">Translations from a new contributor wait here until you approve them. Read a sample first.</p>
+      ${review.length ? review.map(person => `<div class="setting"><span><bdi data-verbatim>${escape(person.email)}</bdi><small class="muted block-small">${person.review} waiting · ${person.published} published · ${person.active} in progress</small></span><span class="btn-row">${person.review ? `<button type="button" class="btn ghost sm" data-action="translation-sample" data-account="${person.id}">Read a sample</button><button type="button" class="btn ghost sm" data-action="translation-reject" data-account="${person.id}">Discard</button>` : ''}${person.trusted ? '<span class="pill">Approved</span>' : `<button type="button" class="btn primary sm" data-action="translation-trust" data-account="${person.id}">Approve</button>`}</span></div>`).join('') : '<p class="muted">Nobody has contributed yet.</p>'}
+      ${status.failed.length ? `<p class="muted small">${status.failed.length} sermons were set aside after repeated failures. <button type="button" class="link" data-action="translation-retry">Try them again</button></p>` : ''}</section>` : ''}
+    ${native ? '' : `<section class="panel"><h2>Help translate</h2><p class="muted">Lend a GPU for a few hours: a free Colab T4, Kaggle, or your own computer. The notebook does everything. You need an account so the work can be coordinated.</p>
+      <div class="btn-row">${email ? `<a class="btn ghost" href="/api/translation/notebook" download>${icon('download')} Download the Colab notebook</a><button type="button" class="btn primary" data-action="translation-code">Generate worker code</button>` : '<a class="btn primary" href="#account">Sign in to help</a>'}</div></section>`}
+    <section class="panel"><h2>Progress</h2><div class="language-list">${translated.map(entry => `<div class="language-row"><span><strong data-verbatim lang="${entry.tag}" dir="${entry.dir}">${escape(entry.name)}</strong> <small class="muted" data-verbatim>${escape(entry.english)}</small></span><small>${entry.sermons.toLocaleString()} of ${total.toLocaleString()}</small>${progressBar(entry.sermons, total)}</div>`).join('')}</div></section>`;
+}
+
+async function translationSample(account) {
+  const sample = await S.request(`/api/translation/admin/sample?account=${account}`);
+  const { tag, dir, english } = sample.language;
+  openSheet(`<h2 id="sheet-title" data-verbatim>${escape(english)}: ${escape(sample.original)}</h2><div class="sample" data-verbatim>${sample.blocks.map(block => `<p lang="${tag}" dir="${dir}">${escape(block.text)}</p><p class="muted small" lang="en">${escape(block.english)}</p>`).join('')}</div>
+    <div class="sheet-actions"><button type="button" class="btn ghost" data-action="close-sheet">Close</button><button type="button" class="btn primary" data-action="translation-sample" data-account="${account}">Another</button></div>`);
+}
+
 // ── Account ──
 async function adminView(_, current) {
   document.title = 'Narration monitor · Spurgeon’s Sermons';
@@ -1186,6 +1257,7 @@ function accountView() {
   const st = stats();
   const settingsHtml = `<section class="panel">
       <h2>Settings</h2>
+      <div class="setting"><span>Language</span><button type="button" class="btn ghost sm" data-action="language">${icon('globe')} <bdi data-verbatim>${escape(language.name)}</bdi></button></div>
       <div class="setting"><span>Theme</span><div class="segmented compact">${[['system', 'Auto'], ['light', 'Light'], ['sepia', 'Sepia'], ['dark', 'Dark']].map(([k, l]) => `<button type="button" data-theme-set="${k}" aria-selected="${settings.theme === k}">${l}</button>`).join('')}</div></div>
       <div class="setting"><span>Transcript text size</span><div class="stepper"><button type="button" class="icon-btn sm" data-action="text-size" data-step="-1" aria-label="Smaller">−</button><output data-text-size>${settings.textSize}</output><button type="button" class="icon-btn sm" data-action="text-size" data-step="1" aria-label="Larger">+</button></div></div>
       <div class="setting"><span>Default speed</span><button type="button" class="btn ghost sm" data-action="speed"><span data-speed-label>${settings.rate}×</span></button></div>
@@ -1195,7 +1267,7 @@ function accountView() {
       <label class="switch row-switch"><span>Continue through the volume when the queue is empty</span><input type="checkbox" data-setting="continueVolume" ${settings.continueVolume ? 'checked' : ''}><span class="switch-ui"></span></label>
       <label class="switch row-switch"><span>Scroll the transcript with the audio</span><input type="checkbox" data-setting="followAlong" ${settings.followAlong ? 'checked' : ''}><span class="switch-ui"></span></label>
     </section>`;
-  const about = `<section class="panel about"><h2>About</h2><p>Text from <a href="https://thesermonarchive.org" target="_blank" rel="noopener">The Sermon Archive</a> (public domain). Narration is AI-generated, inspired by accounts of Spurgeon’s preaching, and dedicated to the public domain (CC0).</p><p class="links"><a href="${native ? `${publicOrigin}/privacy` : '/privacy'}" ${native ? 'target="_blank" rel="noopener"' : ''}>Privacy policy</a> · <a href="${native ? `${publicOrigin}/delete-account` : '/delete-account'}" ${native ? 'target="_blank" rel="noopener"' : ''}>Deleting your account</a> · <span class="muted">Keyboard: Space play/pause, J/L skip, [ ] speed</span></p></section>`;
+  const about = `<section class="panel about"><h2>About</h2><p>The text is in the public domain. The narration is AI-generated, inspired by accounts of Spurgeon’s preaching, and dedicated to the public domain (CC0).</p><p class="links"><a href="https://thesermonarchive.org" target="_blank" rel="noopener">The Sermon Archive ↗</a> · <a href="${native ? `${publicOrigin}/privacy` : '/privacy'}" ${native ? 'target="_blank" rel="noopener"' : ''}>Privacy policy</a> · <a href="${native ? `${publicOrigin}/delete-account` : '/delete-account'}" ${native ? 'target="_blank" rel="noopener"' : ''}>Deleting your account</a> · <span class="muted">Keyboard: Space play/pause, J/L skip, [ ] speed</span></p></section>`;
   if (email) {
     const initials = email.slice(0, 1).toUpperCase();
     main.innerHTML = `${pageHead('Account')}
@@ -1213,6 +1285,7 @@ function accountView() {
         <button type="button" class="btn ghost" data-action="narration-revoke">Revoke worker code</button>
         <a class="btn ghost" href="/admin" data-narration-admin hidden>Narration monitor</a></div>
       </section>` : ''}
+      <section class="panel"><h2>Help translate</h2><p class="muted">Lend a GPU to translate the sermons into more languages.</p><div class="btn-row"><a class="btn ghost" href="#translations">${icon('globe')} See progress or help</a></div></section>
       ${settingsHtml}
       <section class="panel danger-zone"><h2>Delete account</h2><p class="muted">Permanently deletes your account, progress, saved sermons and notes from our server.</p><button type="button" class="btn danger" data-action="delete-account">Delete my account</button></section>
       ${about}`;
@@ -1276,15 +1349,15 @@ function wireAuthForm() {
   };
 }
 
-async function narrationCode() {
+async function workerCode(kind) {
   if (!await confirmSheet({
     title: 'Generate worker code',
     body: 'Paste the new code into Colab when prompted. It expires after 48 hours. Any workers using your previous code will release their jobs.',
     confirm: 'Generate code',
   })) return;
-  const { code, expires } = await S.request('/api/narration/code', {});
+  const { code, expires } = await S.request(`/api/${kind}/code`, {});
   openSheet(`<h2 id="sheet-title">Colab worker code</h2>
-    <p class="muted">The code grants access to the narration queue until ${escape(new Date(expires).toLocaleString())}. Paste it into the hidden Colab prompt.</p>
+    <p class="muted">The code gives access to the work queue until ${escape(new Date(expires).toLocaleString())}. Paste it into the hidden Colab prompt.</p>
     <label class="field"><span>Worker code</span><input readonly data-worker-code value="${escape(code)}" spellcheck="false" autocomplete="off"></label>
     <div class="sheet-actions"><button type="button" class="btn ghost" data-action="close-sheet">Close</button><button type="button" class="btn primary" data-copy-worker>Copy code</button></div>`, root => {
       const input = root.querySelector('[data-worker-code]');
@@ -1392,7 +1465,7 @@ function privacyView() {
     <p>Spurgeon’s Sermons is a free library of Charles Haddon Spurgeon’s sermons, available on the web and as a mobile app. This policy explains what information the service handles.</p>
     <h2>Without an account</h2><p>You can listen and read without an account. Your progress, saved sermons, notes, queue and settings are stored only on your device.</p>
     <h2>With an account</h2><p>If you create an account we store your email address, a salted and hashed password (never the password itself), sign-in sessions, and the library activity you choose to sync: listening positions, finished and saved sermons, your queue, private notes, playback settings and daily listening totals. This is used only to sync your library between your devices.</p>
-    <h2>If you contribute GPU time</h2><p>We link the worker code, claimed recording jobs and submitted narrations to your account so we can coordinate work and review recordings. Deleting your account removes that link. Submitted recordings can remain in the public-domain collection.</p>
+    <h2>If you contribute GPU time</h2><p>We link the worker code, claimed jobs and the recordings and translations you submit to your account so we can coordinate and review the work. Administrators can see your email address beside your contributions. Deleting your account removes that link. Submitted recordings and translations can remain in the public-domain collection.</p>
     <h2>What we don’t do</h2><p>We do not show ads, sell data, use third-party analytics or tracking, or share your information with anyone. Searches are processed on our server and are not stored with your account.</p>
     <h2>Server logs</h2><p>Like any web service, our host may briefly keep technical logs such as IP addresses to keep the service secure and working.</p>
     <h2>Deleting your data</h2><p>You can export your data or delete your account at any time from the Account page. Deleting your account immediately removes your email, password, sessions and all synced activity from our server. See <a href="/delete-account">deleting your account</a>.</p>
@@ -1635,7 +1708,23 @@ document.addEventListener('click', async event => {
         return toast('Note deleted');
       }
       case 'sync-now': await synchronize(); toast(needsSignIn ? 'Sign in again to sync' : 'Synced'); return render({ keepScroll: true });
-      case 'narration-code': return await narrationCode();
+      case 'narration-code': return await workerCode('narration');
+      case 'translation-code': return await workerCode('translation');
+      case 'translation-sample': return await translationSample(target.dataset.account);
+      case 'translation-trust': {
+        if (!await confirmSheet({ title: 'Approve this contributor?', body: 'Everything they have sent, and everything they send from now on, will be published.', confirm: 'Approve' })) return;
+        const { published } = await S.request('/api/translation/admin/trust', { account: Number(target.dataset.account) });
+        toast(`Published ${published} translations`);
+        return render({ keepScroll: true });
+      }
+      case 'translation-reject': {
+        if (!await confirmSheet({ title: 'Discard these translations?', body: 'The waiting translations from this contributor will be deleted and the sermons returned to the queue.', confirm: 'Discard', danger: true })) return;
+        await S.request('/api/translation/admin/reject', { account: Number(target.dataset.account) });
+        return render({ keepScroll: true });
+      }
+      case 'translation-retry': await S.request('/api/translation/admin/retry', {}); return render({ keepScroll: true });
+      case 'language': return await languageSheet();
+      case 'read-original': readOriginal = !readOriginal; saveReading(); return render({ keepScroll: true });
       case 'narration-revoke':
         if (await confirmSheet({ title: 'Revoke worker code', body: 'Workers using this code will release their jobs.', confirm: 'Revoke code' })) {
           await S.request('/api/narration/revoke', {});
@@ -1811,7 +1900,7 @@ async function initialize() {
   personal = await S.profile(profileKey());
   adoptSyncedSettings();
   updateChrome();
-  const [catalog] = await Promise.all([loadCatalog(), loadAudioIndex()]);
+  const [catalog] = await Promise.all([loadCatalog(), loadAudioIndex(), startLanguage(() => { if (parseRoute().page !== 'sermon') render({ keepScroll: true }); })]);
   if (!catalog?.items) throw new Error('The sermon library couldn’t be loaded. Check your connection and try again.');
   setCatalog(catalog.items);
   downloaded = new Set((await S.listDownloads().catch(() => [])).filter(d => d.audio).map(d => d.id));

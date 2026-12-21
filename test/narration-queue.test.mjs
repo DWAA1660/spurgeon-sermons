@@ -61,8 +61,8 @@ test('signed-in workers share leases and upload recordings for private review', 
   assert.match(notebookText, /https:\/\/example\.test/);
   assert.doesNotMatch(notebookText, /nw_[a-f0-9]{64}/);
   assert.doesNotMatch(notebookText, /git clone|\/content\/spurgeon-sermons\/scripts\/narrate\.py/);
-  assert.match(notebookText, /worker\.py/);
-  assert.match(notebookText, /renderer\.py/);
+  assert.match(notebookText, /launcher\.py/);
+  assert.match(notebookText, /updates itself/);
   assert.equal((await post('code', {})).status, 401);
   const a = authorize((await post('code', account(1))).code);
   const b = authorize((await post('code', account(2))).code);

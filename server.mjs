@@ -9,6 +9,9 @@ import { promisify } from 'node:util';
 import { createLibrarySearch } from './library-search.mjs';
 import { volumeEpub } from './epub.mjs';
 import { createNarrationQueue } from './narration-queue.mjs';
+import { createTranslationQueue } from './translation-queue.mjs';
+import { languageByCode } from './languages.mjs';
+import { createPodcast } from './podcast.mjs';
 
 const root = fileURLToPath(new URL('./public/', import.meta.url));
 try { process.loadEnvFile(fileURLToPath(new URL('./.env', import.meta.url))); } catch {}
@@ -25,8 +28,14 @@ const ttl = 60 * 24 * 60 * 60;
 const derive = promisify(scrypt);
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 mkdirSync(data, { recursive: true });
-const db = new DatabaseSync(join(data, 'account.sqlite'));
-const search = createLibrarySearch(data, root);
+// The review script, or an old process that is still closing, may hold the file for a moment.
+const db = new DatabaseSync(join(data, 'account.sqlite'), { timeout: 5000 });
+const searches = new Map();
+// Each language has its own index, opened the first time someone searches in it.
+function searchIn(language) {
+  if (!searches.has(language)) searches.set(language, createLibrarySearch(data, root, language));
+  return searches.get(language);
+}
 db.exec(`PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
   CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, salt TEXT NOT NULL, password TEXT NOT NULL);
@@ -55,19 +64,24 @@ const narration = createNarrationQueue({
     fileURLToPath(new URL('./.work/narration/narrator-reference.wav', import.meta.url))),
   origin: (process.env.SPURGEON_NARRATION_ORIGIN || origin || `http://127.0.0.1:${port}`).replace(/\/$/, ''),
 });
+const translation = createTranslationQueue({
+  db, root, data, json, body, grants: narration,
+  origin: (process.env.SPURGEON_NARRATION_ORIGIN || origin || `http://127.0.0.1:${port}`).replace(/\/$/, ''),
+});
+translation.adopt().catch(error => console.error('Could not list stored translations', error));
 
 function json(response, status, payload, headers = {}) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
   response.end(JSON.stringify(payload));
 }
 
-async function body(request) {
+async function body(request, limit = 768000) {
   if (!request.headers['content-type']?.startsWith('application/json')) throw Object.assign(new Error('Expected JSON'), { status: 415 });
   let length = 0;
   const chunks = [];
   for await (const chunk of request) {
     length += chunk.length;
-    if (length > 768000) throw Object.assign(new Error('Request is too large'), { status: 413 });
+    if (length > limit) throw Object.assign(new Error('Request is too large'), { status: 413 });
     chunks.push(chunk);
   }
   try { return JSON.parse(Buffer.concat(chunks).toString()); } catch {
@@ -271,6 +285,8 @@ async function readAudioIndex() {
   return audioIndexBuilding;
 }
 
+const podcast = createPodcast({ root, origin: (origin || `http://127.0.0.1:${port}`).replace(/\/$/, ''), email: process.env.SPURGEON_PODCAST_EMAIL, audioIndex: readAudioIndex });
+
 const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.jpg': 'image/jpeg', '.png': 'image/png', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.mp3': 'audio/mpeg', '.zip': 'application/zip', '.txt': 'text/plain; charset=utf-8' };
 
 async function staticFile(request, response, path) {
@@ -279,7 +295,7 @@ async function staticFile(request, response, path) {
   const info = await stat(file).catch(() => null);
   if (!info?.isFile()) return json(response, 404, { error: 'Not available' });
   const ext = extname(file);
-  const cache = path.endsWith('.mp3') ? 'public, max-age=86400' : path.startsWith('/library/sermons/') ? 'public, max-age=3600' : 'no-cache';
+  const cache = path.endsWith('.mp3') ? 'public, max-age=86400' : /^\/library\/(sermons|texts)\//.test(path) ? 'public, max-age=3600' : 'no-cache';
   const headers = { 'Content-Type': mime[ext] || 'application/octet-stream', 'Cache-Control': cache, 'Accept-Ranges': 'bytes', 'Last-Modified': info.mtime.toUTCString() };
   if (ext === '.zip') headers['Content-Disposition'] = `attachment; filename="${path.split('/').at(-1)}"`;
   if (!request.headers.range && request.headers['if-modified-since'] && new Date(request.headers['if-modified-since']) >= new Date(info.mtime.toUTCString())) {
@@ -338,6 +354,11 @@ const server = createServer(async (request, response) => {
       const account = token && findSession.get(token, Date.now());
       return await narration.handle(request, response, path, account);
     }
+    if (path.startsWith('/api/translation/')) {
+      const token = sessionToken(request);
+      const account = token && findSession.get(token, Date.now());
+      return await translation.handle(request, response, path, account, url);
+    }
     if (path === '/api/catalog-status' && request.method === 'GET') {
       const files = await readdir(join(root, 'library', 'sermons')).catch(() => []);
       const index = await readAudioIndex();
@@ -350,7 +371,9 @@ const server = createServer(async (request, response) => {
       return response.end(JSON.stringify(index));
     }
     if (path === '/api/search' && request.method === 'GET') {
-      return json(response, 200, { ids: await search(url.searchParams.get('q') || '') });
+      const language = url.searchParams.get('lang') || 'eng';
+      if (language !== 'eng' && !languageByCode.has(language)) return json(response, 400, { error: 'Unknown language' });
+      return json(response, 200, { ids: await searchIn(language)(url.searchParams.get('q') || '') });
     }
     const volume = /^\/api\/volumes\/(\d{1,2})\.epub$/.exec(path);
     if (volume && request.method === 'GET') {
@@ -361,8 +384,14 @@ const server = createServer(async (request, response) => {
     }
     if (path.startsWith('/api/')) return await accountApi(request, response, path);
     if (request.method !== 'GET' && request.method !== 'HEAD') return json(response, 405, { error: 'Method unavailable' });
+    if (path === '/podcast.xml' || path === '/podcast.csv') return await podcast(request, response, path);
     if (appRoutes.test(path)) return await staticFile(request, response, '/index.html');
-    if (path.startsWith('/library/') && !/^\/library\/(catalog\.json|sermons\/[a-z0-9-]+\.json)$/.test(path)) return json(response, 404, { error: 'Not found' });
+    const cleaned = /^\/library\/texts\/eng\/([a-z0-9-]{1,180})\.json$/.exec(path);
+    if (cleaned) {
+      const edition = await translation.english(cleaned[1]);
+      return edition ? json(response, 200, edition, { 'Cache-Control': 'public, max-age=3600' }) : json(response, 404, { error: 'Not available' });
+    }
+    if (path.startsWith('/library/') && !/^\/library\/(catalog\.json|sermons\/[a-z0-9-]+\.json|texts\/[a-z]{3}\/[a-z0-9-]+\.json)$/.test(path)) return json(response, 404, { error: 'Not found' });
     if (path.startsWith('/audio/') && !/^\/audio\/[a-z0-9-]+(?:\.preview)?\.(mp3|json)$/.test(path)) return json(response, 404, { error: 'Not found' });
     if (path.startsWith('/exports/') && path !== '/exports/spurgeons-sermons-epub-library.zip') return json(response, 404, { error: 'Not found' });
     return await staticFile(request, response, path);
