@@ -95,7 +95,9 @@ def run_gpu(site, code, root, index, startup_delay):
                 if renderer.file_hash(voice) != job["referenceHash"]:
                     raise ValueError("The narrator reference changed while claiming the job")
                 if narrator is None:
+                    print(f"GPU {index}: Loading Qwen. The first run may download model weights.", flush=True)
                     narrator = renderer.model(device)
+                    print(f"GPU {index}: Qwen loaded.", flush=True)
                 prompt = narrator.create_voice_clone_prompt(ref_audio=str(voice), ref_text=renderer.REFERENCE)
                 reference_hash = job["referenceHash"]
             source = cache / f"{slug}.json"
