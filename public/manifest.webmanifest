@@ -1,14 +1,16 @@
 {
   "id": "/",
-  "name": "Spurgeon's Sermons",
+  "name": "Spurgeon’s Sermons",
   "short_name": "Spurgeon",
+  "description": "Listen to all of C. H. Spurgeon’s sermons and keep your place on every device.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#f6f1e7",
-  "theme_color": "#f6f1e7",
+  "background_color": "#f7f3ea",
+  "theme_color": "#f7f3ea",
+  "categories": ["books", "education", "lifestyle"],
   "icons": [
     { "src": "/assets/icon.png", "sizes": "192x192", "type": "image/png" },
-    { "src": "/assets/icon-512.png", "sizes": "512x512", "type": "image/png" }
+    { "src": "/assets/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
   ]
 }

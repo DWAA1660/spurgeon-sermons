@@ -2,129 +2,162 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1, viewport-fit=cover"
-    />
-    <meta name="theme-color" content="#f6f1e7" />
-    <meta
-      name="description"
-      content="Read and listen to the sermons of Charles Haddon Spurgeon. Browse the complete pulpit series by volume or preaching date."
-    />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#14171f" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f7f3ea" />
+    <meta name="description" content="Listen to all of Charles Haddon Spurgeon’s sermons. Track your progress, save favorites, and pick up where you left off on any device." />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" href="/assets/icon.png" />
+    <link rel="apple-touch-icon" href="/assets/icon-512.png" />
     <link rel="stylesheet" href="/styles.css" />
+    <script src="/theme.js"></script>
     <script type="module" src="/app.js"></script>
-    <title>Spurgeon's Sermons</title>
+    <title>Spurgeon’s Sermons</title>
   </head>
   <body>
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+      <defs>
+        <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></symbol>
+        <symbol id="i-browse" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></symbol>
+        <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+        <symbol id="i-library" viewBox="0 0 24 24"><path d="M4 4v16M8 4v16"/><path d="m12.5 4.6 3.8-1 4.4 16.3-3.8 1z"/></symbol>
+        <symbol id="i-queue" viewBox="0 0 24 24"><path d="M3 6h13M3 12h13M3 18h8"/><path d="M17 15v6l4.5-3z"/></symbol>
+        <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0-5-5m5 5 5-5"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></symbol>
+        <symbol id="i-downloaded" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12.5 2.8 2.8L16.5 9.5"/></symbol>
+        <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></symbol>
+        <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15a.8.8 0 0 0 1.2.7l12.2-7.5a.8.8 0 0 0 0-1.4L8.2 3.8A.8.8 0 0 0 7 4.5z" fill="currentColor" stroke="none"/></symbol>
+        <symbol id="i-pause" viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/></symbol>
+        <symbol id="i-back" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7"/><path d="M4 3v4.5h4.5"/></symbol>
+        <symbol id="i-fwd" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 3v4.5h-4.5"/></symbol>
+        <symbol id="i-next" viewBox="0 0 24 24"><path d="M5 5v14l10-7z" fill="currentColor" stroke="none"/><path d="M19 5v14"/></symbol>
+        <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+        <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12.3 2.8 2.8 5.2-5.6"/></symbol>
+        <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M6 3.5h12a.5.5 0 0 1 .5.5v17l-6.5-4.5L5.5 21V4a.5.5 0 0 1 .5-.5z"/></symbol>
+        <symbol id="i-bookmark-fill" viewBox="0 0 24 24"><path d="M6 3.5h12a.5.5 0 0 1 .5.5v17l-6.5-4.5L5.5 21V4a.5.5 0 0 1 .5-.5z" fill="currentColor"/></symbol>
+        <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+        <symbol id="i-queue-add" viewBox="0 0 24 24"><path d="M3 6h12M3 12h12M3 18h7"/><path d="M18 14v7M14.5 17.5h7"/></symbol>
+        <symbol id="i-queue-next" viewBox="0 0 24 24"><path d="M10 6h11M10 12h11M3 18h18"/><path d="M3 4.5v9l6-4.5z" fill="currentColor" stroke="none"/></symbol>
+        <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></symbol>
+        <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+        <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+        <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+        <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 6-6 6 6 6"/></symbol>
+        <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+        <symbol id="i-timer" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 1 1 9.5 4.4 6.5 6.5 0 0 0 20 14.5z"/></symbol>
+        <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 3v13M12 3 7.5 7.5M12 3l4.5 4.5"/><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7"/></symbol>
+        <symbol id="i-note" viewBox="0 0 24 24"><path d="M5 3.5h10l4 4V20a.5.5 0 0 1-.5.5h-13A.5.5 0 0 1 5 20z"/><path d="M14.5 3.5v4.5H19M8.5 12h7M8.5 16h5"/></symbol>
+        <symbol id="i-text" viewBox="0 0 24 24"><path d="M4 6h16M4 10h16M4 14h16M4 18h10"/></symbol>
+        <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6.5C10 4.8 7 4.3 3.5 4.5v14c3.5-.2 6.5.3 8.5 2 2-1.7 5-2.2 8.5-2v-14C17 4.3 14 4.8 12 6.5zM12 6.5v14"/></symbol>
+        <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/></symbol>
+        <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9.5 7V4.5h5V7M6 7l1 13.5h10L18 7"/></symbol>
+        <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+        <symbol id="i-sync" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.9L4 8"/><path d="M4 3v5h5M4 13a8 8 0 0 0 14.3 4.9L20 16"/><path d="M20 21v-5h-5"/></symbol>
+        <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3.5 18v-5a8.5 8.5 0 0 1 17 0v5"/><rect x="3.5" y="14" width="4" height="7" rx="1.5"/><rect x="16.5" y="14" width="4" height="7" rx="1.5"/></symbol>
+        <symbol id="i-speed" viewBox="0 0 24 24"><path d="M12 13.5 16 8"/><path d="M4.2 18a9 9 0 1 1 15.6 0"/><circle cx="12" cy="13.5" r="1.4" fill="currentColor"/></symbol>
+        <symbol id="i-history" viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5"/><path d="M3.5 3.5v5h5M12 7.5V12l3 2"/></symbol>
+        <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l2.1 5.9L20 11l-5.9 2.1L12 19l-2.1-5.9L4 11l5.9-2.1z"/></symbol>
+        <symbol id="i-flame" viewBox="0 0 24 24"><path d="M12 21c-4 0-7-2.7-7-6.5 0-3.3 2.5-5.4 3.8-8.5.4 2 1.5 3.2 2.7 3.7C12 6.5 13 4.3 15 3c-.3 3 1.3 5 2.6 6.6A7.3 7.3 0 0 1 19 14.5C19 18.3 16 21 12 21z"/></symbol>
+        <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M3 6h3.5c4.5 0 6.5 12 11 12H21M3 18h3.5c1.8 0 3.1-1.9 4.3-4.3M21 6h-3.5c-1.8 0-3.1 1.9-4.3 4.3"/><path d="m18 3 3 3-3 3M18 15l3 3-3 3"/></symbol>
+        <symbol id="i-logo" viewBox="0 0 32 32"><path d="M16 3 5 8v8c0 6.6 4.7 11.7 11 13 6.3-1.3 11-6.4 11-13V8z" fill="currentColor" stroke="none"/><path d="M16 9v13M11 13.5h10" stroke="var(--logo-cross, #fff)" stroke-width="2.4" stroke-linecap="round"/></symbol>
+      </defs>
+    </svg>
     <a class="skip" href="#main">Skip to content</a>
-    <div class="shell">
-      <aside class="rail">
-        <a class="brand" href="#library" aria-label="Spurgeon's Sermons library"
-          ><span class="seal" aria-hidden="true">S</span
-          ><span>Spurgeon's<br /><strong>Sermons</strong></span></a
-        >
-        <nav aria-label="Main navigation">
-          <a href="#library" data-nav="library"
-            ><span aria-hidden="true">▤</span> Library</a
-          >
-          <a href="#timeline" data-nav="timeline"
-            ><span aria-hidden="true">◷</span> Timeline</a
-          >
-          <a href="#saved" data-nav="saved"
-            ><span aria-hidden="true">☆</span> My library</a
-          >
-          <a href="#downloads" data-nav="downloads"
-            ><span aria-hidden="true">↓</span> Downloads</a
-          >
+    <div class="app">
+      <aside class="sidebar" aria-label="Main navigation">
+        <a class="brand" href="#home">
+          <svg class="brand-mark"><use href="#i-logo" /></svg>
+          <span><strong>Spurgeon</strong><small>Sermons</small></span>
+        </a>
+        <nav class="side-nav">
+          <a href="#home" data-nav="home"><svg class="i"><use href="#i-home" /></svg><span>Home</span></a>
+          <a href="#browse" data-nav="browse"><svg class="i"><use href="#i-browse" /></svg><span>Browse</span></a>
+          <a href="#search" data-nav="search"><svg class="i"><use href="#i-search" /></svg><span>Search</span></a>
+          <a href="#library" data-nav="library"><svg class="i"><use href="#i-library" /></svg><span>My library</span></a>
+          <a href="#queue" data-nav="queue"><svg class="i"><use href="#i-queue" /></svg><span>Up next</span><b class="nav-count" data-queue-count hidden></b></a>
         </nav>
-        <div class="rail-footer">
-          <button
-            type="button"
-            data-action="theme"
-            class="quiet"
-            aria-label="Change color theme"
-          >
-            ◐ <span>Theme</span></button
-          ><button type="button" data-action="account" class="quiet">
-            Account
-          </button>
+        <div class="side-foot">
+          <a href="#account" data-nav="account" class="account-link"><span class="avatar" data-avatar><svg class="i"><use href="#i-user" /></svg></span><span><strong data-account-name>Sign in</strong><small data-sync-status>Sync across devices</small></span></a>
         </div>
       </aside>
-      <div class="page">
-        <header class="top">
-          <span>THE SERMON COLLECTION</span
-          ><button
-            class="quiet"
-            type="button"
-            data-action="account"
-            id="sync-status"
-          >
-            Account
-          </button>
+      <header class="topbar">
+        <a class="brand" href="#home"><svg class="brand-mark"><use href="#i-logo" /></svg><strong>Spurgeon</strong></a>
+        <div class="topbar-actions">
+          <a class="icon-btn" href="#search" aria-label="Search"><svg class="i"><use href="#i-search" /></svg></a>
+          <a class="icon-btn" href="#account" aria-label="Account and settings"><span class="avatar sm" data-avatar><svg class="i"><use href="#i-user" /></svg></span></a>
+        </div>
+      </header>
+      <main id="main" tabindex="-1">
+        <div class="boot"><svg class="brand-mark pulse"><use href="#i-logo" /></svg><p>Opening the library…</p></div>
+      </main>
+    </div>
+
+    <div class="mini" id="mini" hidden>
+      <div class="mini-progress"><span id="mini-bar"></span></div>
+      <button class="mini-open" type="button" data-action="open-player" aria-label="Open player">
+        <span id="mini-cover"></span>
+        <span class="mini-text"><strong id="mini-title"></strong><small id="mini-sub"></small></span>
+      </button>
+      <div class="mini-controls">
+        <button class="icon-btn hide-sm" type="button" data-action="skip-back" aria-label="Back 15 seconds"><svg class="i"><use href="#i-back" /></svg><span class="skip-n" data-skip-back>15</span></button>
+        <button class="play-btn" type="button" data-action="toggle" aria-label="Play"><svg class="i"><use href="#i-play" /></svg></button>
+        <button class="icon-btn" type="button" data-action="skip-fwd" aria-label="Forward 30 seconds"><svg class="i"><use href="#i-fwd" /></svg><span class="skip-n" data-skip-fwd>30</span></button>
+        <button class="icon-btn hide-sm" type="button" data-action="speed" aria-label="Playback speed"><span class="speed-label" data-speed-label>1×</span></button>
+        <button class="icon-btn hide-sm" type="button" data-action="open-player" aria-label="Expand player"><svg class="i"><use href="#i-up" /></svg></button>
+      </div>
+    </div>
+
+    <nav class="tabbar" aria-label="Main navigation">
+      <a href="#home" data-nav="home"><svg class="i"><use href="#i-home" /></svg><span>Home</span></a>
+      <a href="#browse" data-nav="browse"><svg class="i"><use href="#i-browse" /></svg><span>Browse</span></a>
+      <a href="#search" data-nav="search"><svg class="i"><use href="#i-search" /></svg><span>Search</span></a>
+      <a href="#library" data-nav="library"><svg class="i"><use href="#i-library" /></svg><span>Library</span></a>
+      <a href="#queue" data-nav="queue"><svg class="i"><use href="#i-queue" /></svg><span>Up next</span><b class="nav-count" data-queue-count hidden></b></a>
+    </nav>
+
+    <section class="np" id="np" role="dialog" aria-modal="true" aria-label="Now playing" hidden>
+      <div class="np-backdrop" id="np-backdrop"></div>
+      <div class="np-inner">
+        <header class="np-head">
+          <button class="icon-btn" type="button" data-action="close-player" aria-label="Close player"><svg class="i"><use href="#i-down" /></svg></button>
+          <span class="np-eyebrow" id="np-eyebrow">Now playing</span>
+          <button class="icon-btn" type="button" data-action="np-more" aria-label="More actions"><svg class="i"><use href="#i-more" /></svg></button>
         </header>
-        <main id="main" tabindex="-1">
-          <p class="message">Opening the library…</p>
-        </main>
+        <div class="np-body">
+          <div class="np-art" id="np-art"></div>
+          <div class="np-meta">
+            <h2 id="np-title"></h2>
+            <p id="np-sub"></p>
+          </div>
+          <div class="np-scrub">
+            <input type="range" id="np-range" min="0" max="1000" step="1" value="0" aria-label="Seek" />
+            <div class="np-times"><span id="np-elapsed">0:00</span><span id="np-left">-0:00</span></div>
+          </div>
+          <div class="np-controls">
+            <button class="chip-btn" type="button" data-action="speed" aria-label="Playback speed"><span data-speed-label>1×</span></button>
+            <button class="icon-btn lg" type="button" data-action="skip-back" aria-label="Back 15 seconds"><svg class="i"><use href="#i-back" /></svg><span class="skip-n" data-skip-back>15</span></button>
+            <button class="play-btn xl" type="button" data-action="toggle" aria-label="Play"><svg class="i"><use href="#i-play" /></svg></button>
+            <button class="icon-btn lg" type="button" data-action="skip-fwd" aria-label="Forward 30 seconds"><svg class="i"><use href="#i-fwd" /></svg><span class="skip-n" data-skip-fwd>30</span></button>
+            <button class="chip-btn" type="button" data-action="sleep" aria-label="Sleep timer"><svg class="i"><use href="#i-timer" /></svg><span data-sleep-label></span></button>
+          </div>
+          <div class="np-actions" id="np-actions"></div>
+          <div class="np-live" id="np-live" hidden>
+            <div class="np-live-head"><span>Live transcript</span><button class="link" type="button" data-action="np-transcript">Open full text</button></div>
+            <p id="np-live-text"></p>
+          </div>
+          <div class="np-next" id="np-next"></div>
+        </div>
+      </div>
+    </section>
+
+    <div class="sheet-wrap" id="sheet" hidden>
+      <div class="sheet-backdrop" data-action="close-sheet"></div>
+      <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+        <div class="sheet-grip" aria-hidden="true"></div>
+        <div id="sheet-body"></div>
       </div>
     </div>
-    <div class="player" id="player" hidden>
-      <div>
-        <strong id="player-title"></strong
-        ><small>AI narration · Spurgeon's Sermons</small>
-      </div>
-      <audio id="audio" controls preload="metadata"></audio>
-      <button class="quiet" type="button" data-action="playback-options">
-        Playback
-      </button>
-      <button class="quiet player-note" type="button" data-action="player-note">
-        Note
-      </button>
-      <button
-        class="quiet"
-        type="button"
-        data-action="close-player"
-        aria-label="Close player"
-      >
-        ×
-      </button>
-    </div>
-    <dialog id="playback-dialog" aria-labelledby="playback-title">
-      <h2 id="playback-title">Playback</h2>
-      <div class="stack">
-        <div class="actions">
-          <button type="button" data-action="audio-skip" data-offset="-15">← 15 sec</button>
-          <button type="button" data-action="audio-skip" data-offset="15">15 sec →</button>
-        </div>
-        <div class="field"><label for="speed">Playback speed</label>
-          <select id="speed">
-            <option value="0.75">0.75×</option>
-            <option value="1" selected>1×</option>
-            <option value="1.25">1.25×</option>
-            <option value="1.5">1.5×</option>
-            <option value="1.75">1.75×</option>
-            <option value="2">2×</option>
-          </select>
-        </div>
-        <div class="field"><label for="sleep-timer">Sleep timer</label>
-          <select id="sleep-timer">
-            <option value="0">Off</option>
-            <option value="10">10 minutes</option>
-            <option value="20">20 minutes</option>
-            <option value="30">30 minutes</option>
-            <option value="45">45 minutes</option>
-            <option value="60">60 minutes</option>
-          </select>
-        </div>
-        <p id="sleep-status" class="muted" aria-live="polite" hidden></p>
-      </div>
-      <form method="dialog"><button class="quiet">Close</button></form>
-    </dialog>
-    <dialog id="account-dialog" aria-labelledby="account-title">
-      <div id="account-body"></div>
-      <form method="dialog"><button class="quiet">Close</button></form>
-    </dialog>
+
     <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+    <audio id="audio" preload="metadata"></audio>
   </body>
 </html>

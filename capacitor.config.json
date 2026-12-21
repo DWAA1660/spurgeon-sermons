@@ -2,8 +2,12 @@
   "appId": "org.spurgeonssermons.library",
   "appName": "Spurgeon's Sermons",
   "webDir": "www",
+  "backgroundColor": "#f7f3ea",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true
+  },
   "plugins": {
-    "CapacitorHttp": { "enabled": true },
-    "CapacitorCookies": { "enabled": true }
+    "SystemBars": { "insetsHandling": "css" }
   }
 }

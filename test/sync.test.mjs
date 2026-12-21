@@ -10,7 +10,7 @@ import test from 'node:test';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-test('account activity converges and keeps conflicting private notes', async t => {
+test('account activity converges, syncs incrementally and keeps conflicting private notes', async t => {
   const data = await mkdtemp(join(tmpdir(), 'spurgeon-tests-'));
   const server = spawn(process.execPath, ['server.mjs'], { cwd: root, env: { ...process.env, PORT: '0', HOST: '127.0.0.1', SPURGEON_DATA_DIR: data } });
   t.after(() => server.kill());
@@ -22,10 +22,11 @@ test('account activity converges and keeps conflicting private notes', async t =
   }
   assert.ok(origin);
 
-  async function post(path, payload, cookie) {
+  async function post(path, payload, auth) {
+    const header = auth?.startsWith('Bearer ') ? { Authorization: auth } : auth ? { Cookie: auth } : {};
     const response = await fetch(`${origin}/api/${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
+      headers: { 'Content-Type': 'application/json', ...header },
       body: JSON.stringify(payload)
     });
     return { status: response.status, cookie: response.headers.get('Set-Cookie')?.split(';')[0], data: await response.json() };
@@ -38,6 +39,8 @@ test('account activity converges and keeps conflicting private notes', async t =
   assert.equal(first.status, 200);
   assert.equal(second.status, 200);
   assert.equal(outsider.status, 200);
+  assert.equal((await post('signup', credentials)).status, 409);
+  assert.equal((await post('login', { ...credentials, password: 'wrong password' })).status, 401);
   assert.equal((await post('sync', { operations: [] })).status, 401);
 
   const key = `preach-the-gospel/note/${randomUUID()}`;
@@ -53,6 +56,7 @@ test('account activity converges and keeps conflicting private notes', async t =
   await post('sync', { operations: [editB, removed] }, second.cookie);
   const result = await post('sync', { operations: [editA, editA, favorite] }, first.cookie);
   assert.equal(result.status, 200);
+  assert.equal(result.data.full, true);
   const rows = result.data.entries;
   assert.equal(rows.length, 3);
   assert.equal(rows.find(row => row.key === key).value.text, 'Second device edit');
@@ -60,9 +64,40 @@ test('account activity converges and keeps conflicting private notes', async t =
   assert.equal(rows.find(row => row.key.endsWith('/favorite')).value, false);
   assert.deepEqual((await post('sync', { operations: [] }, outsider.cookie)).data.entries, []);
 
-  assert.equal((await post('delete-account', { password: 'incorrect password' }, second.cookie)).status, 403);
-  assert.equal((await post('delete-account', { password: credentials.password }, second.cookie)).status, 200);
+  // Incremental sync returns only rows written after the cursor (less the five-second overlap).
+  await new Promise(done => setTimeout(done, 5200));
+  const listen = { key: 'preach-the-gospel/listen', value: { seconds: 61, edition: 'e1', duration: 1800 }, version: randomUUID(), changed: Date.now() };
+  const delta = await post('sync', { operations: [listen], since: result.data.cursor + 5000 }, first.cookie);
+  assert.equal(delta.status, 200);
+  assert.equal(delta.data.full, false);
+  assert.deepEqual(delta.data.entries.map(row => row.key), ['preach-the-gospel/listen']);
+
+  // Queue and settings records are validated.
+  const queue = { key: 'account/queue', value: ['preach-the-gospel', 'the-comforter'], version: randomUUID(), changed: Date.now() };
+  assert.equal((await post('sync', { operations: [queue] }, first.cookie)).status, 200);
+  assert.equal((await post('sync', { operations: [{ ...queue, version: randomUUID(), value: ['Bad Slug'] }] }, first.cookie)).status, 400);
+  assert.equal((await post('sync', { operations: [{ ...queue, key: 'preach-the-gospel/queue', version: randomUUID() }] }, first.cookie)).status, 400);
+
+  // The native app signs in with a bearer token instead of a cookie.
+  const native = await post('login', { ...credentials, client: 'native' });
+  assert.match(native.data.token, /^[a-f0-9]{64}$/);
+  const bearer = `Bearer ${native.data.token}`;
+  assert.equal((await post('sync', { operations: [] }, bearer)).data.entries.length, 5);
+
+  // Changing the password signs out every other session.
+  assert.equal((await post('change-password', { password: 'incorrect password', newPassword: 'whatever else' }, bearer)).status, 403);
+  const changed = await post('change-password', { password: credentials.password, newPassword: 'a newer test password', client: 'native' }, bearer);
+  assert.equal(changed.status, 200);
   assert.equal((await post('sync', { operations: [] }, first.cookie)).status, 401);
+  assert.equal((await post('sync', { operations: [] }, bearer)).status, 401);
+  assert.equal((await post('sync', { operations: [] }, `Bearer ${changed.data.token}`)).status, 200);
+  credentials.password = 'a newer test password';
+  const relogin = await post('login', credentials);
+  assert.equal(relogin.status, 200);
+
+  assert.equal((await post('delete-account', { password: 'incorrect password' }, relogin.cookie)).status, 403);
+  assert.equal((await post('delete-account', { password: credentials.password }, relogin.cookie)).status, 200);
+  assert.equal((await post('sync', { operations: [] }, relogin.cookie)).status, 401);
   const recreated = await post('signup', credentials);
   assert.equal(recreated.status, 200);
   assert.deepEqual((await post('sync', { operations: [] }, recreated.cookie)).data.entries, []);

@@ -1,1964 +1,1746 @@
 import { apiOrigin } from './config.js';
-import { applySync, content, download, forgetProfile, listDownloads, mergeGuest, profile, removeDownload, request, saveActivity, saveDownload, url } from './store.js';
+import * as S from './store.js';
+import { BOOKS, bookFromSlug, hue, clock, cleanTitle, cover, dailyPick, dateString, escape, hoursLabel, issueNumber, minutes, parseScripture, preachingDate, preachingYear, relativeTime, slugBook, testament, volumeCover, volumeName } from './data.js';
+import { createPlayer } from './player.js';
 
-const main = document.querySelector('main');
-const player = document.querySelector('#player');
-const audio = document.querySelector('#audio');
-const dialog = document.querySelector('#account-dialog');
-const playbackDialog = document.querySelector('#playback-dialog');
-const speed = document.querySelector('#speed');
-const sleepTimer = document.querySelector('#sleep-timer');
-const accountBody = document.querySelector('#account-body');
-const toast = document.querySelector('#toast');
-const catalogKey = 'spurgeon-catalog';
-const selected = { q: '', volume: '', order: 'audio', page: 0, fullText: false, audioOnly: false, hits: null };
-const pageSize = 24;
-const localMobile = Boolean(window.Capacitor?.isNativePlatform() && !apiOrigin);
-const localNarration = !localMobile;
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+const main = $('#main');
+const native = Boolean(window.Capacitor?.isNativePlatform?.());
+const plugins = window.Capacitor?.Plugins || {};
+const publicOrigin = apiOrigin || location.origin;
+const artwork = `${publicOrigin}/assets/icon-512.png`;
+const icon = (name, cls = 'i') => `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+
+// ───────────────────────── State ─────────────────────────
 let items = [];
 let byId = new Map();
-let audioComplete = new Set();
-let audioPreviews = new Set();
+let order = new Map();
+let audioIdx = {};
 let email = localStorage.getItem('spurgeon-profile') || null;
-let isAdmin = false;
+let personal = { entries: {}, pending: [], cursor: 0 };
 let needsSignIn = false;
-let deletingAccount = false;
-let personal = { entries: {}, pending: [] };
-let syncPromise;
-let syncTimer;
-let toastTimer;
-let reading;
-let playing;
-let markedParagraph;
-let listenSaved = 0;
+let lastSync = Number(localStorage.getItem('spurgeon-last-sync')) || 0;
+let syncPromise = null;
+let syncTimer = null;
+let syncDue = 0;
 let renderId = 0;
-let downloadTask;
-let searchTimer;
-let searchGeneration = 0;
-let myLibraryFilter = 'all';
-let sleepDeadline = 0;
-let sleepTimeout;
-let hasLibraryExport = false;
+let reading = null;
+let downloaded = new Set();
+const downloading = new Map();
+const manifests = new Map();
+const scrollMemory = new Map();
+let lastHash = location.hash;
+let listenTally = 0;
+let tallyTimer = null;
+let lastTick = 0;
+let lastManualScroll = 0;
+let objectUrl = null;
+let lastPlayKey = '';
+let lastTitleKey = '';
+let liveKey = '';
+let markedParagraph = null;
+let toastTimer;
+let sheetCleanup = null;
+const textCache = new Map();
+const search = { q: '', full: false, status: 'any', length: 'any', sort: 'relevance', hits: null, generation: 0 };
+let libraryTab = 'progress';
+let browseTab = localStorage.getItem('spurgeon-browse-tab') || 'volumes';
 
-const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const dateString = value => value ? new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeZone: 'UTC' }).format(new Date(value)) : '';
-const volumeName = item => item.volume ? `Volume ${item.volume}` : (item.collection || 'Supplement');
-const normalized = value => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-const estimatedTime = item => item.words ? `${Math.max(1, Math.round(item.words / 220))} min read` : '';
-const issueNumber = item => item.issueLabel || [item.number, ...(item.issueAliases || [])].filter(number => number != null).join('–');
-const preachingDate = item => item.dateEvidence ? item.preachedOn : item.sourceDate && item.sourceDate < '1892' ? item.sourceDate : null;
-const value = (id, kind) => personal.entries[`${id}/${kind}`]?.value;
+const defaults = { theme: 'system', textSize: matchMedia('(max-width: 600px)').matches ? 19 : 20, rate: 1, skipBack: 15, skipFwd: 30, autoplay: true, continueVolume: true, followAlong: true };
+const syncedSettingKeys = ['rate', 'skipBack', 'skipFwd', 'autoplay', 'continueVolume', 'followAlong'];
+let settings = { ...defaults, ...safeJson(localStorage.getItem('spurgeon-settings')) };
+
+function safeJson(text) { try { return JSON.parse(text) || {}; } catch { return {}; } }
 const profileKey = () => email || 'guest';
+const entry = (id, kind) => personal.entries[`${id}/${kind}`];
+const val = (id, kind) => entry(id, kind)?.value;
+const isSaved = id => Boolean(val(id, 'favorite'));
+const isDone = id => Boolean(val(id, 'listenDone') || val(id, 'readDone'));
+const hasAudio = id => Object.keys(audioIdx).length ? Boolean(audioIdx[id]) : true;
+const titleOf = item => cleanTitle(item?.title);
+const durationOf = id => audioIdx[id]?.[0] || val(id, 'listen')?.duration || Math.round(((byId.get(id)?.words || 6500) / 145) * 60);
+const listenedSeconds = id => Math.max(0, Number(val(id, 'listen')?.seconds) || 0);
+const progressOf = id => Math.min(1, listenedSeconds(id) / (durationOf(id) || 1));
+const inProgress = id => !isDone(id) && listenedSeconds(id) > 20 && progressOf(id) < 0.985;
+const queue = () => (Array.isArray(val('account', 'queue')) ? val('account', 'queue') : []).filter(id => byId.has(id));
+const days = () => (val('account', 'days') && typeof val('account', 'days') === 'object' ? val('account', 'days') : {});
+const today = (offset = 0) => { const d = new Date(Date.now() - offset * 86400000); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const sermonLink = (id, anchor) => `#sermon/${id}${anchor ? `/${anchor}` : ''}`;
-const audioPath = (id, recording) => `/audio/${id}${recording.excerpt ? '.preview' : ''}.mp3?v=${encodeURIComponent(recording.edition)}`;
-const clockLabel = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
-const options = (values, current) => values.map(([id, label]) => `<option value="${escape(id)}" ${id === current ? 'selected' : ''}>${escape(label)}</option>`).join('');
+const metaLine = (item, { volume = true, date = false } = {}) => [
+  item.scripture,
+  volume && (item.volume ? `Vol. ${item.volume}${item.number != null ? ` · No. ${issueNumber(item)}` : ''}` : item.collection ? 'Supplement' : ''),
+  date && (preachingDate(item) ? dateString(preachingDate(item)) : 'Date unknown'),
+].filter(Boolean).map(escape).join(' · ');
 
-async function media(id, local) {
-  if (local?.recording && !local.recording.excerpt) return local.recording;
-  return await content(`/audio/${id}.json`).catch(() => null) || local?.recording || await content(`/audio/${id}.preview.json`).catch(() => null);
-}
-
-function notify(message) {
+// ───────────────────────── UI helpers ─────────────────────────
+function toast(message, action) {
+  const el = $('#toast');
   clearTimeout(toastTimer);
-  toast.textContent = message;
-  toast.hidden = false;
-  toastTimer = setTimeout(() => { toast.hidden = true; }, 3800);
+  el.innerHTML = `<span>${escape(message)}</span>${action ? `<button type="button" class="link" data-toast-action>${escape(action.label)}</button>` : ''}`;
+  el.hidden = false;
+  requestAnimationFrame(() => el.classList.add('show'));
+  if (action) el.querySelector('[data-toast-action]').onclick = () => { action.run(); el.classList.remove('show'); };
+  toastTimer = setTimeout(() => { el.classList.remove('show'); setTimeout(() => { el.hidden = true; }, 250); }, action ? 5000 : 3000);
 }
 
-function meta(item, timeline = false) {
-  const sourceDate = preachingDate(item);
-  return [item.scripture, volumeName(item), timeline ? (sourceDate ? dateString(sourceDate) : 'Preached date unknown') : item.publicationYear, estimatedTime(item)].filter(Boolean).map(escape).join(' · ');
+function openSheet(html, onMount) {
+  const wrap = $('#sheet');
+  $('#sheet-body').innerHTML = html;
+  wrap.hidden = false;
+  document.body.classList.add('sheet-open');
+  requestAnimationFrame(() => wrap.classList.add('open'));
+  sheetCleanup = onMount?.($('#sheet-body')) || null;
+  ($('#sheet-body [autofocus]') || $('#sheet-body button, #sheet-body input'))?.focus({ preventScroll: true });
+}
+function closeSheet() {
+  const wrap = $('#sheet');
+  if (wrap.hidden) return false;
+  wrap.classList.remove('open');
+  document.body.classList.remove('sheet-open');
+  if (typeof sheetCleanup === 'function') sheetCleanup();
+  sheetCleanup = null;
+  setTimeout(() => { if (!wrap.classList.contains('open')) wrap.hidden = true; }, 220);
+  return true;
 }
 
-function updateAccountStatus() {
-  document.querySelector('#sync-status').textContent = localMobile ? 'On this device' : needsSignIn ? 'Sign in to sync' : email ? personal.pending.length ? 'Sync pending' : 'My account' : 'Sign in';
+function confirmSheet({ title, body, confirm, danger }) {
+  return new Promise(resolve => {
+    openSheet(`<h2 id="sheet-title">${escape(title)}</h2><p class="muted">${escape(body)}</p><div class="sheet-actions"><button type="button" class="btn ghost" data-cancel>Cancel</button><button type="button" class="btn ${danger ? 'danger' : 'primary'}" data-ok>${escape(confirm)}</button></div>`, root => {
+      root.querySelector('[data-cancel]').onclick = () => { closeSheet(); resolve(false); };
+      root.querySelector('[data-ok]').onclick = () => { closeSheet(); resolve(true); };
+    });
+  });
 }
 
-async function store(id, kind, data, base) {
+function applyTheme() {
+  const theme = settings.theme === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : settings.theme;
+  document.documentElement.dataset.theme = theme;
+  localStorage.setItem('spurgeon-theme', settings.theme);
+  document.documentElement.style.setProperty('--reading-size', `${settings.textSize}px`);
+  const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+  $$('meta[name="theme-color"]').forEach(meta => meta.setAttribute('content', bg || '#f7f3ea'));
+  try { plugins.SystemBars?.setStyle?.({ style: theme === 'dark' ? 'DARK' : 'LIGHT' }); } catch {}
+}
+
+function saveSettings(patch, { sync = true } = {}) {
+  settings = { ...settings, ...patch };
+  localStorage.setItem('spurgeon-settings', JSON.stringify(settings));
+  if ('theme' in patch || 'textSize' in patch) applyTheme();
+  if ('rate' in patch) player.setRate(settings.rate);
+  updateSkipLabels();
+  if (sync && syncedSettingKeys.some(key => key in patch)) {
+    put('account', 'settings', Object.fromEntries(syncedSettingKeys.map(key => [key, settings[key]])));
+  }
+}
+
+function adoptSyncedSettings() {
+  const remote = entry('account', 'settings');
+  if (!remote?.value || remote.version === localStorage.getItem('spurgeon-settings-version')) return;
+  localStorage.setItem('spurgeon-settings-version', remote.version);
+  const patch = Object.fromEntries(syncedSettingKeys.filter(key => key in remote.value).map(key => [key, remote.value[key]]));
+  saveSettings(patch, { sync: false });
+}
+
+// ───────────────────────── Persistence & sync ─────────────────────────
+async function put(id, kind, value, urgency = 'soon', base) {
   const owner = profileKey();
-  const updated = await saveActivity(owner, `${id}/${kind}`, data, base);
+  const updated = await S.saveActivity(owner, `${id}/${kind}`, value, base);
   if (profileKey() !== owner) return;
   personal = updated;
-  updateAccountStatus();
-  if (email) {
-    clearTimeout(syncTimer);
-    syncTimer = setTimeout(synchronize, 800);
-  }
+  if (email) scheduleSync(urgency === 'lazy' ? 25000 : 800);
+  updateChrome();
+}
+
+function scheduleSync(delay) {
+  const due = Date.now() + delay;
+  if (syncTimer && syncDue <= due) return;
+  clearTimeout(syncTimer);
+  syncDue = due;
+  syncTimer = setTimeout(() => { syncTimer = null; synchronize(); }, delay);
 }
 
 function synchronize() {
-  if (!email || deletingAccount || syncPromise) return syncPromise;
+  if (!email || syncPromise || !navigator.onLine) return syncPromise;
+  clearTimeout(syncTimer);
+  syncTimer = null;
   const owner = email;
+  let remoteChanges = false;
   syncPromise = (async () => {
-    do {
-      const local = await profile(owner);
-      const sent = local.pending.slice(0, 100);
-      const result = await request('/api/sync', { operations: sent });
-      if (email !== owner || deletingAccount) return;
-      const updated = await applySync(owner, sent, result.entries);
+    for (let round = 0; round < 25; round++) {
+      const local = await S.profile(owner);
+      const sent = local.pending.slice(0, 200);
+      const reply = await S.request('/api/sync', { operations: sent, since: local.cursor || 0 });
       if (email !== owner) return;
-      personal = updated;
+      const mine = new Set(sent.map(op => op.version));
+      if (reply.entries.some(row => !mine.has(row.version) && personal.entries[row.key]?.version !== row.version)) remoteChanges = true;
+      personal = await S.applySync(owner, sent, reply);
       needsSignIn = false;
-      updateAccountStatus();
-      if (!sent.length) break;
-    } while (personal.pending.length);
-  })().catch(error => {
-    if (email === owner && error.status === 401) {
-      needsSignIn = true;
-      updateAccountStatus();
+      lastSync = Date.now();
+      localStorage.setItem('spurgeon-last-sync', String(lastSync));
+      if (!personal.pending.length) break;
     }
-  }).finally(() => { syncPromise = null; });
+  })().catch(error => {
+    if (error.status === 401 && email === owner) needsSignIn = true;
+  }).finally(() => {
+    syncPromise = null;
+    updateChrome();
+    if (remoteChanges) {
+      adoptSyncedSettings();
+      refreshAfterRemoteChange();
+    }
+  });
   return syncPromise;
 }
 
-function hasAudio(id) {
-  return audioComplete.has(id) || audioPreviews.has(id);
+function refreshAfterRemoteChange() {
+  const { page } = parseRoute();
+  if (['home', 'library', 'queue'].includes(page) && !main.contains(document.activeElement?.closest('input, textarea'))) render({ keepScroll: true });
+  else refreshRows();
 }
 
-async function refreshAudioIndex(redraw = true) {
-  if (localMobile) return;
-  try {
-    const data = await request('/api/audio-index');
-    audioComplete = new Set(data.complete || []);
-    audioPreviews = new Set(data.previews || []);
-    updateAudioFilterLabels();
-    if (redraw && document.querySelector('#results')) drawResults(location.hash === '#timeline');
-  } catch {}
-}
-
-function updateAudioFilterLabels() {
-  const countEl = document.querySelector('#audio-only-count');
-  if (countEl) countEl.textContent = audioComplete.size ? `(${audioComplete.size.toLocaleString()})` : '';
-  const volumeSelect = document.querySelector('#volume');
-  if (volumeSelect) {
-    const counts = new Map();
-    for (const item of items) {
-      if (item.volume && audioComplete.has(item.id)) counts.set(item.volume, (counts.get(item.volume) || 0) + 1);
-    }
-    for (const opt of volumeSelect.options) {
-      if (/^\d+$/.test(opt.value)) {
-        const vol = Number(opt.value);
-        const n = counts.get(vol) || 0;
-        opt.textContent = n ? `Volume ${vol} (${n} audio)` : `Volume ${vol}`;
-      }
-    }
+function tallyListening() {
+  // Count real listening time for the daily log and streaks.
+  const now = Date.now();
+  if (player.playing && lastTick) {
+    const delta = (now - lastTick) / 1000;
+    if (delta > 0 && delta < 10) listenTally += delta;
   }
+  lastTick = player.playing ? now : 0;
+  if (listenTally >= 60 || (!player.playing && listenTally > 5)) flushTally();
+}
+function flushTally() {
+  if (listenTally < 1) return;
+  const log = { ...days() };
+  const key = today();
+  log[key] = Math.min(86400, Math.round((log[key] || 0) + listenTally));
+  listenTally = 0;
+  const keys = Object.keys(log).sort();
+  while (keys.length > 400) delete log[keys.shift()];
+  put('account', 'days', log, 'lazy');
 }
 
-function row(item, timeline = false, remove = false) {
-  const favorite = Boolean(value(item.id, 'favorite'));
-  const complete = audioComplete.has(item.id);
-  const preview = !complete && audioPreviews.has(item.id);
-  const badge = complete ? '<span class="badge-audio">Audio</span>' : preview ? '<span class="badge-audio preview">Preview</span>' : '';
-  const playBtn = (complete || preview) ? `<button class="quiet play-inline" data-action="play" data-id="${item.id}" aria-label="Play ${escape(item.title)}" title="Play audio">▶</button>` : '';
-  const status = [value(item.id, 'readDone') && 'Read', value(item.id, 'listenDone') && 'Listened'].filter(Boolean).join(' · ');
-  return `<div class="result"><span class="number">${item.number == null ? '—' : `No. ${escape(issueNumber(item))}`}</span><div><a class="title" href="${sermonLink(item.id)}">${escape(item.title)}${badge}</a><small>${meta(item, timeline)}${item.kind && item.kind !== 'sermon' ? ` · ${escape(item.kind)}` : ''}${item.linkOnly ? ' · Source link' : ''}${status ? ` · ${status}` : ''}</small></div><div class="result-actions">${playBtn}${remove ? `<button class="quiet" data-action="remove-download" data-id="${item.id}" aria-label="Remove downloaded copy of ${escape(item.title)}">×</button>` : `<button class="quiet star" data-action="favorite" data-id="${item.id}" aria-label="Favorite ${escape(item.title)}" aria-pressed="${favorite}">${favorite ? '★' : '☆'}</button>`}</div></div>`;
+function streak() {
+  const log = days();
+  let count = 0;
+  for (let offset = log[today()] ? 0 : 1; offset < 400; offset++) {
+    if ((log[today(offset)] || 0) >= 60) count++;
+    else break;
+  }
+  return count;
 }
 
-function continueCards() {
-  const cards = ['read', 'listen'].map(kind => {
-    const latest = Object.values(personal.entries).filter(entry => entry.key.endsWith(`/${kind}`) && entry.value).sort((a, b) => b.changed - a.changed).find(entry => byId.has(entry.key.split('/')[0]));
-    if (!latest) return '';
-    const item = byId.get(latest.key.split('/')[0]);
-    const body = `<span class="eyebrow">Continue ${kind === 'read' ? 'reading' : 'listening'}</span><strong>${escape(item.title)}</strong><small>${escape(volumeName(item))}${kind === 'listen' ? ` · ${clockLabel(latest.value.seconds)} in` : ''}</small>`;
-    return kind === 'listen'
-      ? `<button class="card" type="button" data-action="play" data-id="${item.id}">${body}</button>`
-      : `<a class="card" href="${sermonLink(item.id, latest.value.anchor)}">${body}</a>`;
-  }).join('');
-  return cards ? `<section class="cards" aria-label="Continue">${cards}</section>` : '';
+function stats() {
+  const result = { finished: 0, seconds: 0, saved: 0, notes: 0, progress: 0, week: 0 };
+  const weekAgo = Date.now() - 7 * 86400000;
+  for (const item of Object.values(personal.entries)) {
+    if (item.value === null || item.value === false) continue;
+    const [id, kind] = item.key.split('/');
+    if (!byId.has(id)) continue;
+    if (kind === 'listenDone' || (kind === 'readDone' && !val(id, 'listenDone'))) {
+      result.finished++;
+      result.seconds += durationOf(id);
+      if (item.changed > weekAgo) result.week++;
+    } else if (kind === 'listen' && !isDone(id)) {
+      result.seconds += listenedSeconds(id);
+      if (inProgress(id)) result.progress++;
+    } else if (kind === 'favorite') result.saved++;
+    else if (kind === 'note') result.notes++;
+  }
+  return result;
 }
 
-function filterResults(timeline) {
-  const search = normalized(selected.q);
-  const queryNumber = /^\d+$/.test(search) ? Number(search) : null;
-  const results = items.filter(item => {
-    const volume = selected.volume === 'supplement' ? !item.volume : !selected.volume || Number(selected.volume) === item.volume;
-    const audioMatch = !selected.audioOnly || hasAudio(item.id);
-    const match = selected.fullText && search ? selected.hits?.has(item.id) : !search || item.number === queryNumber || item.issueAliases?.includes(queryNumber) || [item.issueLabel, item.title, item.subtitle, item.scripture, item.sourceDate].some(field => normalized(field).includes(search));
-    return volume && audioMatch && match;
+// ───────────────────────── Player ─────────────────────────
+const player = createPlayer({
+  audio: $('#audio'),
+  onProgress(id, seconds, length, force) {
+    const info = audioIdx[id];
+    const manifest = manifests.get(id);
+    const point = manifest?.paragraphs?.findLast(p => p.seconds <= seconds);
+    put(id, 'listen', {
+      seconds: Math.round(seconds * 10) / 10,
+      edition: info?.[1] || manifest?.edition || '',
+      duration: Math.round(length || durationOf(id)),
+      ...(point ? { anchor: point.anchor, offset: Math.round((seconds - point.seconds) * 10) / 10 } : {}),
+    }, force ? 'soon' : 'lazy');
+    if (length > 120 && seconds >= length - 25 && !isDone(id)) put(id, 'listenDone', true);
+  },
+  onEnded(id, { stopHere }) {
+    flushTally();
+    if (!isDone(id)) put(id, 'listenDone', true);
+    refreshRows([id]);
+    if (stopHere) { toast('Sleep timer: paused at the end of the sermon'); return; }
+    if (!settings.autoplay) return;
+    const next = nextAfter(id);
+    if (next) play(next, { autoplay: true });
+  },
+  onChange: () => updatePlayerUI(),
+  onError: error => toast(error.name === 'NotAllowedError' ? 'Tap play to start listening' : error.message || 'Playback failed'),
+});
+player.setRate(settings.rate);
+player.bindRemote({
+  nexttrack: () => { const next = nextAfter(player.state.id); if (next) play(next); },
+  previoustrack: () => player.seek(0),
+});
+
+async function getManifest(id) {
+  if (manifests.has(id)) return manifests.get(id);
+  const local = await S.download(id).catch(() => null);
+  const manifest = local?.recording?.paragraphs ? local.recording : await S.content(`/audio/${id}.json`).catch(() => null);
+  if (manifest) manifests.set(id, manifest);
+  return manifest;
+}
+
+function nextAfter(id) {
+  const upcoming = queue().filter(other => other !== id);
+  if (upcoming.length) return upcoming[0];
+  if (!settings.continueVolume) return null;
+  const item = byId.get(id);
+  if (!item) return null;
+  const start = order.get(id);
+  for (let i = start + 1; i < items.length; i++) {
+    const other = items[i];
+    if ((other.volume ?? null) !== (item.volume ?? null)) break;
+    if (hasAudio(other.id) && !isDone(other.id)) return other.id;
+  }
+  return null;
+}
+
+async function resumeAt(id, duration, edition) {
+  const saved = val(id, 'listen');
+  if (!saved?.seconds) return 0;
+  let seconds = saved.seconds;
+  if (saved.edition && edition && saved.edition !== edition && saved.anchor) {
+    const manifest = await getManifest(id);
+    const paragraphs = manifest?.paragraphs || [];
+    const index = paragraphs.findIndex(p => p.anchor === saved.anchor);
+    if (index >= 0) seconds = Math.min(paragraphs[index].seconds + (saved.offset || 0), paragraphs[index + 1]?.seconds ?? duration);
+  }
+  if (seconds >= duration - 30) return 0;
+  return Math.max(0, seconds - 2);
+}
+
+async function play(id, { at, autoplay = true } = {}) {
+  if (player.state.id === id && at === undefined) return player.toggle();
+  const item = byId.get(id);
+  if (!item) return;
+  let info = audioIdx[id];
+  if (!info) {
+    const manifest = await getManifest(id);
+    if (!manifest) { toast('Audio isn’t available for this sermon yet'); return; }
+    info = [manifest.seconds, manifest.edition];
+  }
+  const [duration, edition] = info;
+  if (player.state.id === id) { player.seek(at); if (autoplay) player.play(); return; }
+  const local = downloaded.has(id) ? await S.download(id).catch(() => null) : null;
+  if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; }
+  let src = S.url(`/audio/${id}.mp3?v=${encodeURIComponent(edition)}`);
+  if (local?.audio && (!local.recording?.edition || local.recording.edition === edition)) src = objectUrl = URL.createObjectURL(local.audio);
+  else if (!navigator.onLine) { toast('You’re offline. Download sermons to listen without a connection.'); return; }
+  const start = at ?? await resumeAt(id, duration, edition);
+  if (queue().includes(id)) put('account', 'queue', queue().filter(other => other !== id));
+  flushTally();
+  await player.load({ id, src, title: titleOf(item), subtitle: [volumeName(item), item.scripture].filter(Boolean).join(' · '), duration, at: start, autoplay, artwork });
+  getManifest(id).then(() => updateLiveTranscript(true));
+  refreshRows();
+}
+
+function setQueue(list) {
+  put('account', 'queue', [...new Set(list)].filter(id => byId.has(id)).slice(0, 500));
+}
+function addToQueue(id, { next = false } = {}) {
+  const list = queue().filter(other => other !== id);
+  if (next) list.unshift(id); else list.push(id);
+  setQueue(list);
+  toast(next ? 'Will play next' : 'Added to Up next', { label: 'Undo', run: () => setQueue(queue().filter(other => other !== id)) });
+}
+
+function updatePlayerUI() {
+  const st = player.state;
+  const mini = $('#mini');
+  const active = Boolean(st.id);
+  if (mini.hidden === active) {
+    mini.hidden = !active;
+    document.body.classList.toggle('has-player', active);
+  }
+  if (!active) { if (!$('#np').hidden) closeNowPlaying(); lastPlayKey = ''; return; }
+  const item = byId.get(st.id);
+  const time = player.time;
+  const length = player.length || durationOf(st.id);
+  const playing = player.playing;
+  const titleKey = st.id;
+  if (titleKey !== lastTitleKey) {
+    lastTitleKey = titleKey;
+    $('#mini-title').textContent = titleOf(item);
+    $('#mini-sub').textContent = st.subtitle;
+    $('#mini-cover').innerHTML = cover(item, 'xs');
+    $('#np-title').textContent = titleOf(item);
+    $('#np-sub').innerHTML = `${item.scripture ? `<a href="#book/${slugBook(parseScripture(item.scripture)?.book || '')}" data-close-np>${escape(item.scripture)}</a> · ` : ''}<a href="#volume/${item.volume || 'supplement'}" data-close-np>${escape(volumeName(item))}</a>${item.number != null ? ` · No. ${escape(issueNumber(item))}` : ''}`;
+    $('#np-art').innerHTML = cover(item, 'xl');
+    $('#np-eyebrow').textContent = preachingDate(item) ? `Preached ${dateString(preachingDate(item), 'long')}` : 'Now playing';
+    renderNpActions();
+  }
+  const pct = length ? Math.min(100, (time / length) * 100) : 0;
+  $('#mini-bar').style.width = `${pct}%`;
+  const range = $('#np-range');
+  if (!range.matches(':active')) {
+    range.value = String(Math.round(pct * 10));
+    range.style.setProperty('--fill', `${pct}%`);
+    $('#np-elapsed').textContent = clock(time);
+    $('#np-left').textContent = `-${clock(Math.max(0, length - time))}`;
+  }
+  const playKey = `${st.id}:${playing}:${st.loading}`;
+  if (playKey !== lastPlayKey) {
+    lastPlayKey = playKey;
+    for (const button of $$('[data-action="toggle"]')) {
+      button.innerHTML = st.loading && !playing ? '<span class="spinner"></span>' : icon(playing ? 'pause' : 'play');
+      button.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+    }
+    document.body.classList.toggle('is-playing', playing);
+    refreshPlayButtons();
+  }
+  $$('[data-speed-label]').forEach(el => { const text = `${Number(st.rate.toFixed(2))}×`; if (el.textContent !== text) el.textContent = text; });
+  const sleepText = st.sleepEnd ? 'End' : st.sleepAt ? clock((st.sleepAt - Date.now()) / 1000) : '';
+  $$('[data-sleep-label]').forEach(el => { if (el.textContent !== sleepText) el.textContent = sleepText; });
+  if (!$('#np').hidden) updateLiveTranscript();
+  followAlong();
+  tallyListening();
+}
+
+function updateSkipLabels() {
+  $$('[data-skip-back]').forEach(el => { el.textContent = settings.skipBack; });
+  $$('[data-skip-fwd]').forEach(el => { el.textContent = settings.skipFwd; });
+  $$('[data-action="skip-back"]').forEach(el => el.setAttribute('aria-label', `Back ${settings.skipBack} seconds`));
+  $$('[data-action="skip-fwd"]').forEach(el => el.setAttribute('aria-label', `Forward ${settings.skipFwd} seconds`));
+}
+
+function refreshPlayButtons() {
+  const st = player.state;
+  for (const button of $$('[data-row] .row-play, [data-card-play]')) {
+    const id = button.dataset.id;
+    const on = st.id === id && player.playing;
+    const iconEl = button.querySelector('.row-play-icon, .card-play-icon');
+    if (iconEl) iconEl.innerHTML = icon(on ? 'pause' : 'play');
+    button.closest('[data-row]')?.classList.toggle('is-current', st.id === id);
+  }
+  const hero = $('[data-hero]');
+  if (hero) updateHeroPlay(hero.dataset.hero);
+}
+
+function renderNpActions() {
+  const id = player.state.id;
+  if (!id) return;
+  const saved = isSaved(id);
+  const done = isDone(id);
+  $('#np-actions').innerHTML = `
+    <button type="button" class="np-act" data-action="save" data-id="${id}" aria-pressed="${saved}">${icon(saved ? 'bookmark-fill' : 'bookmark')}<span>${saved ? 'Saved' : 'Save'}</span></button>
+    <button type="button" class="np-act" data-action="done" data-id="${id}" aria-pressed="${done}">${icon(done ? 'check-circle' : 'check')}<span>${done ? 'Finished' : 'Mark finished'}</span></button>
+    <a class="np-act" href="${sermonLink(id)}" data-close-np>${icon('text')}<span>Transcript</span></a>
+    <a class="np-act" href="#queue" data-close-np>${icon('queue')}<span>Up next${queue().length ? ` (${queue().length})` : ''}</span></a>`;
+  const next = nextAfter(id);
+  const nextItem = next && byId.get(next);
+  $('#np-next').innerHTML = nextItem ? `<span class="np-next-label">${queue().length ? 'Up next' : 'Next in this volume'}</span><button type="button" class="np-next-item" data-action="play" data-id="${next}" data-at="resume">${cover(nextItem, 'xs')}<span><strong>${escape(titleOf(nextItem))}</strong><small>${metaLine(nextItem)}</small></span>${icon('play')}</button>` : '';
+}
+
+async function updateLiveTranscript(force = false) {
+  const id = player.state.id;
+  const panel = $('#np-live');
+  const manifest = id && manifests.get(id);
+  if (!manifest?.paragraphs?.length) { panel.hidden = true; return; }
+  const point = manifest.paragraphs.findLast(p => p.seconds <= player.time) || manifest.paragraphs[0];
+  const key = `${id}/${point.anchor}`;
+  if (key === liveKey && !force) return;
+  liveKey = key;
+  const text = await sermonText(id);
+  if (player.state.id !== id) return;
+  const block = text?.blocks?.find(b => b.id === point.anchor);
+  panel.hidden = !block;
+  if (block) $('#np-live-text').textContent = block.text;
+}
+
+async function sermonText(id) {
+  if (textCache.has(id)) return textCache.get(id);
+  const local = downloaded.has(id) || !navigator.onLine ? await S.download(id).catch(() => null) : null;
+  const text = local?.text || await S.content(`/library/sermons/${id}.json`).catch(() => null);
+  if (text) {
+    textCache.set(id, text);
+    if (textCache.size > 12) textCache.delete(textCache.keys().next().value);
+  }
+  return text;
+}
+
+function openNowPlaying() {
+  if (!player.state.id) return;
+  const np = $('#np');
+  np.hidden = false;
+  document.body.classList.add('np-open');
+  requestAnimationFrame(() => np.classList.add('open'));
+  lastTitleKey = '';
+  updatePlayerUI();
+  updateLiveTranscript(true);
+  if (!history.state?.np) history.pushState({ np: true }, '', location.href);
+}
+function closeNowPlaying(fromHistory = false) {
+  const np = $('#np');
+  if (np.hidden) return false;
+  np.classList.remove('open');
+  document.body.classList.remove('np-open');
+  setTimeout(() => { if (!np.classList.contains('open')) np.hidden = true; }, 260);
+  if (!fromHistory && history.state?.np) history.back();
+  return true;
+}
+
+function speedSheet() {
+  const presets = [0.8, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+  openSheet(`<h2 id="sheet-title">Playback speed</h2>
+    <div class="speed-big"><button type="button" class="icon-btn" data-step="-0.05" aria-label="Slower">−</button><output id="speed-out">${player.state.rate.toFixed(2)}×</output><button type="button" class="icon-btn" data-step="0.05" aria-label="Faster">+</button></div>
+    <input type="range" id="speed-range" min="0.5" max="3" step="0.05" value="${player.state.rate}" aria-label="Playback speed">
+    <div class="chips">${presets.map(p => `<button type="button" class="chip" data-rate="${p}" aria-pressed="${Math.abs(player.state.rate - p) < 0.001}">${p}×</button>`).join('')}</div>
+    <p class="muted small">Your speed is remembered${email ? ' and synced to your other devices' : ''}.</p>`, root => {
+    const set = rate => {
+      rate = Math.round(Math.min(3, Math.max(0.5, rate)) * 100) / 100;
+      saveSettings({ rate });
+      root.querySelector('#speed-out').textContent = `${rate.toFixed(2)}×`;
+      root.querySelector('#speed-range').value = rate;
+      root.querySelectorAll('[data-rate]').forEach(b => b.setAttribute('aria-pressed', Math.abs(rate - Number(b.dataset.rate)) < 0.001));
+    };
+    root.querySelector('#speed-range').oninput = e => set(Number(e.target.value));
+    root.querySelectorAll('[data-rate]').forEach(b => { b.onclick = () => set(Number(b.dataset.rate)); });
+    root.querySelectorAll('[data-step]').forEach(b => { b.onclick = () => set(player.state.rate + Number(b.dataset.step)); });
   });
-  const order = timeline ? 'preached' : selected.order;
-  if (order === 'audio') {
-    const rank = item => audioComplete.has(item.id) ? 0 : audioPreviews.has(item.id) ? 1 : 2;
-    results.sort((a, b) => rank(a) - rank(b) || (a.volume ?? 999) - (b.volume ?? 999) || (a.number ?? 9999) - (b.number ?? 9999));
-  } else if (order === 'printed-desc') {
-    results.sort((a, b) => (b.volume ?? -1) - (a.volume ?? -1) || (b.number ?? -1) - (a.number ?? -1));
-  } else if (order === 'title') {
-    results.sort((a, b) => a.title.localeCompare(b.title));
-  } else if (order === 'title-desc') {
-    results.sort((a, b) => b.title.localeCompare(a.title));
-  } else if (order === 'preached') {
-    const date = item => preachingDate(item) || '9999';
-    results.sort((a, b) => date(a).localeCompare(date(b)) || (a.number ?? 9999) - (b.number ?? 9999));
-  } else if (order === 'preached-desc') {
-    const date = item => preachingDate(item) || '0000';
-    results.sort((a, b) => date(b).localeCompare(date(a)) || (b.number ?? -1) - (a.number ?? -1));
-  } else if (order === 'shortest') {
-    results.sort((a, b) => (a.words || 999999) - (b.words || 999999) || (a.number ?? 9999) - (b.number ?? 9999));
-  } else if (order === 'longest') {
-    results.sort((a, b) => (b.words || 0) - (a.words || 0) || (a.number ?? 9999) - (b.number ?? 9999));
-  }
-  return results;
 }
 
-function drawResults(timeline) {
-  const target = document.querySelector('#results');
-  if (!target) return;
-  const found = filterResults(timeline);
-  const offset = selected.page * pageSize;
-  const shown = found.slice(offset, offset + pageSize);
-  document.querySelector('#count').textContent = `${found.length.toLocaleString()} ${found.length === 1 ? 'entry' : 'entries'}`;
-  target.innerHTML = shown.length ? `<div class="results">${shown.map(item => row(item, timeline)).join('')}</div>` : '<p class="message">No matching sermons.</p>';
-  document.querySelector('#pagination').innerHTML = found.length > pageSize ? `<button data-action="prev" ${offset ? '' : 'disabled'}>← Previous</button><small>${offset + 1}–${Math.min(offset + pageSize, found.length)} of ${found.length.toLocaleString()}</small><button data-action="next" ${offset + pageSize < found.length ? '' : 'disabled'}>Next →</button>` : '';
-  const batch = document.querySelector('#volume-download');
-  if (batch) batch.hidden = !selected.volume || selected.volume === 'supplement';
-  const epub = document.querySelector('#volume-epub');
-  if (epub) {
-    epub.hidden = batch.hidden || localMobile;
-    epub.href = url(`/api/volumes/${selected.volume}.epub`);
-  }
-  const epubLibrary = document.querySelector('#epub-library');
-  if (epubLibrary) epubLibrary.hidden = Boolean(selected.volume) || !hasLibraryExport;
-  const progress = document.querySelector('#volume-progress');
-  if (progress && selected.volume && selected.volume !== 'supplement') {
-    const volume = items.filter(item => item.volume === Number(selected.volume));
-    const read = volume.filter(item => value(item.id, 'readDone')).length;
-    const listened = volume.filter(item => value(item.id, 'listenDone')).length;
-    const withAudio = volume.filter(item => audioComplete.has(item.id)).length;
-    const audioLink = withAudio
-      ? ` · <button type="button" class="link-inline" data-action="filter-audio">${withAudio} with audio</button>`
-      : ' · 0 with audio';
-    progress.innerHTML = `${read} of ${volume.length} read · ${listened} listened${audioLink}`;
-    progress.hidden = false;
-  } else if (progress) progress.hidden = true;
-}
-
-function searchResults(timeline) {
-  clearTimeout(searchTimer);
-  const generation = ++searchGeneration;
-  if (!selected.fullText || !selected.q.trim()) { drawResults(timeline); return; }
-  document.querySelector('#results').innerHTML = '<p class="message">Searching sermon text…</p>';
-  document.querySelector('#pagination').innerHTML = '';
-  searchTimer = setTimeout(async () => {
-    try {
-      const result = await request(`/api/search?q=${encodeURIComponent(selected.q)}`);
-      if (generation !== searchGeneration || !document.querySelector('#results')) return;
-      selected.hits = new Set(result.ids);
-      drawResults(timeline);
-    } catch {
-      if (generation !== searchGeneration || !document.querySelector('#results')) return;
-      document.querySelector('#results').innerHTML = '<p class="message">Full-text search needs a connection to the library server. Title and Scripture search is available offline.</p>';
-    }
-  }, 240);
-}
-
-function durationLabel(seconds) {
-  const minutes = Math.max(1, Math.round(seconds / 60));
-  if (minutes < 60) return `${minutes} min`;
-  const hours = minutes / 60;
-  if (hours < 48) return `${Math.round(hours)} hr`;
-  const days = hours / 24;
-  if (days < 365) return `${Math.round(days)} days`;
-  return `${(days / 365.25).toFixed(1)} years`;
-}
-
-function narrationPanel() {
-  return `<section class="panel narration-progress" id="narration-progress" aria-labelledby="narration-heading">
-    <div class="narration-heading"><h2 id="narration-heading">Narration progress</h2><div class="narration-heading-actions"><strong id="narration-count" role="status">Checking the queue…</strong><a class="button quiet" href="#leaderboard">Leaderboard</a><button type="button" class="quiet" data-action="volunteer">Volunteer your machine →</button>${isAdmin && !needsSignIn ? '<button type="button" class="quiet" data-action="admin">Admin panel</button>' : ''}</div></div>
-    <progress id="narration-total-bar" aria-label="Sermons with completed audio" hidden></progress>
-    <p id="narration-current" class="muted"></p>
-    <progress id="narration-current-bar" aria-label="Segments finished for the current sermon" hidden></progress>
-    <div id="narration-workers" class="narration-workers" hidden></div>
-    <p id="narration-timing" class="muted"></p>
-  </section>`;
-}
-
-async function refreshNarration() {
-  const panel = document.querySelector('#narration-progress');
-  if (!panel || document.hidden) return;
-  try {
-    const status = await request('/api/narration-status');
-    if (!panel.isConnected) return;
-    if (status.done !== audioComplete.size) refreshAudioIndex(true);
-    const count = panel.querySelector('#narration-count');
-    const pct = status.total ? ((status.done / status.total) * 100).toFixed(1) : '0.0';
-    const label = `${status.done.toLocaleString()} of ${status.total.toLocaleString()} finished (${pct}%)`;
-    if (count.textContent !== label) count.textContent = label;
-    const total = panel.querySelector('#narration-total-bar');
-    total.max = status.total;
-    total.value = status.done;
-    total.hidden = false;
-
-    const current = panel.querySelector('#narration-current');
-    const bar = panel.querySelector('#narration-current-bar');
-    const workersEl = panel.querySelector('#narration-workers');
-    if (Array.isArray(status.workers) && status.workers.length) {
-      current.textContent = `${status.workers.length} active narration ${status.workers.length === 1 ? 'worker' : 'workers'}:`;
-      bar.hidden = true;
-      workersEl.innerHTML = status.workers.map(w => {
-        const vol = w.volume ? `Vol. ${w.volume} · ` : '';
-        const wPct = w.total ? Math.round((w.done / w.total) * 100) : 0;
-        return `<div class="narration-worker">
-          <div class="narration-worker-row"><strong>${escape(w.worker)}</strong><span>${vol}${escape(w.title)} · ${w.done} / ${w.total} segments (${wPct}%)</span></div>
-          <progress max="${w.total}" value="${w.done}" aria-label="${escape(w.worker)} progress"></progress>
-        </div>`;
-      }).join('');
-      workersEl.hidden = false;
-    } else if (status.current) {
-      const sermon = status.current;
-      current.textContent = `Rendering ${sermon.title} · ${sermon.done} of ${sermon.total} segments finished`;
-      bar.max = sermon.total;
-      bar.value = sermon.done;
-      bar.hidden = false;
-      workersEl.hidden = true;
-    } else {
-      current.textContent = {
-        complete: 'All recordings are available.',
-        running: 'Qwen is preparing the next sermon.',
-        stopped: 'The narration worker is stopped.',
-        idle: 'No narration worker is currently active.',
-      }[status.state];
-      bar.hidden = true;
-      workersEl.hidden = true;
-    }
-    const timing = [];
-    if (status.elapsedSeconds != null) timing.push(`Queue running ${durationLabel(status.elapsedSeconds)}`);
-    if (status.paceSecondsPerSegment) timing.push(`Recent pace ${clockLabel(status.paceSecondsPerSegment)} per segment`);
-    if (status.estimatedSecondsRemaining != null) timing.push(`Rough estimate at this pace ${durationLabel(status.estimatedSecondsRemaining)} remaining`);
-    else if (status.state === 'running' && !status.workers?.length) timing.push('Waiting for enough completed segments to estimate the remaining time');
-    panel.querySelector('#narration-timing').textContent = timing.join(' · ');
-  } catch {
-    if (panel.isConnected) panel.querySelector('#narration-timing').textContent = 'Live status unavailable. Retrying automatically.';
-  }
-}
-
-function renderLibrary(timeline) {
-  const volumes = [...new Set(items.map(item => item.volume).filter(Boolean))];
-  const featured = ['preach-the-gospel', 'the-immutability-of-god', 'compel-them-to-come-in'].map(id => byId.get(id)).find(Boolean);
-  const volumeOptions = [['', 'All volumes'], ...volumes.map(n => [String(n), `Volume ${n}`]), ['supplement', 'Supplemental material']];
-  const sortOptions = [
-    ['audio', 'Audio available first'],
-    ['printed', 'Volume order (1 → 63)'],
-    ['printed-desc', 'Volume order (63 → 1)'],
-    ['preached', 'Preached date (oldest)'],
-    ['preached-desc', 'Preached date (newest)'],
-    ['title', 'Title (A → Z)'],
-    ['title-desc', 'Title (Z → A)'],
-    ['shortest', 'Shortest first'],
-    ['longest', 'Longest first'],
-  ];
-  main.innerHTML = `<div class="stack">${timeline ? '' : `<section class="hero"><div><span class="eyebrow">Charles Haddon Spurgeon · 1834–1892</span><h1>Spurgeon's<br><em>Sermons</em></h1><p>Read the New Park Street and Metropolitan Tabernacle sermons, with your place and notes always close at hand.</p><div class="actions"><a class="button primary" href="#browse">Browse all volumes ↓</a><button type="button" data-action="filter-audio">Listen to available audio</button>${featured ? `<a class="button" href="${sermonLink(featured.id)}">Read a sermon</a>` : ''}</div></div><figure class="portrait"><img src="/assets/spurgeon.jpg" width="204" height="242" alt="Historic photographic portrait of Charles Haddon Spurgeon"><figcaption>Charles Haddon Spurgeon, c. 1870s</figcaption></figure></section>${localNarration ? narrationPanel() : ''}${continueCards()}`}
-      <section id="browse"><div class="heading">${timeline ? '<h1>Preaching timeline</h1>' : '<h2>The sermon library</h2>'}<small id="count" aria-live="polite"></small></div>${timeline ? '<p class="muted">Source-reported preaching dates. Entries without a confirmed date follow the dated sermons.</p>' : ''}
-      <div class="filters"><label class="field search"><span>Search</span><input type="search" id="query" placeholder="Title, Scripture, or sermon number" value="${escape(selected.q)}"></label><label class="field"><span>Volume</span><select id="volume">${options(volumeOptions, selected.volume)}</select></label>${timeline ? '' : `<label class="field"><span>Order</span><select id="sort">${options(sortOptions, selected.order)}</select></label>`}</div>
-      <div class="toolbar search-options"><div class="filter-checks">${localMobile ? '' : `<label><input id="audio-only" type="checkbox" ${selected.audioOnly ? 'checked' : ''}> Audio available only <span id="audio-only-count" class="muted"></span></label><label><input id="full-text" type="checkbox" ${selected.fullText ? 'checked' : ''}> Search full sermon text</label>`}</div><div class="actions"><button id="volume-download" data-action="volume-download" hidden>Save volume text offline</button><a class="button" id="volume-epub" data-action="export-epub" href="#" hidden>Download EPUB</a><a class="button" id="epub-library" href="${url('/exports/spurgeons-sermons-epub-library.zip')}" download hidden>Download EPUB library</a></div></div><p id="volume-progress" class="muted" hidden></p><div class="toolbar" id="batch-status" aria-live="polite" hidden></div><div id="results"></div><div class="toolbar" id="pagination"></div></section></div>`;
-  updateAudioFilterLabels();
-  searchResults(timeline);
-  if (localNarration && !timeline) refreshNarration();
-  document.querySelector('#audio-only')?.addEventListener('change', event => {
-    selected.audioOnly = event.target.checked;
-    selected.page = 0;
-    searchResults(timeline);
+function sleepSheet() {
+  const st = player.state;
+  const choices = [[0, 'Off'], [5, '5 minutes'], [10, '10 minutes'], [15, '15 minutes'], [30, '30 minutes'], [45, '45 minutes'], [60, '1 hour'], ['end', 'End of this sermon']];
+  const current = st.sleepEnd ? 'end' : st.sleepAt ? 'timer' : 0;
+  openSheet(`<h2 id="sheet-title">Sleep timer</h2>${st.sleepAt ? `<p class="muted">Pausing in ${clock((st.sleepAt - Date.now()) / 1000)}</p>` : ''}
+    <div class="menu">${choices.map(([value, label]) => `<button type="button" class="menu-item" data-sleep="${value}" aria-pressed="${String(value) === String(current)}">${icon(value === 0 ? 'close' : 'timer')}<span>${label}</span>${String(value) === String(current) ? icon('check', 'i trail') : ''}</button>`).join('')}</div>`, root => {
+    root.querySelectorAll('[data-sleep]').forEach(b => {
+      b.onclick = () => {
+        const value = b.dataset.sleep === 'end' ? 'end' : Number(b.dataset.sleep);
+        player.setSleep(value);
+        closeSheet();
+        toast(value === 0 ? 'Sleep timer off' : value === 'end' ? 'Will pause at the end of this sermon' : `Will pause in ${value} minutes`);
+      };
+    });
   });
-  document.querySelector('#full-text')?.addEventListener('change', event => {
-    selected.fullText = event.target.checked;
-    selected.page = 0;
-    searchResults(timeline);
-  });
-  for (const [id, key, event] of [['query', 'q', 'input'], ['volume', 'volume', 'change'], ['sort', 'order', 'change']]) {
-    document.querySelector(`#${id}`)?.addEventListener(event, e => { selected[key] = e.target.value; selected.page = 0; searchResults(timeline); });
-  }
-  if (location.hash === '#browse') document.querySelector('#browse').scrollIntoView();
 }
 
-async function renderCollection(mode, current) {
-  const downloaded = mode === 'downloads' ? new Set(await listDownloads()) : new Set();
-  if (current !== renderId) return;
-  const noted = new Set(Object.values(personal.entries).filter(entry => entry.value && entry.key.includes('/note/')).map(entry => entry.key.split('/')[0]));
-  const filters = [['all', 'All saved'], ['favorite', 'Favorites'], ['readDone', 'Read'], ['listenDone', 'Listened'], ['note', 'With notes']];
-  const matches = {
-    all: id => noted.has(id) || value(id, 'favorite') || value(id, 'readDone') || value(id, 'listenDone'),
-    note: id => noted.has(id),
+// ───────────────────────── Rows & lists ─────────────────────────
+function row(item, opts = {}) {
+  const id = item.id;
+  const done = isDone(id);
+  const saved = isSaved(id);
+  const audio = hasAudio(id);
+  const current = player.state.id === id;
+  const on = current && player.playing;
+  const p = progressOf(id);
+  const started = inProgress(id);
+  const length = durationOf(id);
+  const time = started ? `${minutes(length - listenedSeconds(id))} left` : audio ? minutes(length) : `${Math.max(1, Math.round((item.words || 0) / 230))} min read`;
+  const dl = downloaded.has(id);
+  const lead = opts.rank != null ? `<span class="row-rank">${opts.rank}</span>` : '';
+  return `<div class="row${done ? ' is-done' : ''}${current ? ' is-current' : ''}" data-row="${id}">${lead}
+    ${audio ? `<button type="button" class="row-play" data-action="play" data-id="${id}" aria-label="${on ? 'Pause' : 'Play'} ${escape(titleOf(item))}">${cover(item, 'sm')}<span class="row-play-icon">${icon(on ? 'pause' : 'play')}</span></button>` : `<a class="row-play" href="${sermonLink(id)}" aria-hidden="true" tabindex="-1">${cover(item, 'sm')}<span class="row-play-icon">${icon('text')}</span></a>`}
+    <a class="row-main" href="${sermonLink(id)}">
+      <span class="row-title">${escape(titleOf(item))}</span>
+      <span class="row-meta">${metaLine(item, opts)}</span>
+      <span class="row-status">${started ? `<span class="bar" aria-label="${Math.round(p * 100)}% listened"><span style="width:${(p * 100).toFixed(1)}%"></span></span>` : ''}<span class="row-time">${done ? `${icon('check-circle', 'i tiny ok')}Finished` : escape(time)}</span>${saved ? icon('bookmark-fill', 'i tiny accent') : ''}${dl ? icon('downloaded', 'i tiny') : ''}</span>
+    </a>
+    <div class="row-side">${opts.queue ? `<button type="button" class="icon-btn sm" data-action="queue-up" data-id="${id}" aria-label="Move up">${icon('up')}</button><button type="button" class="icon-btn sm" data-action="queue-down" data-id="${id}" aria-label="Move down">${icon('down')}</button><button type="button" class="icon-btn sm" data-action="queue-remove" data-id="${id}" aria-label="Remove from Up next">${icon('close')}</button>` : `<button type="button" class="icon-btn sm" data-action="menu" data-id="${id}" aria-label="More options for ${escape(titleOf(item))}">${icon('more')}</button>`}</div>
+  </div>`;
+}
+
+function refreshRows(ids) {
+  const wanted = ids ? new Set(ids) : null;
+  for (const el of $$('[data-row]')) {
+    const id = el.dataset.row;
+    if (wanted && !wanted.has(id)) continue;
+    const item = byId.get(id);
+    if (!item) continue;
+    const opts = safeJson(el.closest('[data-list-opts]')?.dataset.listOpts);
+    const rank = el.querySelector('.row-rank')?.textContent;
+    el.outerHTML = row(item, { ...opts, ...(rank ? { rank } : {}) });
+  }
+  const hero = $('[data-hero]');
+  if (hero && (!wanted || wanted.has(hero.dataset.hero))) renderHeroActions(hero.dataset.hero);
+  if (player.state.id) renderNpActions();
+}
+
+// Renders long lists in pages as the reader scrolls.
+function mountList(container, ids, opts = {}) {
+  if (!container) return;
+  container.dataset.listOpts = JSON.stringify(opts);
+  container.innerHTML = '';
+  if (!ids.length) { container.innerHTML = `<div class="empty">${opts.empty || 'Nothing here yet.'}</div>`; return; }
+  const list = document.createElement('div');
+  list.className = 'rows';
+  container.append(list);
+  let shown = 0;
+  const step = 40;
+  const sentinel = document.createElement('div');
+  sentinel.className = 'sentinel';
+  const more = () => {
+    const slice = ids.slice(shown, shown + step);
+    list.insertAdjacentHTML('beforeend', slice.map((id, i) => row(byId.get(id), { ...opts, ...(opts.ranked ? { rank: shown + i + 1 } : {}) })).join(''));
+    shown += slice.length;
+    if (shown >= ids.length) { observer.disconnect(); sentinel.remove(); }
   };
-  const filter = matches[myLibraryFilter] || (id => value(id, myLibraryFilter));
-  const saved = items.filter(item => mode === 'downloads' ? downloaded.has(item.id) : filter(item.id));
-  const controls = mode === 'saved' ? `<div class="switches" role="group" aria-label="Filter your library">${filters.map(([key, label]) => `<button type="button" data-action="saved-filter" data-filter="${key}" aria-pressed="${key === myLibraryFilter}">${label}</button>`).join('')}</div>` : '';
-  const empty = mode === 'downloads' ? 'Sermons you save for offline use will appear here.' : myLibraryFilter === 'all' ? 'Favorites, completed sermons, and sermons with notes will appear here.' : 'No sermons match this filter.';
-  main.innerHTML = `<div class="heading"><h1>${mode === 'downloads' ? 'Downloads' : 'My library'}</h1><small>${saved.length} ${saved.length === 1 ? 'sermon' : 'sermons'}</small></div><div class="stack">${mode === 'saved' ? continueCards() : ''}${controls}${saved.length ? `<div class="results">${saved.map(item => row(item, false, mode === 'downloads')).join('')}</div>` : `<p class="message">${empty}</p>`}</div>`;
+  const observer = new IntersectionObserver(entries => { if (entries.some(e => e.isIntersecting)) more(); }, { rootMargin: '800px' });
+  more();
+  if (shown < ids.length) { container.append(sentinel); observer.observe(sentinel); }
 }
 
-function notesFor(id) {
-  return Object.values(personal.entries).filter(entry => entry.key.startsWith(`${id}/note/`) && entry.value).sort((a, b) => b.changed - a.changed);
+function progressBar(done, total, label) {
+  const pct = total ? (done / total) * 100 : 0;
+  return `<div class="meter" role="img" aria-label="${escape(label || `${done} of ${total}`)}"><span style="width:${pct.toFixed(1)}%"></span></div>`;
 }
 
-function currentAnchor() {
-  const paragraphs = [...main.querySelectorAll('.prose [id]')];
-  if (!paragraphs.length) return null;
-  return (paragraphs.find(node => node.getBoundingClientRect().bottom > 90) || paragraphs.at(-1)).id;
+function card(item, kind = 'continue') {
+  const id = item.id;
+  const p = progressOf(id);
+  const on = player.state.id === id && player.playing;
+  const left = durationOf(id) - listenedSeconds(id);
+  return `<div class="card" data-row-card="${id}">
+    <button type="button" class="card-art" data-action="play" data-card-play data-id="${id}" aria-label="${on ? 'Pause' : 'Play'} ${escape(titleOf(item))}">${cover(item, 'md')}<span class="card-play-icon">${icon(on ? 'pause' : 'play')}</span></button>
+    <a class="card-body" href="${sermonLink(id)}"><strong>${escape(titleOf(item))}</strong><small>${kind === 'continue' ? `${minutes(left)} left` : metaLine(item)}</small></a>
+    ${kind === 'continue' ? progressBar(p, 1, `${Math.round(p * 100)}% listened`) : ''}
+  </div>`;
 }
 
-function notesMarkup(id) {
-  const notes = notesFor(id);
-  const draftKey = `spurgeon-draft/${profileKey()}/${id}`;
-  const draft = localStorage.getItem(draftKey) || '';
-  return `<h2>Private notes</h2><form id="notes-form" data-draft="${escape(draftKey)}"><label class="field"><span>Note</span><textarea maxlength="6000" name="note" required placeholder="Write a note about this sermon…">${escape(draft)}</textarea></label><p><button data-action="save-note" class="primary">Save note</button></p></form>${notes.map(note => `<div class="note"><small>${note.value.conflict ? 'Conflicting edit · ' : ''}${dateString(note.changed)}${note.value.seconds !== null ? ` · ${Math.floor(note.value.seconds / 60)}:${String(Math.floor(note.value.seconds % 60)).padStart(2, '0')}` : ''}</small><p>${escape(note.value.text)}</p><div class="actions">${note.value.anchor ? `<a class="button quiet" href="${sermonLink(id, note.value.anchor)}">Go to passage</a>` : ''}${note.value.seconds !== null ? `<button class="quiet" data-action="note-play" data-seconds="${note.value.seconds}" data-id="${id}">Play here</button>` : ''}<button class="quiet" data-action="edit-note" data-key="${note.key}">Edit</button><button class="quiet" data-action="delete-note" data-key="${note.key}">Delete</button></div></div>`).join('')}`;
+// ───────────────────────── Routing ─────────────────────────
+function parseRoute() {
+  const path = location.pathname.replace(/\/+$/, '');
+  if (!location.hash || location.hash === '#') {
+    if (path === '/privacy') return { page: 'privacy' };
+    if (path === '/terms') return { page: 'privacy' };
+    if (path === '/delete-account') return { page: 'delete-account' };
+    const direct = /^\/sermon\/([a-z0-9-]+)$/.exec(path);
+    if (direct) return { page: 'sermon', a: direct[1] };
+  }
+  const [route, query = ''] = location.hash.slice(1).split('?');
+  const [page = 'home', a = '', b = ''] = route.split('/');
+  return { page: page || 'home', a: decodeURIComponent(a), b: decodeURIComponent(b), params: new URLSearchParams(query) };
+}
+
+function setNav(page) {
+  const section = { volume: 'browse', book: 'browse', year: 'browse', sermon: null }[page] ?? page;
+  $$('[data-nav]').forEach(a => a.dataset.nav === section ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+}
+
+async function render({ keepScroll = false } = {}) {
+  saveReading();
+  const current = ++renderId;
+  const route = parseRoute();
+  setNav(route.page);
+  const views = { home: homeView, browse: browseView, volume: volumeView, book: bookView, year: yearView, search: searchView, library: libraryView, queue: queueView, sermon: sermonView, account: accountView, privacy: privacyView, 'delete-account': deleteAccountView };
+  const view = views[route.page] || homeView;
+  if (route.page !== 'sermon') reading = null;
+  const y = keepScroll ? window.scrollY : route.page === 'sermon' ? 0 : scrollMemory.get(location.hash);
+  if (!keepScroll) window.scrollTo(0, 0);
+  await view(route, current);
+  if (current !== renderId) return;
+  if (y) requestAnimationFrame(() => window.scrollTo(0, y));
+  main.classList.remove('enter');
+  void main.offsetWidth;
+  if (!keepScroll) main.classList.add('enter');
+}
+
+function pageHead(title, sub = '', extra = '') {
+  return `<header class="page-head"><div><h1>${title}</h1>${sub ? `<p class="muted">${sub}</p>` : ''}</div>${extra}</header>`;
+}
+
+// ───────────────────────── Views ─────────────────────────
+function greeting() {
+  const h = new Date().getHours();
+  return h < 5 ? 'Good evening' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+}
+
+function homeView() {
+  document.title = 'Spurgeon’s Sermons';
+  const listenable = items.filter(item => hasAudio(item.id));
+  const continuing = Object.values(personal.entries)
+    .filter(e => e.key.endsWith('/listen') && e.value && inProgress(e.key.split('/')[0]))
+    .sort((a, b) => b.changed - a.changed).map(e => byId.get(e.key.split('/')[0])).filter(Boolean).slice(0, 12);
+  const upNext = queue().slice(0, 4);
+  const st = stats();
+  const pick = dailyPick(listenable.filter(item => !isDone(item.id)).length ? listenable.filter(item => !isDone(item.id)) : listenable);
+  const streakDays = streak();
+  const week = [...Array(7)].map((_, i) => { const key = today(6 - i); return { key, seconds: days()[key] || 0, label: new Date(Date.now() - (6 - i) * 86400000).toLocaleDateString('en', { weekday: 'narrow' }) }; });
+  const weekMax = Math.max(1800, ...week.map(d => d.seconds));
+  const weekTotal = week.reduce((sum, d) => sum + d.seconds, 0);
+  const recentDone = Object.values(personal.entries).filter(e => e.key.endsWith('/listenDone') && e.value).sort((a, b) => b.changed - a.changed).map(e => e.key.split('/')[0]).filter(id => byId.has(id)).slice(0, 5);
+  // Suggest continuing the most recently touched volume.
+  const lastVolumeId = Object.values(personal.entries).filter(e => /\/(listen|listenDone)$/.test(e.key) && e.value).sort((a, b) => b.changed - a.changed).map(e => byId.get(e.key.split('/')[0])).find(item => item?.volume);
+  const volumeNext = lastVolumeId ? items.find(item => item.volume === lastVolumeId.volume && hasAudio(item.id) && !isDone(item.id) && !inProgress(item.id)) : null;
+  const popular = ['Psalms', 'John', 'Isaiah', 'Romans', 'Hebrews', 'Matthew', 'Luke', 'Genesis', 'Song of Solomon', 'Revelation'];
+  const sermonOfDay = pick ? `<section class="feature" style="--h:${hue(pick)}">
+      <div class="feature-art">${cover(pick, 'lg')}</div>
+      <div class="feature-body">
+        <span class="eyebrow">${icon('spark', 'i tiny')} Sermon of the day</span>
+        <h2><a href="${sermonLink(pick.id)}">${escape(titleOf(pick))}</a></h2>
+        <p class="feature-meta">${metaLine(pick, { date: true })}</p>
+        <div class="btn-row"><button type="button" class="btn primary" data-action="play" data-id="${pick.id}">${icon('play')} ${inProgress(pick.id) ? 'Resume' : 'Listen'} · ${minutes(durationOf(pick.id))}</button><button type="button" class="btn ghost" data-action="queue-add" data-id="${pick.id}">${icon('queue-add')} Up next</button></div>
+      </div></section>` : '';
+  main.innerHTML = `
+    <header class="home-head">
+      <div><p class="eyebrow">${new Date().toLocaleDateString('en', { weekday: 'long', month: 'long', day: 'numeric' })}</p><h1>${greeting()}</h1></div>
+      ${!email && !native ? `<a class="btn ghost sm" href="#account">${icon('sync')} Sign in to sync</a>` : !email ? `<a class="btn ghost sm" href="#account">${icon('user')} Sign in</a>` : ''}
+    </header>
+    ${continuing.length ? `<section class="block"><div class="block-head"><h2>Continue listening</h2><a class="link" href="#library">See all</a></div><div class="cards scroller">${continuing.map(item => card(item)).join('')}</div></section>` : ''}
+    <div class="home-grid">
+      ${sermonOfDay}
+      <section class="panel stats-panel">
+        <div class="block-head"><h2>Your listening</h2>${streakDays ? `<span class="pill flame">${icon('flame', 'i tiny')} ${streakDays}-day streak</span>` : ''}</div>
+        <div class="stat-row">
+          <div class="stat"><strong>${st.finished.toLocaleString()}</strong><small>finished</small></div>
+          <div class="stat"><strong>${hoursLabel(st.seconds)}</strong><small>listened</small></div>
+          <div class="stat"><strong>${st.progress}</strong><small>in progress</small></div>
+        </div>
+        ${progressBar(st.finished, items.length, `${st.finished} of ${items.length} sermons finished`)}
+        <p class="muted small">${st.finished.toLocaleString()} of ${items.length.toLocaleString()} sermons · ${((st.finished / (items.length || 1)) * 100).toFixed(1)}% of the collection</p>
+        <div class="week" aria-label="Listening in the last 7 days: ${minutes(weekTotal)}">${week.map(d => `<div class="week-day${d.key === today() ? ' is-today' : ''}"><span class="week-bar"><span style="height:${Math.max(d.seconds ? 6 : 0, (d.seconds / weekMax) * 100)}%"></span></span><small>${d.label}</small></div>`).join('')}</div>
+        <p class="muted small">${weekTotal ? `${minutes(weekTotal)} this week` : 'Listen a little each day to build a streak.'}</p>
+      </section>
+    </div>
+    ${upNext.length ? `<section class="block"><div class="block-head"><h2>Up next</h2><a class="link" href="#queue">Edit</a></div><div data-list="upnext"></div></section>` : ''}
+    ${volumeNext ? `<section class="block"><div class="block-head"><h2>Next in Volume ${volumeNext.volume}</h2><a class="link" href="#volume/${volumeNext.volume}">Open volume</a></div><div data-list="volnext"></div></section>` : ''}
+    <section class="block"><div class="block-head"><h2>Explore by book</h2><a class="link" href="#browse" data-browse-tab="scripture">All books</a></div>
+      <div class="chips">${popular.map(book => `<a class="chip" href="#book/${slugBook(book)}">${escape(book)}</a>`).join('')}</div></section>
+    ${recentDone.length ? `<section class="block"><div class="block-head"><h2>Recently finished</h2><a class="link" href="#library/finished">See all</a></div><div data-list="recent"></div></section>` : ''}
+    ${!continuing.length && !st.finished ? `<section class="panel welcome"><h2>Welcome</h2><p>All ${items.length.toLocaleString()} of Spurgeon’s published sermons, read aloud. Your place in every sermon is saved automatically. ${native ? '' : 'Sign in to keep your progress on every device.'}</p><div class="btn-row"><a class="btn primary" href="#volume/1">Start with Volume 1</a><a class="btn ghost" href="#browse">Browse the library</a></div></section>` : ''}`;
+  mountList($('[data-list="upnext"]'), upNext);
+  if (volumeNext) mountList($('[data-list="volnext"]'), [volumeNext.id], { volume: false });
+  mountList($('[data-list="recent"]'), recentDone);
+}
+
+function volumeSummary() {
+  const map = new Map();
+  for (const item of items) {
+    const key = item.volume || 'supplement';
+    if (!map.has(key)) map.set(key, { key, volume: item.volume || null, years: new Set(), count: 0, done: 0, seconds: 0, collection: item.collection });
+    const v = map.get(key);
+    v.count++;
+    if (isDone(item.id)) v.done++;
+    v.seconds += hasAudio(item.id) ? durationOf(item.id) : 0;
+    if (item.publicationYear) v.years.add(item.publicationYear);
+  }
+  return [...map.values()];
+}
+
+function browseView(route) {
+  document.title = 'Browse · Spurgeon’s Sermons';
+  if (route.a) browseTab = route.a;
+  const tabs = [['volumes', 'Volumes'], ['scripture', 'Scripture'], ['years', 'Years']];
+  let body = '';
+  if (browseTab === 'scripture') {
+    const counts = new Map();
+    const done = new Map();
+    for (const item of items) {
+      const ref = parseScripture(item.scripture);
+      if (!ref) continue;
+      counts.set(ref.book, (counts.get(ref.book) || 0) + 1);
+      if (isDone(item.id)) done.set(ref.book, (done.get(ref.book) || 0) + 1);
+    }
+    const group = name => BOOKS.filter(book => counts.has(book) && testament(book) === name).map(book => `<a class="book" href="#book/${slugBook(book)}"><span class="book-name">${escape(book)}</span><span class="book-count">${counts.get(book)}</span>${done.get(book) ? `<span class="book-done" style="width:${(done.get(book) / counts.get(book)) * 100}%"></span>` : ''}</a>`).join('');
+    body = `<section class="block"><h2 class="sub">Old Testament</h2><div class="books">${group('Old Testament')}</div></section><section class="block"><h2 class="sub">New Testament</h2><div class="books">${group('New Testament')}</div></section>`;
+  } else if (browseTab === 'years') {
+    const years = new Map();
+    let undated = 0;
+    for (const item of items) {
+      const y = preachingYear(item);
+      if (!y) { undated++; continue; }
+      if (!years.has(y)) years.set(y, { count: 0, done: 0 });
+      years.get(y).count++;
+      if (isDone(item.id)) years.get(y).done++;
+    }
+    const sorted = [...years.entries()].sort((a, b) => a[0] - b[0]);
+    body = `<p class="muted">Sermons by the year Spurgeon preached them, where the date is recorded.</p><div class="years">${sorted.map(([y, v]) => `<a class="year" href="#year/${y}"><strong>${y}</strong><small>${v.count} sermons</small>${progressBar(v.done, v.count)}</a>`).join('')}<a class="year" href="#year/undated"><strong>Undated</strong><small>${undated} sermons</small></a></div>`;
+  } else {
+    const volumes = volumeSummary();
+    body = `<div class="volumes">${volumes.map(v => `<a class="volume" href="#volume/${v.key}">${volumeCover(v.volume, [...v.years].join('–'))}<span class="volume-body"><strong>${v.volume ? `Volume ${v.volume}` : 'Supplement'}</strong><small>${v.volume ? `${v.volume <= 6 ? 'New Park Street' : 'Metropolitan Tabernacle'} · ${[...v.years][0] || ''}` : escape(v.collection || 'Additional sermons')}</small><small>${v.count} sermons · ${hoursLabel(v.seconds)}</small>${progressBar(v.done, v.count, `${v.done} of ${v.count} finished`)}${v.done ? `<small class="ok">${v.done} of ${v.count} finished</small>` : ''}</span></a>`).join('')}</div>`;
+  }
+  main.innerHTML = `${pageHead('Browse', `${items.length.toLocaleString()} sermons from the New Park Street and Metropolitan Tabernacle Pulpit`)}
+    <div class="segmented" role="tablist">${tabs.map(([key, label]) => `<a role="tab" href="#browse/${key}" aria-selected="${key === browseTab}">${label}</a>`).join('')}</div>${body}`;
+  localStorage.setItem('spurgeon-browse-tab', browseTab);
+}
+
+function collectionView({ title, eyebrow, sub, ids, sorts, defaultSort, opts = {}, back }) {
+  const key = `spurgeon-sort/${location.hash.split('/')[0]}`;
+  let sort = localStorage.getItem(key) || defaultSort;
+  if (!sorts.some(([k]) => k === sort)) sort = defaultSort;
+  let filter = 'all';
+  const done = ids.filter(isDone).length;
+  const total = ids.reduce((sum, id) => sum + (hasAudio(id) ? durationOf(id) : 0), 0);
+  const playable = ids.filter(id => hasAudio(id));
+  main.innerHTML = `${back ? `<a class="back" href="${back[0]}">${icon('left')} ${escape(back[1])}</a>` : ''}
+    <header class="collection-head">
+      <div><p class="eyebrow">${eyebrow}</p><h1>${title}</h1><p class="muted">${sub ? `${sub} · ` : ''}${ids.length} sermons · ${hoursLabel(total)} of audio</p>
+      <div class="collection-progress">${progressBar(done, ids.length)}<small>${done} of ${ids.length} finished</small></div></div>
+      <div class="btn-row"><button type="button" class="btn primary" data-action="play-collection">${icon('play')} ${playable.some(inProgress) ? 'Continue' : done ? 'Play next unfinished' : 'Play from the start'}</button><button type="button" class="btn ghost" data-action="queue-collection">${icon('queue-add')} Queue unfinished</button></div>
+    </header>
+    <div class="list-tools">
+      <div class="chips" role="group" aria-label="Filter">${[['all', 'All'], ['unfinished', 'Unfinished'], ['progress', 'In progress'], ['finished', 'Finished']].map(([k, l]) => `<button type="button" class="chip" data-filter="${k}" aria-pressed="${k === filter}">${l}</button>`).join('')}</div>
+      <label class="select"><span class="sr-only">Sort</span><select id="sort">${sorts.map(([k, l]) => `<option value="${k}" ${k === sort ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+    </div>
+    <div data-list="collection"></div>`;
+  const sorters = {
+    printed: (a, b) => order.get(a) - order.get(b),
+    'printed-desc': (a, b) => order.get(b) - order.get(a),
+    preached: (a, b) => (preachingDate(byId.get(a)) || '9999').localeCompare(preachingDate(byId.get(b)) || '9999') || order.get(a) - order.get(b),
+    title: (a, b) => titleOf(byId.get(a)).localeCompare(titleOf(byId.get(b))),
+    shortest: (a, b) => durationOf(a) - durationOf(b),
+    longest: (a, b) => durationOf(b) - durationOf(a),
+    scripture: (a, b) => { const x = parseScripture(byId.get(a).scripture) || {}; const y = parseScripture(byId.get(b).scripture) || {}; return (x.chapter - y.chapter) || (x.verse - y.verse) || order.get(a) - order.get(b); },
+  };
+  const draw = () => {
+    const filters = { all: () => true, unfinished: id => !isDone(id), progress: inProgress, finished: isDone };
+    const list = ids.filter(filters[filter]).sort(sorters[sort]);
+    mountList($('[data-list="collection"]'), list, { ...opts, empty: filter === 'finished' ? 'You haven’t finished any of these yet.' : 'Nothing matches this filter.' });
+  };
+  $$('[data-filter]').forEach(b => { b.onclick = () => { filter = b.dataset.filter; $$('[data-filter]').forEach(x => x.setAttribute('aria-pressed', x === b)); draw(); }; });
+  $('#sort').onchange = e => { sort = e.target.value; localStorage.setItem(key, sort); draw(); };
+  main.dataset.collection = JSON.stringify(ids.slice().sort(sorters[defaultSort]));
+  draw();
+}
+
+function volumeView(route) {
+  const isSupplement = route.a === 'supplement';
+  const n = Number(route.a);
+  const list = items.filter(item => isSupplement ? !item.volume : item.volume === n);
+  if (!list.length) return notFound();
+  const years = [...new Set(list.map(i => i.publicationYear).filter(Boolean))];
+  document.title = `${isSupplement ? 'Supplement' : `Volume ${n}`} · Spurgeon’s Sermons`;
+  collectionView({
+    title: isSupplement ? 'Supplemental sermons' : `Volume ${n}`,
+    eyebrow: isSupplement ? 'Additional collections' : `${n <= 6 ? 'The New Park Street Pulpit' : 'The Metropolitan Tabernacle Pulpit'}`,
+    sub: years.join('–'),
+    ids: list.map(i => i.id),
+    sorts: [['printed', 'Printed order'], ['printed-desc', 'Printed order (reverse)'], ['preached', 'Date preached'], ['title', 'Title'], ['shortest', 'Shortest first'], ['longest', 'Longest first']],
+    defaultSort: 'printed',
+    opts: { volume: true },
+    back: ['#browse/volumes', 'All volumes'],
+  });
+}
+
+function bookView(route) {
+  const book = bookFromSlug(route.a);
+  if (!book) return notFound();
+  const list = items.filter(item => parseScripture(item.scripture)?.book === book);
+  document.title = `${book} · Spurgeon’s Sermons`;
+  collectionView({ title: escape(book), eyebrow: testament(book), sub: '', ids: list.map(i => i.id), sorts: [['scripture', 'Chapter and verse'], ['printed', 'Printed order'], ['preached', 'Date preached'], ['title', 'Title'], ['shortest', 'Shortest first'], ['longest', 'Longest first']], defaultSort: 'scripture', back: ['#browse/scripture', 'All books'] });
+}
+
+function yearView(route) {
+  const undated = route.a === 'undated';
+  const year = Number(route.a);
+  const list = items.filter(item => undated ? !preachingYear(item) : preachingYear(item) === year);
+  if (!list.length) return notFound();
+  document.title = `${undated ? 'Undated' : year} · Spurgeon’s Sermons`;
+  collectionView({ title: undated ? 'Undated sermons' : String(year), eyebrow: 'Preached', sub: undated ? 'No recorded preaching date' : `Spurgeon was ${year - 1834} years old`, ids: list.map(i => i.id), sorts: [['preached', 'Date preached'], ['printed', 'Printed order'], ['title', 'Title'], ['shortest', 'Shortest first'], ['longest', 'Longest first']], defaultSort: undated ? 'printed' : 'preached', opts: { date: !undated }, back: ['#browse/years', 'All years'] });
+}
+
+function searchView(route) {
+  document.title = 'Search · Spurgeon’s Sermons';
+  if (route.params?.get('q') != null) search.q = route.params.get('q');
+  main.innerHTML = `<div class="search-head">
+      <label class="searchbox">${icon('search')}<input type="search" id="q" placeholder="Title, Scripture, sermon number or topic" value="${escape(search.q)}" autocomplete="off" enterkeyhint="search" aria-label="Search sermons"><button type="button" class="icon-btn sm" id="q-clear" aria-label="Clear search" ${search.q ? '' : 'hidden'}>${icon('close')}</button></label>
+      <label class="switch"><input type="checkbox" id="q-full" ${search.full ? 'checked' : ''}><span class="switch-ui"></span><span>Search inside sermon text</span></label>
+    </div>
+    <div class="list-tools">
+      <div class="chips" role="group" aria-label="Status">${[['any', 'All'], ['unstarted', 'Not started'], ['progress', 'In progress'], ['finished', 'Finished'], ['saved', 'Saved']].map(([k, l]) => `<button type="button" class="chip" data-status="${k}" aria-pressed="${k === search.status}">${l}</button>`).join('')}</div>
+      <div class="tool-selects">
+        <label class="select"><span class="sr-only">Length</span><select id="q-length">${[['any', 'Any length'], ['short', 'Under 30 min'], ['medium', '30–45 min'], ['long', 'Over 45 min']].map(([k, l]) => `<option value="${k}" ${k === search.length ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        <label class="select"><span class="sr-only">Sort</span><select id="q-sort">${[['relevance', 'Best match'], ['printed', 'Volume order'], ['preached', 'Date preached'], ['title', 'Title'], ['shortest', 'Shortest'], ['longest', 'Longest']].map(([k, l]) => `<option value="${k}" ${k === search.sort ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+      </div>
+    </div>
+    <p class="muted small" id="q-count" aria-live="polite"></p>
+    <div data-list="search"></div>`;
+  const input = $('#q');
+  let timer;
+  const run = () => runSearch();
+  input.oninput = () => {
+    search.q = input.value;
+    $('#q-clear').hidden = !search.q;
+    history.replaceState(history.state, '', search.q ? `#search?q=${encodeURIComponent(search.q)}` : '#search');
+    clearTimeout(timer);
+    timer = setTimeout(run, search.full ? 350 : 120);
+  };
+  input.onkeydown = e => { if (e.key === 'Enter') input.blur(); };
+  $('#q-clear').onclick = () => { input.value = ''; input.oninput(); input.focus(); };
+  $('#q-full').onchange = e => { search.full = e.target.checked; run(); };
+  $('#q-length').onchange = e => { search.length = e.target.value; run(); };
+  $('#q-sort').onchange = e => { search.sort = e.target.value; run(); };
+  $$('[data-status]').forEach(b => { b.onclick = () => { search.status = b.dataset.status; $$('[data-status]').forEach(x => x.setAttribute('aria-pressed', x === b)); run(); }; });
+  if (!native || !search.q) setTimeout(() => input.focus({ preventScroll: true }), 50);
+  run();
+}
+
+async function runSearch() {
+  const generation = ++search.generation;
+  const q = search.q.trim();
+  const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[’']/g, '');
+  const terms = norm(q).split(/\s+/).filter(Boolean);
+  let ids;
+  let scores = new Map();
+  if (search.full && q) {
+    $('#q-count').textContent = 'Searching the full text…';
+    try {
+      const result = await S.request(`/api/search?q=${encodeURIComponent(q)}`);
+      if (generation !== search.generation) return;
+      ids = result.ids.filter(id => byId.has(id));
+      ids.forEach((id, i) => scores.set(id, i));
+    } catch {
+      if (generation !== search.generation) return;
+      $('#q-count').textContent = '';
+      mountList($('[data-list="search"]'), [], { empty: 'Full-text search needs an internet connection.' });
+      return;
+    }
+  } else if (q) {
+    const number = /^\d+$/.test(q) ? Number(q) : null;
+    const ref = parseScripture(q);
+    ids = [];
+    for (const item of items) {
+      let score = 0;
+      if (number != null && (item.number === number || item.issueAliases?.includes(number))) score = 1000;
+      const title = norm(item.title);
+      const scripture = norm(item.scripture);
+      if (ref && /\d/.test(q) && parseScripture(item.scripture)?.book === ref.book && (!ref.chapter || parseScripture(item.scripture).chapter === ref.chapter)) score += 300;
+      if (terms.every(t => title.includes(t) || scripture.includes(t) || norm(item.subtitle).includes(t) || String(preachingYear(item)) === t)) {
+        score += title.startsWith(terms.join(' ')) ? 200 : title.includes(terms.join(' ')) ? 120 : 60;
+      }
+      if (score) { ids.push(item.id); scores.set(item.id, -score); }
+    }
+  } else {
+    ids = items.map(i => i.id);
+  }
+  const status = { any: () => true, unstarted: id => !isDone(id) && !inProgress(id), progress: inProgress, finished: isDone, saved: isSaved }[search.status];
+  const length = { any: () => true, short: id => durationOf(id) < 1800, medium: id => durationOf(id) >= 1800 && durationOf(id) <= 2700, long: id => durationOf(id) > 2700 }[search.length];
+  ids = ids.filter(id => status(id) && length(id));
+  const sorters = {
+    relevance: (a, b) => (scores.get(a) ?? 0) - (scores.get(b) ?? 0) || order.get(a) - order.get(b),
+    printed: (a, b) => order.get(a) - order.get(b),
+    preached: (a, b) => (preachingDate(byId.get(a)) || '9999').localeCompare(preachingDate(byId.get(b)) || '9999'),
+    title: (a, b) => titleOf(byId.get(a)).localeCompare(titleOf(byId.get(b))),
+    shortest: (a, b) => durationOf(a) - durationOf(b),
+    longest: (a, b) => durationOf(b) - durationOf(a),
+  };
+  ids.sort(sorters[search.sort]);
+  $('#q-count').textContent = q ? `${ids.length.toLocaleString()} ${ids.length === 1 ? 'result' : 'results'}` : `${ids.length.toLocaleString()} sermons`;
+  mountList($('[data-list="search"]'), ids, { empty: q ? `No sermons match “${escape(q)}”.${search.full ? '' : ' Try searching inside the sermon text.'}` : 'No sermons match these filters.' });
+}
+
+async function libraryView(route) {
+  document.title = 'My library · Spurgeon’s Sermons';
+  if (route.a) libraryTab = route.a;
+  const tabs = [['progress', 'In progress'], ['saved', 'Saved'], ['finished', 'Finished'], ['history', 'History'], ['notes', 'Notes'], ['downloads', 'Downloads']];
+  const entries = Object.values(personal.entries);
+  const byChange = kind => entries.filter(e => e.key.endsWith(`/${kind}`) && e.value).sort((a, b) => b.changed - a.changed).map(e => e.key.split('/')[0]).filter(id => byId.has(id));
+  const st = stats();
+  const counts = { progress: st.progress, saved: st.saved, finished: st.finished, notes: st.notes, downloads: downloaded.size };
+  main.innerHTML = `${pageHead('My library', email ? `Synced with ${escape(email)}` : native ? 'Saved on this device' : `Saved on this device · <a href="#account">Sign in</a> to sync`)}
+    <div class="segmented scrollable" role="tablist">${tabs.map(([k, l]) => `<a role="tab" href="#library/${k}" aria-selected="${k === libraryTab}">${l}${counts[k] ? ` <b>${counts[k]}</b>` : ''}</a>`).join('')}</div>
+    <div data-list="library"></div>`;
+  const target = $('[data-list="library"]');
+  if (libraryTab === 'progress') mountList(target, byChange('listen').filter(inProgress), { empty: 'Sermons you start will appear here, so you can pick up where you left off.' });
+  else if (libraryTab === 'saved') mountList(target, byChange('favorite'), { empty: `Tap ${icon('bookmark', 'i tiny')} Save on any sermon to keep it here.` });
+  else if (libraryTab === 'finished') {
+    const ids = [...new Set([...byChange('listenDone'), ...byChange('readDone')])];
+    mountList(target, ids, { empty: 'Sermons you finish will be listed here.' });
+  } else if (libraryTab === 'history') mountList(target, byChange('listen').slice(0, 300), { empty: 'Your listening history will appear here.' });
+  else if (libraryTab === 'notes') {
+    const notes = entries.filter(e => e.key.includes('/note/') && e.value?.text).sort((a, b) => b.changed - a.changed);
+    target.innerHTML = notes.length ? `<div class="notes-list">${notes.map(n => { const id = n.key.split('/')[0]; const item = byId.get(id); return item ? `<a class="note-card" href="${sermonLink(id, n.value.anchor)}"><small>${escape(titleOf(item))} · ${relativeTime(n.changed)}${n.value.seconds != null ? ` · ${clock(n.value.seconds)}` : ''}</small><p>${escape(n.value.text)}</p></a>` : ''; }).join('')}</div>` : `<div class="empty">Private notes you write on a sermon will be collected here.</div>`;
+  } else if (libraryTab === 'downloads') {
+    const list = await S.listDownloads();
+    const estimate = await navigator.storage?.estimate?.().catch(() => null);
+    const bytes = list.reduce((sum, d) => sum + d.bytes, 0);
+    target.insertAdjacentHTML('beforebegin', `<div class="panel slim"><p>${list.filter(d => d.audio).length} sermons downloaded · ${(bytes / 1048576).toFixed(0)} MB${estimate?.quota ? ` · ${((estimate.quota - estimate.usage) / 1073741824).toFixed(1)} GB free` : ''}</p>${list.length ? '<button type="button" class="btn ghost sm" data-action="clear-downloads">Remove all</button>' : ''}</div>`);
+    mountList(target, list.filter(d => byId.has(d.id)).sort((a, b) => b.savedAt - a.savedAt).map(d => d.id), { empty: `Download sermons with ${icon('download', 'i tiny')} to listen offline.` });
+  }
+}
+
+function queueView() {
+  document.title = 'Up next · Spurgeon’s Sermons';
+  const list = queue();
+  const now = player.state.id && byId.get(player.state.id);
+  main.innerHTML = `${pageHead('Up next', list.length ? `${list.length} ${list.length === 1 ? 'sermon' : 'sermons'} · ${hoursLabel(list.reduce((s, id) => s + durationOf(id) - listenedSeconds(id), 0))}` : '', list.length ? `<button type="button" class="btn ghost sm" data-action="queue-clear">${icon('trash')} Clear</button>` : '')}
+    ${now ? `<section class="block"><h2 class="sub">Now playing</h2><div data-list="now"></div></section>` : ''}
+    <section class="block"><h2 class="sub">Queue</h2><div data-list="queue"></div></section>
+    <section class="panel settings-mini">
+      <label class="switch"><input type="checkbox" data-setting="autoplay" ${settings.autoplay ? 'checked' : ''}><span class="switch-ui"></span><span>Play the next sermon automatically</span></label>
+      <label class="switch"><input type="checkbox" data-setting="continueVolume" ${settings.continueVolume ? 'checked' : ''}><span class="switch-ui"></span><span>When the queue is empty, continue through the volume</span></label>
+    </section>`;
+  if (now) mountList($('[data-list="now"]'), [now.id]);
+  mountList($('[data-list="queue"]'), list, { queue: true, empty: `Your queue is empty. Use ${icon('more', 'i tiny')} on any sermon and choose “Add to Up next”, or queue a whole volume.` });
+}
+
+// ── Sermon page ──
+function heroPlayLabel(id) {
+  const on = player.state.id === id && player.playing;
+  if (on) return `${icon('pause')} Pause`;
+  if (!hasAudio(id)) return `${icon('text')} Read`;
+  if (player.state.id === id) return `${icon('play')} Resume`;
+  if (inProgress(id)) return `${icon('play')} Resume · ${minutes(durationOf(id) - listenedSeconds(id))} left`;
+  if (isDone(id)) return `${icon('play')} Play again`;
+  return `${icon('play')} Play · ${minutes(durationOf(id))}`;
+}
+function updateHeroPlay(id) {
+  const button = $('[data-hero-play]');
+  if (button) button.innerHTML = heroPlayLabel(id);
+  const p = progressOf(id);
+  const bar = $('[data-hero-progress]');
+  if (bar) bar.innerHTML = inProgress(id) || (player.state.id === id) ? `${progressBar(player.state.id === id ? player.time / (player.length || 1) : p, 1)}<small>${clock(player.state.id === id ? player.time : listenedSeconds(id))} of ${clock(durationOf(id))}</small>` : '';
+}
+function renderHeroActions(id) {
+  const target = $('[data-hero-actions]');
+  if (!target) return;
+  const saved = isSaved(id);
+  const done = isDone(id);
+  const queued = queue().includes(id);
+  const dl = downloading.get(id);
+  target.innerHTML = `
+    <button type="button" class="act" data-action="save" data-id="${id}" aria-pressed="${saved}">${icon(saved ? 'bookmark-fill' : 'bookmark')}<span>${saved ? 'Saved' : 'Save'}</span></button>
+    <button type="button" class="act" data-action="done" data-id="${id}" aria-pressed="${done}">${icon(done ? 'check-circle' : 'check')}<span>${done ? 'Finished' : 'Mark finished'}</span></button>
+    ${hasAudio(id) ? `<button type="button" class="act" data-action="${queued ? 'queue-remove' : 'queue-add'}" data-id="${id}" aria-pressed="${queued}">${icon(queued ? 'check' : 'queue-add')}<span>${queued ? 'Queued' : 'Up next'}</span></button>
+    <button type="button" class="act" data-action="${downloaded.has(id) ? 'download-remove' : 'download'}" data-id="${id}" aria-pressed="${downloaded.has(id)}">${icon(downloaded.has(id) ? 'downloaded' : 'download')}<span>${dl != null ? `${Math.round(dl * 100)}%` : downloaded.has(id) ? 'Downloaded' : 'Download'}</span></button>` : ''}
+    <button type="button" class="act" data-action="share" data-id="${id}">${icon('share')}<span>Share</span></button>`;
+  updateHeroPlay(id);
+}
+
+async function sermonView(route, current) {
+  const id = route.a;
+  const item = byId.get(id);
+  if (!item) return notFound();
+  document.title = `${titleOf(item)} · Spurgeon’s Sermons`;
+  const ref = parseScripture(item.scripture);
+  const preached = preachingDate(item);
+  const index = order.get(id);
+  const prev = items[index - 1]?.volume === item.volume ? items[index - 1] : null;
+  const next = items[index + 1]?.volume === item.volume ? items[index + 1] : null;
+  const notes = () => Object.values(personal.entries).filter(e => e.key.startsWith(`${id}/note/`) && e.value?.text).sort((a, b) => b.changed - a.changed);
+  main.innerHTML = `<a class="back" href="#volume/${item.volume || 'supplement'}">${icon('left')} ${escape(volumeName(item))}</a>
+    <section class="s-hero" data-hero="${id}">
+      <div class="s-art">${cover(item, 'xl')}</div>
+      <div class="s-info">
+        <p class="eyebrow">${escape(item.volume ? `${item.volume <= 6 ? 'New Park Street Pulpit' : 'Metropolitan Tabernacle Pulpit'} · Volume ${item.volume}` : item.collection || 'Supplement')}${item.number != null ? ` · No. ${escape(issueNumber(item))}` : ''}</p>
+        <h1>${escape(titleOf(item))}</h1>
+        ${item.subtitle ? `<p class="s-subtitle">${escape(item.subtitle)}</p>` : ''}
+        <p class="s-meta">${ref ? `<a href="#book/${slugBook(ref.book)}">${icon('book', 'i tiny')} ${escape(item.scripture)}</a>` : ''}${preached ? `<a href="#year/${preachingYear(item)}">${icon('calendar', 'i tiny')} ${dateString(preached, 'long')}</a>` : ''}<span>${icon('headphones', 'i tiny')} ${hasAudio(id) ? minutes(durationOf(id)) : 'Text only'}</span></p>
+        <div class="s-play"><button type="button" class="btn primary lg" data-action="${hasAudio(id) ? 'play' : 'tab-text'}" data-id="${id}" data-hero-play></button><div class="s-progress" data-hero-progress></div></div>
+        <div class="acts" data-hero-actions></div>
+      </div>
+    </section>
+    <div class="segmented" role="tablist"><button type="button" role="tab" data-tab="text" aria-selected="true">Transcript</button><button type="button" role="tab" data-tab="notes" aria-selected="false">Notes${notes().length ? ` <b>${notes().length}</b>` : ''}</button><button type="button" role="tab" data-tab="about" aria-selected="false">About</button></div>
+    <div class="s-panels">
+      <section data-panel="text">
+        <div class="reader-tools"><button type="button" class="chip" data-action="text-size" data-step="-1" aria-label="Smaller text">A−</button><button type="button" class="chip" data-action="text-size" data-step="1" aria-label="Larger text">A+</button>${hasAudio(id) ? `<label class="switch sm"><input type="checkbox" data-setting="followAlong" ${settings.followAlong ? 'checked' : ''}><span class="switch-ui"></span><span>Follow along</span></label><button type="button" class="chip" data-action="jump-current">${icon('headphones', 'i tiny')} Jump to audio</button>` : ''}</div>
+        <article class="prose" id="prose"><div class="skeleton-lines"><span></span><span></span><span></span><span></span><span></span></div></article>
+      </section>
+      <section data-panel="notes" hidden></section>
+      <section data-panel="about" hidden>
+        <dl class="facts">
+          <dt>Collection</dt><dd>${escape(item.collection || 'Supplement')}</dd>
+          ${item.number != null ? `<dt>Sermon number</dt><dd>${escape(issueNumber(item))}</dd>` : ''}
+          ${item.scripture ? `<dt>Text</dt><dd>${escape(item.scripture)}</dd>` : ''}
+          <dt>Preached</dt><dd>${preached ? dateString(preached, 'full') : 'Date not recorded'}</dd>
+          ${item.publicationYear ? `<dt>Published</dt><dd>${item.publicationYear}</dd>` : ''}
+          ${item.words ? `<dt>Length</dt><dd>${item.words.toLocaleString()} words${hasAudio(id) ? ` · ${minutes(durationOf(id))} of audio` : ''}</dd>` : ''}
+          <dt>Source</dt><dd><a href="${escape(item.source)}" target="_blank" rel="noopener">The Sermon Archive ↗</a></dd>
+        </dl>
+        <p class="muted small">The text is in the public domain. ${hasAudio(id) ? 'The narration is AI-generated, inspired by accounts of Spurgeon’s preaching, and dedicated to the public domain (CC0).' : 'Narration for this sermon is not available yet.'}</p>
+      </section>
+    </div>
+    <nav class="s-nav">${prev ? `<a class="s-nav-link" href="${sermonLink(prev.id)}">${icon('left')}<span><small>Previous</small>${escape(titleOf(prev))}</span></a>` : '<span></span>'}${next ? `<a class="s-nav-link next" href="${sermonLink(next.id)}"><span><small>Next</small>${escape(titleOf(next))}</span>${icon('right')}</a>` : ''}</nav>`;
+  renderHeroActions(id);
+  const showTab = tab => {
+    $$('[data-tab]').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === tab));
+    $$('[data-panel]').forEach(p => { p.hidden = p.dataset.panel !== tab; });
+    if (tab === 'notes') drawNotes(id);
+  };
+  $$('[data-tab]').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
+  reading = { id, text: null, changed: false, showTab };
+  const text = await sermonText(id);
+  if (current !== renderId) return;
+  reading.text = text;
+  const prose = $('#prose');
+  prose.innerHTML = text?.blocks?.length ? text.blocks.map(block => { const tag = { heading: 'h3', quote: 'blockquote' }[block.type] || 'p'; return `<${tag} id="${escape(block.id)}" data-anchor="${escape(block.id)}">${escape(block.text)}</${tag}>`; }).join('') : `<div class="empty">The transcript couldn’t be loaded${navigator.onLine ? '' : ' while offline'}. <a href="${escape(item.source)}" target="_blank" rel="noopener">Read it at the source ↗</a></div>`;
+  if (hasAudio(id)) getManifest(id).then(() => { if (reading?.id === id) followAlong(true); });
+  const target = route.b || (player.state.id !== id && val(id, 'read')?.anchor);
+  if (target) requestAnimationFrame(() => { const el = document.getElementById(target); if (el) { el.scrollIntoView({ block: 'start' }); window.scrollBy(0, -80); if (route.b) el.classList.add('flash'); } });
 }
 
 function drawNotes(id) {
-  const panel = document.querySelector('#notes');
+  const panel = $('[data-panel="notes"]');
   if (!panel) return;
-  panel.innerHTML = notesMarkup(id);
-  const form = panel.querySelector('form');
-  form.note.addEventListener('focus', () => {
-    if (form.dataset.editKey || form.dataset.noteAnchor !== undefined) return;
-    captureNoteLocation(form, id);
-  });
-  form.note.addEventListener('input', () => {
-    if (!form.dataset.editKey) localStorage.setItem(form.dataset.draft, form.note.value);
-  });
-  form.addEventListener('submit', async event => {
+  const notes = Object.values(personal.entries).filter(e => e.key.startsWith(`${id}/note/`) && e.value?.text).sort((a, b) => b.changed - a.changed);
+  const draftKey = `spurgeon-draft/${profileKey()}/${id}`;
+  panel.innerHTML = `<form class="note-form" id="note-form"><label class="sr-only" for="note-text">New note</label><textarea id="note-text" maxlength="6000" rows="3" placeholder="Write a private note…">${escape(localStorage.getItem(draftKey) || '')}</textarea><div class="note-form-foot"><small class="muted" id="note-where"></small><button class="btn primary sm" type="submit">Save note</button></div></form>
+    ${notes.length ? notes.map(n => `<article class="note"><header><small>${relativeTime(n.changed)}${n.value.conflict ? ' · edited on two devices' : ''}</small><div class="note-links">${n.value.anchor ? `<a class="link" href="${sermonLink(id, n.value.anchor)}">Passage</a>` : ''}${n.value.seconds != null && hasAudio(id) ? `<button type="button" class="link" data-action="play-at" data-id="${id}" data-seconds="${n.value.seconds}">${icon('play', 'i tiny')} ${clock(n.value.seconds)}</button>` : ''}<button type="button" class="link" data-action="note-edit" data-key="${n.key}">Edit</button><button type="button" class="link danger" data-action="note-delete" data-key="${n.key}">Delete</button></div></header><p>${escape(n.value.text)}</p></article>`).join('') : '<p class="muted">Notes are private to you. If you’re listening, the note remembers the moment in the audio.</p>'}`;
+  const form = $('#note-form');
+  const textarea = $('#note-text');
+  const where = () => {
+    const playingHere = player.state.id === id;
+    $('#note-where').textContent = form.dataset.editKey ? 'Editing note' : playingHere ? `At ${clock(player.time)} in the audio` : '';
+  };
+  where();
+  textarea.oninput = () => { if (!form.dataset.editKey) localStorage.setItem(draftKey, textarea.value); };
+  textarea.onfocus = where;
+  form.onsubmit = async event => {
     event.preventDefault();
-    const text = form.note.value.trim();
+    const text = textarea.value.trim();
     if (!text) return;
     const key = form.dataset.editKey || `note/${crypto.randomUUID()}`;
-    const existing = value(id, key);
-    form.querySelector('button').disabled = true;
-    const captured = form.dataset.noteSeconds;
-    const anchor = existing ? existing.anchor : (form.dataset.noteAnchor || currentAnchor());
-    const seconds = existing ? existing.seconds : captured === undefined ? null : Number(captured);
-    await store(id, key, { text, anchor, seconds }, form.dataset.base);
-    if (!form.dataset.editKey) localStorage.removeItem(form.dataset.draft);
+    const existing = val(id, key);
+    const playingHere = player.state.id === id;
+    const manifest = manifests.get(id);
+    const anchor = existing ? existing.anchor ?? null : playingHere ? manifest?.paragraphs?.findLast(p => p.seconds <= player.time)?.anchor ?? null : currentAnchor();
+    const seconds = existing ? existing.seconds ?? null : playingHere ? Math.round(player.time) : null;
+    await put(id, key, { text, anchor, seconds }, 'soon', form.dataset.base);
+    if (!form.dataset.editKey) localStorage.removeItem(draftKey);
+    toast('Note saved');
     drawNotes(id);
-    notify('Note saved');
-  });
+  };
 }
 
-function captureNoteLocation(form, id) {
-  const point = playing?.id === id ? playing.recording.paragraphs?.findLast(entry => entry.seconds <= audio.currentTime) : null;
-  form.dataset.noteAnchor = point?.anchor || currentAnchor() || '';
-  if (playing?.id === id && Number.isFinite(audio.currentTime)) form.dataset.noteSeconds = audio.currentTime;
-}
-
-async function openSermon(id, anchor, current) {
-  const item = byId.get(id);
-  if (!item) { main.innerHTML = '<p class="message">Sermon unavailable. <a href="#library">Return to the library</a></p>'; return; }
-  main.innerHTML = `<p class="message">Opening ${escape(item.title)}…</p>`;
-  const local = await download(id);
-  const [sermon, recording] = await Promise.all([
-    local?.text || content(`/library/sermons/${id}.json`).catch(() => null),
-    media(id, local)
-  ]);
-  if (current !== renderId) return;
-  const edition = sermon?.edition;
-  const serial = items.indexOf(item);
-  const previous = items[serial - 1];
-  const next = items[serial + 1];
-  const favorite = Boolean(value(id, 'favorite'));
-  const readDone = Boolean(value(id, 'readDone'));
-  const listenDone = Boolean(value(id, 'listenDone'));
-  const savedTime = recording ? resumePosition(recording, value(id, 'listen')) : 0;
-  const playLabel = recording?.excerpt ? 'Hear narration preview' : savedTime > 0 ? 'Resume listening' : 'Play sermon';
-  const when = sermon?.dates?.preachedOn || preachingDate(item) || (item.dateEvidence ? null : sermon?.preachedOn);
-  const published = item.publishedOn ? dateString(item.publishedOn) : item.publicationYear;
-  const sourceSummary = [item.scripture, when ? `Preached ${dateString(when)}` : 'Preached date unknown', published ? `Published ${published}` : '', estimatedTime(item)].filter(Boolean).map(escape).join(' · ');
-  const textActions = sermon ? `<button data-action="download" data-id="${id}">${local?.text ? 'Saved offline' : 'Save text offline'}</button>
-    <button data-action="export-text" data-id="${id}">Download text</button>` : '';
-  const audioActions = recording ? `<button data-action="download-audio" data-id="${id}">${local?.audio && local.recording?.edition === recording.edition ? 'Audio saved offline' : 'Save audio offline'}</button>
-    <button data-action="export-audio" data-id="${id}">${recording.excerpt ? 'Download preview MP3' : 'Download MP3'}</button>
-    <button data-action="current-passage">Current audio passage</button>` : '';
-  main.innerHTML = `<a class="button quiet" href="#library">← Library</a><header class="reader-head">
-    <p class="eyebrow">${escape(volumeName(item))}${item.number != null ? ` · Sermon ${escape(issueNumber(item))}` : ''}</p>
-    <h1>${escape(item.title)}</h1>
-    <p class="muted">${sourceSummary}</p>
-    <div class="actions">
-      <button class="star" data-action="favorite" data-id="${id}" aria-label="Favorite" aria-pressed="${favorite}">${favorite ? '★' : '☆'}</button>
-      <button data-action="focus-notes">Notes</button>${textActions}
-    </div></header>
-    ${recording ? `<section class="panel listening-panel" aria-label="Listen to this sermon">
-      <div><h2>Listen</h2><p class="muted">${recording.excerpt ? 'Narration preview' : recording.draft ? 'Full sermon · AI narration draft' : 'Full sermon · AI narration'} · ${clockLabel(recording.seconds)}</p>
-      <p class="muted" id="saved-audio-position">${savedTime > 0 ? `Saved position ${clockLabel(savedTime)}` : 'Your listening position saves automatically.'}</p></div>
-      <div class="actions"><button class="primary" data-action="play" data-id="${id}">${playLabel}</button>${audioActions}</div>
-    </section>` : ''}
-    <div class="reading-grid"><article class="prose" aria-label="Sermon text">${sermon ? sermon.blocks.map(block => { const tag = { heading: 'h2', quote: 'blockquote' }[block.type] || 'p'; return `<${tag} id="${escape(block.id)}">${escape(block.text)}</${tag}>`; }).join('') : `<p class="message">The transcript is unavailable on this device. If you're online, <a href="${escape(item.source)}" target="_blank" rel="noopener">read the archive copy ↗</a>.</p>`}</article>
-    <aside class="reader-side"><section class="panel"><h2>Reading settings</h2><label class="field"><span>Text size</span><select id="font-size">${options([['18','Small'],['21','Medium'],['25','Large'],['30','Extra large']], localStorage.getItem('spurgeon-font') || '21')}</select></label><p><button class="quiet" data-action="theme">◐ Change theme</button></p><div class="switches"><button data-action="readDone" data-id="${id}" aria-pressed="${readDone}">${readDone ? '✓ Read' : 'Mark read'}</button><button data-action="listenDone" data-id="${id}" aria-pressed="${listenDone}">${listenDone ? '✓ Listened' : 'Mark listened'}</button></div></section><section class="panel" id="notes"></section><section class="panel"><h2>Edition</h2><p>${escape(item.collection || 'Supplemental collection')}</p>${edition?.publisher ? `<p>${escape(edition.publisher)}</p>` : ''}<a href="${escape(item.source)}" target="_blank" rel="noopener">View transcription source ↗</a>${recording ? '<p>AI narration inspired by accounts of Spurgeon’s preaching. Audio released under CC0.</p>' : '<p class="muted">Narration is awaiting production.</p>'}</section></aside></div>
-    <div class="reader-footer">${previous ? `<a class="button" href="${sermonLink(previous.id)}">← Previous sermon</a>` : ''}${next ? `<a class="button" href="${sermonLink(next.id)}">Next sermon →</a>` : ''}</div>`;
-  reading = { id, sermon, recording, anchor: null, changed: false };
-  drawNotes(id);
-  document.querySelector('#font-size').addEventListener('change', event => {
-    localStorage.setItem('spurgeon-font', event.target.value);
-    applyFont();
-  });
-  const target = anchor || value(id, 'read')?.anchor;
-  if (target) requestAnimationFrame(() => document.getElementById(target)?.scrollIntoView());
-}
-
-function applyFont() {
-  const sizes = { 18: '18px', 21: '21px', 25: '25px', 30: '30px' };
-  document.documentElement.style.setProperty('--reading-size', sizes[localStorage.getItem('spurgeon-font')] || '21px');
+function currentAnchor() {
+  const paragraphs = $$('#prose [data-anchor]');
+  if (!paragraphs.length) return null;
+  return (paragraphs.find(node => node.getBoundingClientRect().bottom > 120) || paragraphs.at(-1)).id;
 }
 
 function saveReading() {
-  if (!reading?.sermon || !reading.changed) return;
+  if (!reading?.text || !reading.changed) return;
+  reading.changed = false;
   const anchor = currentAnchor();
-  if (anchor && anchor !== reading.anchor && anchor !== value(reading.id, 'read')?.anchor) {
-    reading.anchor = anchor;
-    store(reading.id, 'read', { anchor }).catch(() => {});
-  }
-  const last = main.querySelector('.prose :last-child');
-  if (last && last.getBoundingClientRect().bottom < window.innerHeight * 0.84 && !reading.finished && !value(reading.id, 'readDone')) {
-    reading.finished = true;
-    store(reading.id, 'readDone', true).then(() => {
-      const button = main.querySelector('[data-action=readDone]');
-      if (button?.dataset.id === reading?.id) {
-        button.setAttribute('aria-pressed', 'true');
-        button.textContent = '✓ Read';
-      }
-    }).catch(() => {});
-  }
+  if (anchor && anchor !== 'p1' && anchor !== val(reading.id, 'read')?.anchor) put(reading.id, 'read', { anchor }, 'lazy');
 }
 
-async function render() {
-  saveReading();
-  searchGeneration++;
-  document.title = "Spurgeon's Sermons";
-  const current = ++renderId;
-  reading = null;
-  const [, directId] = /^\/sermon\/([a-z0-9-]+)\/?$/.exec(location.pathname) || [];
-  const [raw, id, anchor] = (location.hash.slice(1) || (directId ? `sermon/${directId}` : 'library')).split('/');
-  const page = ['timeline', 'saved', 'downloads', 'sermon', 'admin', 'leaderboard'].includes(raw) ? raw : 'library';
-  document.querySelectorAll('nav a').forEach(node => node.dataset.nav === page ? node.setAttribute('aria-current','page') : node.removeAttribute('aria-current'));
-  if (raw !== 'browse') {
-    history.scrollRestoration = 'manual';
-    window.scrollTo(0, 0);
-  }
-  if (page === 'sermon') {
-    if (byId.has(id)) document.title = `${byId.get(id).title} · Spurgeon's Sermons`;
-    await openSermon(id, anchor, current);
-  } else if (page === 'admin') {
-    document.title = "Admin · Spurgeon's Sermons";
-    await renderAdminPage(current);
-  } else if (page === 'leaderboard') {
-    document.title = "Leaderboard · Spurgeon's Sermons";
-    await renderLeaderboardPage(current);
-  } else if (page === 'saved' || page === 'downloads') await renderCollection(page, current);
-  else renderLibrary(page === 'timeline');
-}
-
-async function saveText(id) {
-  const text = await download(id).then(item => item?.text) || (reading?.id === id ? reading.sermon : null) || await content(`/library/sermons/${id}.json`);
-  return saveDownload(id, { text });
-}
-
-async function saveFile(blob, filename) {
-  const native = window.Capacitor;
-  if (native?.isNativePlatform() && native.isPluginAvailable('Filesystem') && native.isPluginAvailable('Share')) {
-    const data = await new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result.split(',')[1]);
-      reader.onerror = () => reject(reader.error);
-      reader.readAsDataURL(blob);
-    });
-    const file = await native.Plugins.Filesystem.writeFile({ path: filename, data, directory: 'CACHE' });
-    await native.Plugins.Share.share({ title: filename, files: [file.uri] });
-    return;
-  }
-  const source = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = source;
-  link.download = filename;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(source), 1000);
-}
-
-function exportText(sermon) {
-  const text = [sermon.title, sermon.collection, sermon.scripture, ...sermon.blocks.map(block => block.text), sermon.source].filter(Boolean).join('\n\n');
-  return saveFile(new Blob([text], { type: 'text/plain;charset=utf-8' }), `${sermon.id}.txt`);
-}
-
-async function fetchAudio(id, recording) {
-  const response = await fetch(url(audioPath(id, recording)));
-  if (!response.ok) throw new Error('Audio download failed');
-  const blob = await response.blob();
-  if (recording.bytes && recording.bytes !== blob.size) throw new Error('The audio download was incomplete');
-  return blob;
-}
-
-async function downloadVolume() {
-  if (downloadTask) { downloadTask.cancelled = true; return; }
-  const target = items.filter(item => item.volume === Number(selected.volume));
-  const state = downloadTask = { cancelled: false, done: 0, failed: 0 };
-  const status = document.querySelector('#batch-status');
-  status.hidden = false;
-  status.innerHTML = '<small role="status"></small><button data-action="volume-download">Stop</button>';
-  const progress = status.querySelector('small');
-  let index = 0;
-  async function worker() {
-    while (!state.cancelled && index < target.length) {
-      const item = target[index++];
-      try { await saveText(item.id); state.done++; } catch { state.failed++; }
-      progress.textContent = `${state.done} of ${target.length} saved${state.failed ? ` · ${state.failed} unavailable` : ''}`;
-    }
-  }
-  try {
-    await Promise.all([worker(), worker(), worker()]);
-    status.querySelector('button').remove();
-    notify(`${state.done} sermons saved for offline reading${state.failed ? `; ${state.failed} unavailable` : ''}`);
-  } finally { downloadTask = null; }
-}
-
-async function startAudio(id, seconds) {
-  const local = await download(id);
-  const recording = (reading?.id === id ? reading.recording : null) || await media(id, local);
-  if (!recording) { notify('Narration is awaiting production'); return; }
-  if (playing?.id !== id || playing.recording.edition !== recording.edition) {
-    checkpointAudio(true);
-    if (playing?.blob) URL.revokeObjectURL(playing.blob);
-    const blob = local?.audio && local.recording?.edition === recording.edition ? URL.createObjectURL(local.audio) : null;
-    playing = { id, recording, blob };
-    const saved = value(id, 'listen');
-    const at = seconds ?? resumePosition(recording, saved);
-    audio.src = blob || url(audioPath(id, recording));
-    audio.currentTime = at;
-    audio.playbackRate = Number(speed.value);
-    listenSaved = at;
-    document.querySelector('#player-title').textContent = `${byId.get(id).title}${recording.excerpt ? ' · Preview' : recording.draft ? ' · Draft' : ''}`;
-    player.hidden = false;
-    document.body.classList.add('playing');
-    if ('mediaSession' in navigator && 'MediaMetadata' in window) {
-      navigator.mediaSession.metadata = new MediaMetadata({ title: byId.get(id).title, artist: 'Charles Haddon Spurgeon · AI narration', album: 'Spurgeon’s Sermons' });
-      for (const [action, offset] of [['seekbackward', -15], ['seekforward', 15]]) {
-        try { navigator.mediaSession.setActionHandler(action, event => seekAudio(event.seekOffset ? Math.sign(offset) * event.seekOffset : offset)); } catch { /* Media Session support varies. */ }
-      }
-    }
-  } else if (seconds !== undefined) audio.currentTime = seconds;
-  await audio.play();
-}
-
-function resumePosition(recording, saved) {
-  if (!saved || !Number.isFinite(saved.seconds)) return 0;
-  let seconds = saved.seconds;
-  if (saved.edition !== recording.edition && saved.anchor) {
-    const paragraphs = recording.paragraphs || [];
-    const index = paragraphs.findIndex(point => point.anchor === saved.anchor);
-    if (index >= 0) {
-      const start = paragraphs[index].seconds;
-      const end = paragraphs[index + 1]?.seconds ?? recording.seconds;
-      seconds = Math.min(start + (saved.offset || 0), end);
-    }
-  }
-  return seconds >= recording.seconds - 1 ? 0 : Math.max(0, seconds);
-}
-
-function seekAudio(offset) {
-  if (!playing || !Number.isFinite(audio.duration)) return;
-  audio.currentTime = Math.max(0, Math.min(audio.duration, audio.currentTime + offset));
-}
-
-function checkSleepTimer() {
-  if (!sleepDeadline) return;
-  const remaining = sleepDeadline - Date.now();
-  if (remaining <= 0) {
-    audio.pause();
-    setSleepTimer(0);
-  } else {
-    const status = document.querySelector('#sleep-status');
-    status.textContent = `Pauses in ${Math.ceil(remaining / 60000)} min`;
-    status.hidden = false;
-  }
-}
-
-function setSleepTimer(minutes) {
-  clearTimeout(sleepTimeout);
-  sleepDeadline = minutes ? Date.now() + minutes * 60000 : 0;
-  if (minutes) {
-    sleepTimeout = setTimeout(checkSleepTimer, minutes * 60000);
-    checkSleepTimer();
-  } else {
-    sleepTimer.value = '0';
-    document.querySelector('#sleep-status').hidden = true;
-  }
-}
-
-function checkpointAudio(force = false) {
-  if (!playing || !audio.readyState || !Number.isFinite(audio.currentTime)) return;
-  if (force || Math.abs(audio.currentTime - listenSaved) >= 2) {
-    listenSaved = audio.currentTime;
-    const point = playing.recording.paragraphs?.findLast(entry => entry.seconds <= listenSaved);
-    store(playing.id, 'listen', { seconds: listenSaved, edition: playing.recording.edition,
-      anchor: point?.anchor, offset: point ? listenSaved - point.seconds : undefined }).catch(() => {});
-    if (force && reading?.id === playing.id) {
-      const status = document.querySelector('#saved-audio-position');
-      if (status && listenSaved > 0) status.textContent = `Saved position ${clockLabel(listenSaved)}`;
+function followAlong(force = false) {
+  if (!reading || reading.id !== player.state.id) { if (markedParagraph) { markedParagraph.classList.remove('is-reading'); markedParagraph = null; } return; }
+  const manifest = manifests.get(reading.id);
+  const point = manifest?.paragraphs?.findLast(p => p.seconds <= player.time);
+  const el = point ? document.getElementById(point.anchor) : null;
+  if (el === markedParagraph && !force) return;
+  markedParagraph?.classList.remove('is-reading');
+  el?.classList.add('is-reading');
+  markedParagraph = el;
+  const textVisible = !$('[data-panel="text"]')?.hidden;
+  if (el && settings.followAlong && player.playing && textVisible && Date.now() - lastManualScroll > 4000) {
+    const rect = el.getBoundingClientRect();
+    if (rect.top < 80 || rect.top > window.innerHeight * 0.55) {
+      window.scrollTo({ top: window.scrollY + rect.top - window.innerHeight * 0.28, behavior: 'smooth' });
     }
   }
 }
 
-function markAudioPassage() {
-  const point = playing && playing.id === reading?.id ? playing.recording.paragraphs?.findLast(entry => entry.seconds <= audio.currentTime) : null;
-  const paragraph = point ? document.getElementById(point.anchor) : null;
-  if (paragraph !== markedParagraph) {
-    markedParagraph?.removeAttribute('data-playing');
-    paragraph?.setAttribute('data-playing', '');
-    markedParagraph = paragraph;
-  }
-}
-
-function renderAccount() {
-  if (localMobile) {
-    accountBody.innerHTML = '<h2 id="account-title">On this device</h2><p>Progress, favorites, and notes are saved locally. Account sync will be available in the connected mobile build.</p><button data-action="export-activity">Export my library</button>';
-    dialog.showModal();
-    return;
-  }
-  const actionButtons = `<div class="actions"><button data-action="volunteer" class="primary">Volunteer your machine</button>${isAdmin ? '<button data-action="admin">Admin panel</button>' : ''}<button data-action="sync">Sync now</button><button data-action="logout">Sign out</button><button data-action="export-activity">Export my library</button><button class="quiet" data-action="delete-account">Delete account</button></div>`;
-  const signIn = `<h2 id="account-title">Sync your library</h2><p class="muted">${needsSignIn ? 'Sign in again to send the changes saved on this device.' : 'Sign in to sync progress, favorites, and private notes.'}</p><form id="signin" class="stack"><label class="field"><span>Email</span><input name="email" type="email" required autocomplete="email" value="${escape(email)}"></label><label class="field"><span>Password</span><input name="password" type="password" minlength="10" maxlength="128" required autocomplete="current-password"></label><label><input name="merge" type="checkbox" checked> Include guest activity from this device</label><div class="actions"><button class="primary" name="action" value="login">Sign in</button><button name="action" value="signup">Create account</button><button type="button" class="quiet" data-action="export-activity">Export my library</button></div><p id="account-error" role="status"></p></form>`;
-  accountBody.innerHTML = email && !needsSignIn ? `<h2 id="account-title">Your account</h2><p>${escape(email)}</p><p class="muted">${personal.pending.length ? `${personal.pending.length} changes waiting to sync.` : 'Your notes, favorites, and progress sync on this server.'}</p>${actionButtons}` : signIn;
-  const form = document.querySelector('#signin');
-  if (form) {
-    form.merge.style.width = 'auto';
-    form.addEventListener('submit', async event => {
-      event.preventDefault();
-      const inputs = Object.fromEntries(new FormData(form));
-      const buttons = [...form.querySelectorAll('button')];
-      buttons.forEach(button => { button.disabled = true; });
-      try {
-        const result = await request(`/api/${event.submitter?.value || 'login'}`, { email: inputs.email, password: inputs.password });
-        checkpointAudio(true);
-        saveReading();
-        reading = null;
-        closeAudio();
-        email = result.email;
-        isAdmin = Boolean(result.isAdmin);
-        needsSignIn = false;
-        localStorage.setItem('spurgeon-profile', email);
-        if (inputs.merge) await mergeGuest(email);
-        personal = await profile(email);
-        await synchronize();
-        updateAccountStatus();
-        dialog.close();
-        await render();
-      } catch (error) { document.querySelector('#account-error').textContent = error.message; }
-      finally { buttons.forEach(button => { button.disabled = false; }); }
-    });
-  }
-  if (!dialog.open) dialog.showModal();
-}
-
-async function exportActivity() {
-  await synchronize();
-  const saved = await profile(profileKey());
-  const entries = Object.values(saved.entries).filter(entry => entry.value !== null);
-  const data = JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), entries }, null, 2);
-  await saveFile(new Blob([data], { type: 'application/json' }), 'spurgeons-sermons-library.json');
-}
-
-async function renderVolunteer(createdKey = null) {
-  if (!email || needsSignIn) {
-    accountBody.innerHTML = `<h2 id="account-title">Volunteer your machine</h2>
-      <p>Help render Spurgeon's sermons on your Windows or Linux computer (GPU or CPU). Sign in or create an account so every sermon your machine finishes is linked to you.</p>
-      <div class="actions"><button type="button" class="primary" data-action="account">Sign in or create account</button></div>`;
-    dialog.showModal();
-    return;
-  }
-  accountBody.innerHTML = `<h2 id="account-title">Volunteer your machine</h2><p class="muted">Loading your volunteer status…</p>`;
-  dialog.showModal();
-  try {
-    const info = await request('/api/volunteer/status');
-    const handle = (info.email || 'volunteer').split('@')[0].replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 20) || 'volunteer';
-    const workerTag = createdKey ? `${handle}-${(createdKey.label || 'pc').replace(/[^A-Za-z0-9_-]+/g, '-').slice(0, 20)}` : '';
-    const winCmd = createdKey ? `$env:SPURGEON_WORKER_TOKEN='${createdKey.token}'; $env:SPURGEON_WORKER_NAME='${workerTag}'; irm 'https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/join.ps1' | iex` : '';
-    const linCmd = createdKey ? `SPURGEON_WORKER_TOKEN='${createdKey.token}' SPURGEON_WORKER_NAME='${workerTag}' curl -LsSf https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/join.sh | bash` : '';
-    const keyBox = createdKey ? `<div class="volunteer-new-key">
-      <strong>Personal key created for ${escape(createdKey.label)} (linked to ${escape(info.email)} — shown once):</strong>
-      <label class="field"><span>Windows (PowerShell — no admin needed)</span><div class="copy-row"><input type="text" readonly value="${escape(winCmd)}"><button type="button" data-action="copy-text" data-copy="${escape(winCmd)}">Copy</button></div></label>
-      <label class="field"><span>Linux (Bash — no root needed)</span><div class="copy-row"><input type="text" readonly value="${escape(linCmd)}"><button type="button" data-action="copy-text" data-copy="${escape(linCmd)}">Copy</button></div></label>
-      <div class="actions"><button type="button" data-action="download-colab" data-token="${escape(createdKey.token)}" data-label="${escape(createdKey.label)}">Download linked Colab (.ipynb)</button></div>
-      <p class="muted">Prefer a Windows file? Copy token <code>${escape(createdKey.token)}</code> and run <a href="https://raw.githubusercontent.com/DWAA1660/spurgeon-sermons/main/worker/SpurgeonWorker.bat" download>SpurgeonWorker.bat</a>.</p>
-    </div>` : '';
-    const keyList = info.keys.length ? `<div class="volunteer-keys"><h3>Your linked machines</h3>${info.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong><small class="muted">${k.sermons_done} ${k.sermons_done === 1 ? 'sermon' : 'sermons'} rendered · Created ${dateString(k.created_at)}${k.last_seen_at ? ` · Last active ${dateString(k.last_seen_at)}` : ''}</small></div><button type="button" class="quiet" data-action="revoke-volunteer" data-id="${k.id}">Revoke</button></div>`).join('')}</div>` : '';
-    accountBody.innerHTML = `<div class="stack">
-      <div><h2 id="account-title">Volunteer your machine</h2><p class="muted">Signed in as <strong>${escape(info.email)}</strong> · <strong>${info.sermonsDone.toLocaleString()}</strong> ${info.sermonsDone === 1 ? 'sermon' : 'sermons'} contributed${(info.paidSermons || info.unpaidSermons) ? ` · <strong>${(info.paidSermons || 0).toLocaleString()}</strong> paid · <strong>${(info.unpaidSermons || 0).toLocaleString()}</strong> unpaid` : ''}</p></div>
-      ${keyBox}
-      <div class="volunteer-section">
-        <h3>Option 1: Google Colab (Easiest — Free or Pro GPU)</h3>
-        <ol class="volunteer-steps">
-          <li>Click the button below to automatically create a personal key linked to <strong>${escape(info.email)}</strong> and download your ready-to-run <code>.ipynb</code> file (no token pasting needed).</li>
-          <li>Open <a href="https://colab.research.google.com/" target="_blank" rel="noopener">colab.research.google.com</a> → click <strong>Upload</strong> and select the downloaded <code>.ipynb</code> file.</li>
-          <li>Click <strong>Runtime → Change runtime type → GPU</strong> (T4, L4, or A100), then click <strong>Runtime → Run all</strong>. Every finished sermon is automatically credited to your account.</li>
-        </ol>
-        <div class="actions"><button type="button" class="primary" data-action="quick-colab">Download Account-Linked Colab (.ipynb)</button></div>
-      </div>
-      <div class="volunteer-section">
-        <h3>Option 2: Your Windows or Linux PC</h3>
-        <p class="muted">Needs a 6+ GiB NVIDIA GPU or 10+ GiB RAM. Runs at low priority in the background. Enter a name below to generate your linked command:</p>
-        <form id="volunteer-form" class="volunteer-form"><label class="field"><span>Machine name</span><input name="label" maxlength="64" placeholder="e.g. Home PC or Gaming GPU" required></label><button type="submit">Generate linked PC command</button></form>
-      </div>
-      ${keyList}
-    </div>`;
-    document.querySelector('#volunteer-form')?.addEventListener('submit', async event => {
-      event.preventDefault();
-      const label = new FormData(event.target).get('label');
-      const created = await request('/api/volunteer/token', { label });
-      await renderVolunteer(created);
-    });
-  } catch (error) {
-    accountBody.innerHTML = `<h2 id="account-title">Volunteer your machine</h2><p class="message">${escape(error.message || 'Unable to load volunteer status.')}</p>`;
-  }
-}
-
-function buildLinkedColabNotebook(token, label, ownerEmail = email) {
-  const handle = (ownerEmail || 'colab').split('@')[0].replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 18) || 'colab';
-  const suffix = (token || '').slice(-4);
-  const safeLabel = suffix ? `${handle}-colab-${suffix}` : `${handle}-colab`;
-  return JSON.stringify({
-    nbformat: 4,
-    nbformat_minor: 0,
-    metadata: {
-      colab: { provenance: [], gpuType: 'A100' },
-      kernelspec: { name: 'python3', display_name: 'Python 3' },
-      accelerator: 'GPU',
-    },
-    cells: [
-      {
-        cell_type: 'markdown',
-        metadata: {},
-        source: [
-          `# Spurgeon's Sermons — Linked Colab GPU Worker (${label || 'Volunteer'})\n\n`,
-          'This notebook is pre-linked to your account on `https://spurgeon.faithcentral.app`.\n',
-          '1. Select **Runtime → Change runtime type → GPU** (T4, L4, or A100).\n',
-          '2. Click **Runtime → Run all**. (Keep this file private — it contains your personal volunteer key, which you can revoke anytime on the website.)\n',
-          '\nHalf of each GPU\'s worker slots repair queued paragraphs in published audio first (each take is checked with Whisper before upload), and render new sermons whenever that queue is empty. Set `SPURGEON_PATCH_WORKERS=0` to only render new sermons.\n',
-        ],
-      },
-      {
-        cell_type: 'code',
-        execution_count: null,
-        metadata: {},
-        outputs: [],
-        source: [
-          '# Cell 1: Clone repo and install Qwen3-TTS dependencies\n',
-          '!rm -rf /content/spurgeon-sermons\n',
-          '!git clone --depth 1 https://github.com/DWAA1660/spurgeon-sermons.git /content/spurgeon-sermons\n',
-          '!pip uninstall -y -q qwen-tts-hf >/dev/null 2>&1 || true\n',
-          '!pip install -q -r /content/spurgeon-sermons/requirements-audio.txt faster-qwen3-tts==0.3.2\n',
-          '!nvidia-smi --query-gpu=name,memory.total --format=csv,noheader\n',
-        ],
-      },
-      {
-        cell_type: 'code',
-        execution_count: null,
-        metadata: {},
-        outputs: [],
-        source: [
-          '# Cell 2: Launch optimized multi-worker GPU runner linked to your account (CUDA MPS + auto-restart + 30s dashboard)\n',
-          'import os, subprocess\n\n',
-          "subprocess.run(['git', '-C', '/content/spurgeon-sermons', 'pull', '--ff-only'], check=False)\n",
-          `os.environ['SPURGEON_WORKER_TOKEN'] = ${JSON.stringify(token)}\n`,
-          `os.environ['SPURGEON_WORKER_PREFIX'] = ${JSON.stringify(safeLabel)}\n`,
-          '!python -u /content/spurgeon-sermons/colab/runner.py\n',
-        ],
-      },
-    ],
-  }, null, 2);
-}
-
-async function renderLeaderboardPage(current = renderId) {
-  if (dialog.open) dialog.close();
-  main.innerHTML = `<div class="stack"><div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Volunteer leaderboard</h1></div></div><p class="message">Loading top contributors…</p></div>`;
-  try {
-    const data = await request('/api/leaderboard');
-    if (current !== renderId) return;
-    const medal = rank => rank === 1 ? '🥇' : rank === 2 ? '🥈' : rank === 3 ? '🥉' : `#${rank}`;
-    const rows = data.contributors.length
-      ? `<div class="volunteer-keys">${data.contributors.map(c => `<div class="volunteer-key-row"><div><strong>${medal(c.rank)} ${escape(c.name)}</strong>${c.lastSeenAt ? `<small class="muted">Last active ${dateString(c.lastSeenAt)}</small>` : ''}</div><strong>${c.sermonsDone.toLocaleString()} ${c.sermonsDone === 1 ? 'sermon' : 'sermons'}</strong></div>`).join('')}</div>`
-      : '<p class="muted">No volunteer sermons rendered yet — be the first to contribute!</p>';
-    main.innerHTML = `<div class="stack">
-      <div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Volunteer leaderboard</h1></div><div class="actions"><button type="button" class="primary" data-action="volunteer">Volunteer your machine →</button></div></div>
-      <section class="panel">
-        <div class="narration-heading"><h2>Top contributors</h2><small class="muted">${data.totalVolunteerSermons.toLocaleString()} sermons rendered by ${data.contributors.length.toLocaleString()} ${data.contributors.length === 1 ? 'volunteer' : 'volunteers'}</small></div>
-        ${rows}
-      </section>
-    </div>`;
-  } catch (error) {
-    if (current !== renderId) return;
-    main.innerHTML = `<div class="stack"><div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Volunteer leaderboard</h1></div></div><p class="message">${escape(error.message || 'Unable to load leaderboard.')}</p></div>`;
-  }
-}
-
-let gapRepairTimer = null;
-let adminVerifyTimer = null;
-const adminVerifyUi = {
-  filter: 'issues',
-  search: '',
-  backupFilter: '',
-  expanded: new Set(),
-  form: {
-    mode: 'fast',
-    slugs: '',
-    minGap: '2.0',
-    thresholdDb: '-38',
-    minWpm: '95',
-    maxWpm: '225',
-    model: 'small.en',
-    device: 'cpu',
-    beamSize: '3',
-    shard: '',
-    skipHashes: false,
-    resume: true,
-    autoBackup: true,
-  },
-  compare: null, // { slug, backupId, source: 'current'|'backup', startSec: 0, label: '' }
-  lastReport: null,
-  lastBackups: { backups: [], totalCount: 0, totalBytes: 0 },
-};
-
-function fmtBytes(n) {
-  const b = Number(n || 0);
-  if (b < 1024) return `${b} B`;
-  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
-  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function fmtSec(sec) {
-  const s = Math.max(0, Math.round(Number(sec || 0)));
-  const m = Math.floor(s / 60);
-  const r = s % 60;
-  return m >= 60
-    ? `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${String(r).padStart(2, '0')}`
-    : `${m}:${String(r).padStart(2, '0')}`;
-}
-
-function captureVerifyForm() {
-  const f = adminVerifyUi.form;
-  const g = (sel) => document.querySelector(sel);
-  if (g('#verify-mode-input')) f.mode = g('#verify-mode-input').value;
-  if (g('#verify-slugs-input')) f.slugs = g('#verify-slugs-input').value;
-  if (g('#verify-mingap-input')) f.minGap = g('#verify-mingap-input').value;
-  if (g('#verify-db-input')) f.thresholdDb = g('#verify-db-input').value;
-  if (g('#verify-minwpm-input')) f.minWpm = g('#verify-minwpm-input').value;
-  if (g('#verify-maxwpm-input')) f.maxWpm = g('#verify-maxwpm-input').value;
-  if (g('#verify-model-input')) f.model = g('#verify-model-input').value;
-  if (g('#verify-device-input')) f.device = g('#verify-device-input').value;
-  if (g('#verify-beam-input')) f.beamSize = g('#verify-beam-input').value;
-  if (g('#verify-shard-input')) f.shard = g('#verify-shard-input').value;
-  if (g('#verify-skiphashes-input')) f.skipHashes = g('#verify-skiphashes-input').checked;
-  if (g('#verify-resume-input')) f.resume = g('#verify-resume-input').checked;
-  if (g('#verify-autobackup-input')) f.autoBackup = g('#verify-autobackup-input').checked;
-}
-
-function renderComparePlayer() {
-  const c = adminVerifyUi.compare;
-  if (!c) return '';
-  const slugBackups = (adminVerifyUi.lastBackups?.backups || []).filter(b => b.slug === c.slug);
-  const activeBackupId = c.backupId || slugBackups[0]?.id || '';
-  const cacheBust = Date.now();
-  const srcUrl = c.source === 'backup' && activeBackupId
-    ? url(`/api/admin/backups/${encodeURIComponent(c.slug)}/${encodeURIComponent(activeBackupId)}/audio.mp3?t=${cacheBust}`)
-    : url(`/api/admin/audio/${encodeURIComponent(c.slug)}.mp3?t=${cacheBust}`);
-  const activeLabel = c.source === 'backup' && activeBackupId
-    ? `Backup (${escape(activeBackupId)})`
-    : 'Current (live)';
-  return `<div class="verify-compare" id="verify-compare-player">
-    <div class="verify-compare-head">
-      <div><strong>A/B Audio Test:</strong> <a href="#sermon/${encodeURIComponent(c.slug)}">${escape(c.slug)}</a> <span class="muted">· Playing: ${activeLabel}${c.startSec > 0 ? ` @ ${fmtSec(c.startSec)}` : ''}</span></div>
-      <div class="actions">
-        <button type="button" class="${c.source === 'current' ? 'primary' : 'quiet'}" data-action="admin-compare-switch" data-source="current">Current (live)</button>
-        ${slugBackups.length
-          ? `<button type="button" class="${c.source === 'backup' ? 'primary' : 'quiet'}" data-action="admin-compare-switch" data-source="backup" data-backup-id="${escape(activeBackupId)}">Backup (before)</button>
-             <select id="verify-compare-backup-select" aria-label="Choose backup version">
-               ${slugBackups.map(b => `<option value="${escape(b.id)}" ${b.id === activeBackupId ? 'selected' : ''}>${escape(b.reason)} · ${new Date(b.createdAt).toLocaleString()} (${fmtSec(b.seconds)})</option>`).join('')}
-             </select>
-             <button type="button" class="quiet" data-action="admin-backup-restore" data-id="${escape(c.slug)}" data-backup-id="${escape(activeBackupId)}">Restore this backup</button>`
-          : `<span class="muted" style="font-size:12px">No backup yet</span>`}
-        <button type="button" class="quiet" data-action="admin-compare-close">Close</button>
-      </div>
-    </div>
-    <audio id="verify-compare-audio" controls preload="metadata" src="${srcUrl}" data-start-sec="${c.startSec || 0}"></audio>
-  </div>`;
-}
-
-function wireCompareAudio() {
-  const el = document.querySelector('#verify-compare-audio');
-  if (!el) return;
-  const startSec = Number(el.dataset.startSec || 0);
-  if (startSec > 0) {
-    el.addEventListener('loadedmetadata', () => {
-      try { el.currentTime = Math.min(startSec, Math.max(0, el.duration - 0.5)); } catch {}
-      el.play().catch(() => {});
-    }, { once: true });
-  }
-  const sel = document.querySelector('#verify-compare-backup-select');
-  if (sel) {
-    sel.addEventListener('change', () => {
-      if (!adminVerifyUi.compare) return;
-      adminVerifyUi.compare.backupId = sel.value;
-      adminVerifyUi.compare.source = 'backup';
-      adminVerifyUi.compare.startSec = el.currentTime || 0;
-      const host = document.querySelector('#verify-compare-player');
-      if (host) {
-        host.outerHTML = renderComparePlayer();
-        wireCompareAudio();
-      }
-    });
-  }
-}
-
-function issueSummaryChips(r) {
-  const chips = [];
-  if (r.gapCount > 0) chips.push(`<span class="v-chip v-chip-warn">${r.gapCount} gap${r.gapCount === 1 ? '' : 's'} (max ${r.maxGap}s)</span>`);
-  const wf = r.whisperFindings || [];
-  const repCount = wf.filter(f => (f.categories || []).includes('repetition')).length;
-  const tailCount = wf.filter(f => (f.categories || []).includes('cut_off_tail')).length;
-  const missCount = wf.filter(f => (f.categories || []).includes('missing_phrase') || (f.categories || []).includes('empty_transcript')).length;
-  const critCount = wf.filter(f => (f.categories || []).includes('critical_word_mismatch')).length;
-  if (repCount) chips.push(`<span class="v-chip v-chip-fail">${repCount} repeat${repCount === 1 ? '' : 's'}</span>`);
-  if (tailCount) chips.push(`<span class="v-chip v-chip-fail">${tailCount} cut-off</span>`);
-  if (missCount) chips.push(`<span class="v-chip v-chip-fail">${missCount} missing</span>`);
-  if (critCount) chips.push(`<span class="v-chip v-chip-fail">${critCount} word flip</span>`);
-  if (r.flaggedParagraphs?.length) chips.push(`<span class="v-chip v-chip-warn">${r.flaggedParagraphs.length} DSP para</span>`);
-  for (const it of r.issues || []) {
-    if (['audio_hash_mismatch', 'source_hash_mismatch', 'duration_mismatch', 'corrupt_mp3', 'missing_mp3', 'missing_json', 'missing_paragraph_anchors', 'bad_paragraph_timestamps', 'clipping', 'nearly_silent_audio'].includes(it.type)) {
-      chips.push(`<span class="v-chip v-chip-fail">${escape(it.type.replaceAll('_', ' '))}</span>`);
-    }
-  }
-  if (!chips.length && r.status === 'pass') chips.push(`<span class="v-chip v-chip-pass">${r.tier === 'whisper' ? 'Verified (Whisper)' : 'Clean (DSP)'}</span>`);
-  return chips.join(' ');
-}
-
-function renderVerifyResults(report, backupsInfo, patchRunning) {
-  const items = report?.items || [];
-  const backupsBySlug = new Map();
-  for (const b of backupsInfo?.backups || []) {
-    if (!backupsBySlug.has(b.slug)) backupsBySlug.set(b.slug, []);
-    backupsBySlug.get(b.slug).push(b);
-  }
-  const s = report?.summary || { total: 0, pass: 0, warn: 0, fail: 0, gaps: 0, repetitions: 0, cutoffs: 0, whisperChecked: 0 };
-  const filters = [
-    ['issues', `Issues (${(s.fail || 0) + (s.warn || 0)})`],
-    ['fail', `FAIL (${s.fail || 0})`],
-    ['warn', `WARN (${s.warn || 0})`],
-    ['gaps', `Gaps (${s.gaps || 0})`],
-    ['repetitions', `Repeats (${s.repetitions || 0})`],
-    ['cutoffs', `Cut-offs (${s.cutoffs || 0})`],
-    ['whisper', `Whisper (${s.whisperChecked || 0})`],
-    ['pass', `PASS (${s.pass || 0})`],
-    ['all', `All (${s.total || 0})`],
-  ];
-  const gapSlugs = items.filter(r => r.gapCount > 0).map(r => r.slug);
-  const patchItems = items
-    .map(r => ({ slug: r.slug, anchors: [...new Set([...(r.patchAnchors || []), ...(r.flaggedAnchors || [])])] }))
-    .filter(x => x.anchors.length);
-
-  const rowsHtml = items.length
-    ? items.map(r => {
-        const isOpen = adminVerifyUi.expanded.has(r.slug);
-        const slugBackups = backupsBySlug.get(r.slug) || [];
-        const allAnchors = [...new Set([...(r.patchAnchors || []), ...(r.flaggedAnchors || [])])];
-        const gapIssue = (r.issues || []).find(it => it.type === 'silence_gaps');
-        const detailHtml = isOpen
-          ? `<div class="verify-row-detail">
-              ${gapIssue?.gaps?.length ? `<div class="verify-sub"><strong>Silence gaps (${gapIssue.gaps.length})</strong><div class="verify-mini-list">${gapIssue.gaps.slice(0, 30).map(g => `<div class="verify-mini-row"><span>${fmtSec(g.start)} → ${fmtSec(g.end)} (${g.duration}s)</span><button type="button" class="quiet" data-action="admin-compare-play" data-id="${escape(r.slug)}" data-start="${Math.max(0, g.start - 1.5)}">▶ Play</button></div>`).join('')}</div></div>` : ''}
-              ${r.flaggedParagraphs?.length ? `<div class="verify-sub"><strong>DSP-flagged paragraphs (${r.flaggedParagraphs.length})</strong><div class="verify-mini-list">${r.flaggedParagraphs.map(p => `<div class="verify-mini-row"><span><strong>${escape(p.anchor)}</strong> · ${escape(p.reasons.join(', '))} · ${p.wpm} WPM · ${p.words}w · ${p.activeSeconds}s active / ${p.silentSeconds}s silent</span><button type="button" class="quiet" data-action="admin-compare-play" data-id="${escape(r.slug)}" data-start="${Math.max(0, p.start - 0.5)}">▶ Play</button></div>`).join('')}</div></div>` : ''}
-              ${r.whisperFindings?.length ? `<div class="verify-sub"><strong>Whisper findings (${r.whisperFindings.length})</strong><div class="verify-mini-list">${r.whisperFindings.map(f => `<div class="verify-whisper-card">
-                <div class="verify-mini-row"><span><strong>${escape(f.anchor)}</strong> · <span class="v-chip v-chip-fail">${escape((f.categories || []).join(', '))}</span> · match ${Math.round((f.ratio ?? 1) * 100)}%</span><button type="button" class="quiet" data-action="admin-compare-play" data-id="${escape(r.slug)}" data-start="${Math.max(0, f.start - 0.5)}">▶ Play</button></div>
-                ${f.repetitions?.length ? `<div class="verify-diff-line"><strong>Repeated:</strong> ${f.repetitions.map(rep => `"${escape(rep.phrase)}" ×${rep.count} (expected ${rep.expectedCount})`).join('; ')}</div>` : ''}
-                ${f.criticalFlips?.length ? `<div class="verify-diff-line"><strong>Critical word flip:</strong> ${f.criticalFlips.map(cf => `${escape(cf.words.join('/'))} (exp: "${escape(cf.expected)}" vs heard: "${escape(cf.heard)}")`).join('; ')}</div>` : ''}
-                <div class="verify-diff-grid"><div><small class="muted">Expected</small><p>${escape(f.expected || '')}</p></div><div><small class="muted">Heard (Whisper)</small><p>${escape(f.heard || '(empty)')}</p></div></div>
-              </div>`).join('')}</div></div>` : ''}
-              ${(r.issues || []).filter(it => it.type !== 'silence_gaps' && it.type !== 'flagged_paragraphs_dsp').length
-                ? `<div class="verify-sub"><strong>Integrity / technical issues</strong><pre class="gap-repair-log">${escape(JSON.stringify((r.issues || []).filter(it => it.type !== 'silence_gaps' && it.type !== 'flagged_paragraphs_dsp'), null, 2))}</pre></div>`
-                : ''}
-              ${slugBackups.length ? `<div class="verify-sub"><small class="muted">Backups for this sermon: ${slugBackups.length} (latest: ${escape(slugBackups[0].reason)} · ${new Date(slugBackups[0].createdAt).toLocaleString()})</small></div>` : ''}
-            </div>`
-          : '';
-        return `<div class="verify-row verify-row-${escape(r.status)}">
-          <div class="verify-row-main">
-            <div class="verify-row-info">
-              <span class="v-status v-status-${escape(r.status)}">${escape(r.status.toUpperCase())}</span>
-              <a href="#sermon/${encodeURIComponent(r.slug)}"><strong>${escape(r.slug)}</strong></a>
-              <small class="muted">${fmtSec(r.seconds || 0)}${slugBackups.length ? ` · ${slugBackups.length} backup${slugBackups.length === 1 ? '' : 's'}` : ''}</small>
-              <div class="verify-chips">${issueSummaryChips(r)}</div>
-            </div>
-            <div class="actions verify-row-actions">
-              <button type="button" class="quiet" data-action="admin-verify-toggle" data-id="${escape(r.slug)}">${isOpen ? 'Hide' : 'Details'}</button>
-              <button type="button" class="quiet" data-action="admin-compare-play" data-id="${escape(r.slug)}" data-start="0">A/B Play</button>
-              <button type="button" class="quiet" data-action="admin-verify-one-fast" data-id="${escape(r.slug)}">Re-check</button>
-              <button type="button" class="quiet" data-action="admin-verify-one-whisper" data-id="${escape(r.slug)}">Whisper</button>
-              ${r.gapCount > 0 ? `<button type="button" data-action="admin-gap-fix-one" data-id="${escape(r.slug)}">Fix gaps</button>` : ''}
-              ${allAnchors.length ? `<button type="button" data-action="admin-patch-sermon" data-id="${escape(r.slug)}" data-anchors="${escape(allAnchors.join(','))}">Patch (${allAnchors.length})</button>` : ''}
-              <button type="button" class="quiet" data-action="admin-backup-create-one" data-id="${escape(r.slug)}">Backup</button>
-              <button type="button" class="quiet" data-action="admin-requeue-sermon" data-id="${escape(r.slug)}">Re-queue</button>
-            </div>
-          </div>
-          ${detailHtml}
-        </div>`;
-      }).join('')
-    : `<p class="muted" style="margin-top:8px">${s.total ? 'No sermons match this filter.' : 'No verification results yet. Click "Run verification" above to scan.'}</p>`;
-
-  return `<div class="verify-results-wrap" id="verify-results-wrap">
-    <div class="verify-filter-bar">
-      <div class="switches">${filters.map(([key, label]) => `<button type="button" class="quiet" data-action="admin-verify-filter" data-filter="${key}" aria-pressed="${adminVerifyUi.filter === key}">${label}</button>`).join('')}</div>
-      <input id="verify-search-input" type="search" placeholder="Filter by slug…" value="${escape(adminVerifyUi.search)}">
-    </div>
-    ${(gapSlugs.length || patchItems.length) ? `<div class="actions" style="margin:8px 0">
-      ${gapSlugs.length ? `<button type="button" data-action="admin-gap-fix-batch" data-slugs="${escape(gapSlugs.join(','))}">Fix gaps on ${gapSlugs.length} shown</button>` : ''}
-      ${patchItems.length ? `<button type="button" class="primary" data-action="admin-patch-all" data-items="${escape(JSON.stringify(patchItems))}">Patch paragraphs on ${patchItems.length} shown</button>` : ''}
-    </div>` : ''}
-    <div class="verify-list">${rowsHtml}</div>
-  </div>`;
-}
-
-function renderVerifySection(verify, backupSummary, patchStatus = null) {
-  adminVerifyUi.patchRunning = Boolean(patchStatus?.running);
-  const f = adminVerifyUi.form;
-  const s = verify?.summary || { total: 0, pass: 0, warn: 0, fail: 0, gaps: 0, repetitions: 0, cutoffs: 0, dspFlaggedParagraphs: 0, whisperChecked: 0 };
-  const caps = verify?.capabilities || {};
-  const pct = verify?.total ? Math.round((verify.processed / verify.total) * 100) : 0;
-  const statusBadge = verify?.running
-    ? `<span class="badge-owed">${escape(verify.mode)}… ${verify.processed} / ${verify.total} (${pct}%)</span>`
-    : (s.fail > 0 ? `<span class="badge-owed">${s.fail} FAIL · ${s.warn} WARN</span>` : s.total > 0 ? `<span class="badge-paid">${s.pass} / ${s.total} PASS</span>` : '<span class="muted">Not run yet</span>');
-
-  const capsHtml = caps.fasterWhisper
-    ? `<span class="v-chip v-chip-pass">Whisper ready (${caps.cuda ? 'CUDA GPU' : 'CPU'})</span>`
-    : `<span class="v-chip v-chip-warn">Whisper not installed on server (Tier 1 DSP ready; install: pip install faster-whisper numpy imageio-ffmpeg)</span>`;
-
-  const progressHtml = (verify?.running || verify?.finishedAt)
-    ? `<div class="gap-repair-progress">
-        <div class="narration-worker-row">
-          <strong>${verify.running ? `Verifying (${escape(verify.mode)}): ${escape(verify.currentSlug || 'starting…')}` : `Last verification finished (${escape(verify.mode || 'fast')})`}</strong>
-          <span>${verify.processed} / ${verify.total} (${pct}%)</span>
-        </div>
-        <progress max="${Math.max(1, verify.total || 1)}" value="${verify.processed || 0}"></progress>
-        ${verify.lastError ? `<small style="color:var(--accent-deep)">Error: ${escape(verify.lastError)}</small>` : ''}
-      </div>`
-    : '';
-
-  const logHtml = verify?.recentLog?.length
-    ? `<details class="gap-repair-details" ${verify.running ? 'open' : ''}><summary>Verification log (${verify.recentLog.length})</summary><pre class="gap-repair-log">${escape(verify.recentLog.join('\n'))}</pre></details>`
-    : '';
-
-  return `<section class="panel" id="admin-verify">
-    <div class="narration-heading"><h2>Full sermon verification suite</h2><div class="actions" style="gap:8px;align-items:center">${capsHtml}${statusBadge}</div></div>
-    <p class="muted">Checks every finished MP3 for <strong>(1) long silence gaps</strong>, <strong>(2) missing/cut-off paragraphs</strong>, <strong>(3) repeated words/loops</strong>, plus hashes, duration, clipping, and timestamps. All fixes automatically create backups first so you can A/B test and restore anytime.</p>
-
-    <div class="admin-stats verify-stats">
-      <div class="admin-stat"><strong>${s.total.toLocaleString()}</strong><span>Checked</span></div>
-      <div class="admin-stat"><strong>${s.pass.toLocaleString()}</strong><span>PASS</span></div>
-      <div class="admin-stat${s.warn ? ' admin-stat-owed' : ''}"><strong>${s.warn.toLocaleString()}</strong><span>WARN</span></div>
-      <div class="admin-stat${s.fail ? ' admin-stat-owed' : ''}"><strong>${s.fail.toLocaleString()}</strong><span>FAIL</span></div>
-      <div class="admin-stat"><strong>${s.gaps.toLocaleString()}</strong><span>With gaps</span></div>
-      <div class="admin-stat"><strong>${s.repetitions.toLocaleString()}</strong><span>Repeats</span></div>
-      <div class="admin-stat"><strong>${s.cutoffs.toLocaleString()}</strong><span>Cut-offs</span></div>
-      <div class="admin-stat"><strong>${(backupSummary?.totalCount || 0).toLocaleString()}</strong><span>Backups (${fmtBytes(backupSummary?.totalBytes || 0)})</span></div>
-    </div>
-
-    <div class="verify-controls">
-      <label class="gap-repair-field"><span>Mode</span>
-        <select id="verify-mode-input" ${verify?.running ? 'disabled' : ''}>
-          <option value="fast" ${f.mode === 'fast' ? 'selected' : ''}>Fast scan (Tier 1: integrity, gaps, WPM)</option>
-          <option value="whisper-targeted" ${f.mode === 'whisper-targeted' ? 'selected' : ''}>Whisper targeted (flagged paragraphs only)</option>
-          <option value="whisper" ${f.mode === 'whisper' ? 'selected' : ''}>Whisper full (Tier 2: repeats, cut-offs, diffs)</option>
-        </select>
-      </label>
-      <label class="gap-repair-field gap-repair-slug"><span>Slug(s) (blank = all, comma-separated)</span><input id="verify-slugs-input" type="text" placeholder="e.g. the-remembrance-of-christ" value="${escape(f.slugs)}" ${verify?.running ? 'disabled' : ''}></label>
-      <label class="gap-repair-field"><span>Min gap (s)</span><input id="verify-mingap-input" type="number" step="0.1" min="1.2" max="10" value="${escape(f.minGap)}" ${verify?.running ? 'disabled' : ''}></label>
-      <label class="gap-repair-field"><span>Silence dB</span><input id="verify-db-input" type="number" step="1" min="-60" max="-15" value="${escape(f.thresholdDb)}" ${verify?.running ? 'disabled' : ''}></label>
-      <label class="gap-repair-field"><span>Min WPM</span><input id="verify-minwpm-input" type="number" step="5" min="40" max="150" value="${escape(f.minWpm)}" ${verify?.running ? 'disabled' : ''}></label>
-      <label class="gap-repair-field"><span>Max WPM</span><input id="verify-maxwpm-input" type="number" step="5" min="160" max="350" value="${escape(f.maxWpm)}" ${verify?.running ? 'disabled' : ''}></label>
-    </div>
-
-    <details class="gap-repair-details">
-      <summary>Whisper &amp; advanced options</summary>
-      <div class="verify-controls" style="margin-top:8px">
-        <label class="gap-repair-field"><span>Whisper model</span>
-          <select id="verify-model-input" ${verify?.running ? 'disabled' : ''}>
-            ${['tiny.en', 'base.en', 'small.en', 'medium.en', 'distil-large-v3', 'large-v3-turbo'].map(m => `<option value="${m}" ${f.model === m ? 'selected' : ''}>${m}</option>`).join('')}
-          </select>
-        </label>
-        <label class="gap-repair-field"><span>Device</span>
-          <select id="verify-device-input" ${verify?.running ? 'disabled' : ''}>
-            <option value="cpu" ${f.device === 'cpu' ? 'selected' : ''}>CPU</option>
-            <option value="cuda" ${f.device === 'cuda' ? 'selected' : ''}>CUDA GPU</option>
-          </select>
-        </label>
-        <label class="gap-repair-field"><span>Beam size</span><input id="verify-beam-input" type="number" min="1" max="8" value="${escape(f.beamSize)}" ${verify?.running ? 'disabled' : ''}></label>
-        <label class="gap-repair-field"><span>Shard (optional)</span><input id="verify-shard-input" type="text" placeholder="e.g. 1/4" value="${escape(f.shard)}" ${verify?.running ? 'disabled' : ''}></label>
-        <div class="filter-checks">
-          <label><input id="verify-skiphashes-input" type="checkbox" ${f.skipHashes ? 'checked' : ''} ${verify?.running ? 'disabled' : ''}> Skip SHA-256</label>
-          <label><input id="verify-resume-input" type="checkbox" ${f.resume ? 'checked' : ''} ${verify?.running ? 'disabled' : ''}> Resume checkpoint</label>
-          <label><input id="verify-autobackup-input" type="checkbox" ${f.autoBackup ? 'checked' : ''}> Auto-backup before fixes</label>
-        </div>
-      </div>
-    </details>
-
-    <div class="actions" style="margin-top:10px">
-      ${verify?.running
-        ? `<button type="button" class="primary" data-action="admin-verify-cancel" ${verify.cancelRequested ? 'disabled' : ''}>${verify.cancelRequested ? 'Cancelling…' : 'Cancel verification'}</button>`
-        : `<button type="button" class="primary" data-action="admin-verify-start">Run verification</button>
-           <button type="button" data-action="admin-verify-recheck-failed" ${(s.fail + s.warn) ? '' : 'disabled'}>Re-verify failed/warn</button>`}
-      <a class="button quiet" href="${escape(url('/api/admin/verify/export?format=report'))}" download="verification-report.json">Export report</a>
-      <a class="button quiet" href="${escape(url('/api/admin/verify/export?format=patch-queue'))}" download="patch-queue.json">Export patch queue</a>
-      <button type="button" class="quiet" data-action="admin-verify-clear" ${s.total && !verify?.running ? '' : 'disabled'}>Clear report</button>
-    </div>
-
-    ${progressHtml}
-    ${logHtml}
-    ${renderComparePlayer()}
-    ${renderVerifyResults(adminVerifyUi.lastReport, adminVerifyUi.lastBackups, Boolean(patchStatus?.running))}
-  </section>`;
-}
-
-function renderBackupsSection(backupsInfo) {
-  const all = backupsInfo?.backups || [];
-  const q = adminVerifyUi.backupFilter.trim().toLowerCase();
-  const list = q ? all.filter(b => b.slug.toLowerCase().includes(q) || b.reason.toLowerCase().includes(q)) : all;
-  return `<section class="panel" id="admin-backups">
-    <div class="narration-heading"><h2>Audio backups &amp; restore (${backupsInfo?.totalCount || 0})</h2><span class="muted">Disk used: <strong>${fmtBytes(backupsInfo?.totalBytes || 0)}</strong></span></div>
-    <p class="muted">Backups are saved automatically before gap repairs, paragraph patches, re-queues, and restores. Use A/B Play to compare any backup against the live file before keeping or restoring.</p>
-    <div class="verify-controls">
-      <label class="gap-repair-field gap-repair-slug"><span>Manual backup slug</span><input id="backup-slug-input" type="text" placeholder="the-remembrance-of-christ"></label>
-      <label class="gap-repair-field"><span>Label</span><input id="backup-reason-input" type="text" value="manual"></label>
-      <button type="button" data-action="admin-backup-create">Create backup</button>
-      <label class="gap-repair-field"><span>Filter backups</span><input id="backup-filter-input" type="search" placeholder="Search slug or reason…" value="${escape(adminVerifyUi.backupFilter)}"></label>
-      <button type="button" class="quiet" data-action="admin-backup-prune" ${all.length ? '' : 'disabled'}>Prune (keep latest 1/sermon)</button>
-    </div>
-    ${list.length
-      ? `<div class="gap-repair-list" style="max-height:280px;margin-top:10px">${list.slice(0, 150).map(b => `<div class="gap-repair-row">
-          <div><a href="#sermon/${encodeURIComponent(b.slug)}"><strong>${escape(b.slug)}</strong></a> <span class="v-chip">${escape(b.reason)}</span> <small class="muted">${new Date(b.createdAt).toLocaleString()} · ${fmtSec(b.seconds)} · ${fmtBytes(b.bytes)}${b.audioHash ? ` · ${escape(b.audioHash.slice(0, 8))}` : ''}</small></div>
-          <div class="actions">
-            <button type="button" class="quiet" data-action="admin-compare-play-backup" data-id="${escape(b.slug)}" data-backup-id="${escape(b.id)}">A/B Play</button>
-            <button type="button" data-action="admin-backup-restore" data-id="${escape(b.slug)}" data-backup-id="${escape(b.id)}">Restore</button>
-            <button type="button" class="quiet" data-action="admin-backup-delete" data-id="${escape(b.slug)}" data-backup-id="${escape(b.id)}">Delete</button>
-          </div>
-        </div>`).join('')}</div>`
-      : `<p class="muted" style="margin-top:8px">No backups saved yet.</p>`}
-  </section>`;
-}
-
-async function refreshAdminVerifyPanel() {
-  if (location.hash !== '#admin') return;
-  captureVerifyForm();
-  const [statusData, reportData, backupsData] = await Promise.all([
-    request('/api/admin/verify/status'),
-    request(`/api/admin/verify/report?filter=${encodeURIComponent(adminVerifyUi.filter)}&search=${encodeURIComponent(adminVerifyUi.search)}&limit=200`),
-    request('/api/admin/backups'),
-  ]);
-  adminVerifyUi.lastReport = reportData;
-  adminVerifyUi.lastBackups = backupsData;
-  const host = document.querySelector('#admin-verify');
-  if (host && location.hash === '#admin') {
-    host.outerHTML = renderVerifySection(statusData.verify, statusData.backupSummary, statusData.patchStatus);
-    wireAdminVerifyInputs();
-    wireCompareAudio();
-  }
-  const bHost = document.querySelector('#admin-backups');
-  if (bHost && location.hash === '#admin') {
-    bHost.outerHTML = renderBackupsSection(backupsData);
-    wireAdminBackupInputs();
-  }
-  scheduleAdminVerifyPoll(Boolean(statusData.verify?.running || statusData.gapRepair?.running || statusData.patchStatus?.running));
-}
-
-function wireAdminVerifyInputs() {
-  const s = document.querySelector('#verify-search-input');
-  if (s) {
-    let t = null;
-    s.addEventListener('input', () => {
-      adminVerifyUi.search = s.value;
-      clearTimeout(t);
-      t = setTimeout(() => refreshAdminVerifyPanel().catch(() => {}), 250);
-    });
-  }
-  const m = document.querySelector('#verify-mode-input');
-  if (m) m.addEventListener('change', () => { adminVerifyUi.form.mode = m.value; });
-}
-
-function wireAdminBackupInputs() {
-  const f = document.querySelector('#backup-filter-input');
-  if (f) {
-    f.addEventListener('input', () => {
-      adminVerifyUi.backupFilter = f.value;
-      const bHost = document.querySelector('#admin-backups');
-      if (bHost) {
-        const pos = f.selectionStart;
-        bHost.outerHTML = renderBackupsSection(adminVerifyUi.lastBackups);
-        wireAdminBackupInputs();
-        const next = document.querySelector('#backup-filter-input');
-        if (next) { next.focus(); try { next.setSelectionRange(pos, pos); } catch {} }
-      }
-    });
-  }
-}
-
-function scheduleAdminVerifyPoll(running) {
-  if (adminVerifyTimer) {
-    clearTimeout(adminVerifyTimer);
-    adminVerifyTimer = null;
-  }
-  if (!running || location.hash !== '#admin') return;
-  adminVerifyTimer = setTimeout(() => {
-    refreshAdminVerifyPanel().catch(() => scheduleAdminVerifyPoll(false));
-  }, 2500);
-}
-
-const patchDetailsOpen = new Set(['now']);
-document.addEventListener('toggle', event => {
-  const key = event.target?.dataset?.patchDetails;
-  if (!key) return;
-  if (event.target.open) patchDetailsOpen.add(key); else patchDetailsOpen.delete(key);
-}, true);
-const patchOpen = key => `data-patch-details="${key}" ${patchDetailsOpen.has(key) ? 'open' : ''}`;
-
-function patchAgo(ms) {
-  const secs = Math.max(0, Math.round((Date.now() - Number(ms || 0)) / 1000));
-  if (secs < 90) return `${secs}s ago`;
-  if (secs < 5400) return `${Math.round(secs / 60)} min ago`;
-  return `${Math.round(secs / 3600)} h ago`;
-}
-
-function renderPatchProgress(ps) {
-  const live = ps.live || null;
-  const done = ps.processed || 0;
-  const remaining = live ? live.remainingSermons : Math.max(0, (ps.total || 0) - done);
-  const total = done + remaining;
-  const pct = total ? Math.round((done / total) * 1000) / 10 : 0;
-  const eta = live?.etaHours == null ? '' : live.etaHours < 1 ? ` · about ${Math.max(1, Math.round(live.etaHours * 60))} min left` : ` · about ${live.etaHours < 48 ? `${live.etaHours} h` : `${Math.round(live.etaHours / 24)} days`} left`;
-  const inProgress = live?.inProgress || [];
-  const workers = live?.workers || [];
-  const all = live?.overall;
-  const allPct = all?.totalSermons ? Math.round((all.finishedSermons / all.totalSermons) * 1000) / 10 : 0;
-  const allParas = all ? all.repairedParagraphs + all.remainingParagraphs : 0;
-  const totalHtml = all ? `<div class="narration-worker-row">
-        <strong>Total repair progress</strong>
-        <span>${all.finishedSermons.toLocaleString()} / ${all.totalSermons.toLocaleString()} sermons (${allPct}%)</span>
-      </div>
-      <progress max="${Math.max(1, all.totalSermons)}" value="${all.finishedSermons}"></progress>
-      <small class="muted">Paragraphs repaired: <strong>${all.repairedParagraphs.toLocaleString()}</strong> of ${allParas.toLocaleString()} · Still queued: <strong>${all.remainingParagraphs.toLocaleString()}</strong> paragraphs in ${remaining.toLocaleString()} sermons</small>
-      <hr>` : '';
-  return `<div class="gap-repair-progress">
-      ${totalHtml}
-      <div class="narration-worker-row">
-        <strong>${remaining || inProgress.length ? 'Current repair queue' : 'Paragraph repairs finished'}</strong>
-        <span>${done.toLocaleString()} / ${total.toLocaleString()} sermons (${pct}%)</span>
-      </div>
-      <progress max="${Math.max(1, total)}" value="${done}"></progress>
-      <small class="muted">Repaired: <strong>${(ps.patched || 0).toLocaleString()}</strong>${ps.errors ? ` · Failed: <strong>${ps.errors}</strong>` : ''}${live ? ` · Remaining: <strong>${remaining.toLocaleString()}</strong> sermons (${live.remainingAnchors.toLocaleString()} paragraphs) · Last hour: <strong>${live.repairedLastHour}</strong>${live.repairedLastDay != null ? ` (24 h: ${live.repairedLastDay})` : ''}${eta} · Active workers: <strong>${live.activeWorkers}</strong>` : ''}</small>
-      ${inProgress.length ? `<details class="gap-repair-details" ${patchOpen('now')}><summary>Repairing now (${inProgress.length})</summary><div class="gap-repair-list">${inProgress.map(job => `<div class="gap-repair-row"><div><a href="#sermon/${encodeURIComponent(job.slug)}">${escape(job.slug)}</a> <small class="muted">${escape(job.anchors.join(', '))}</small></div><small class="muted">${escape(job.worker || '')} · started ${patchAgo(job.since)}</small></div>`).join('')}</div></details>` : ''}
-      ${workers.length ? `<details class="gap-repair-details" ${patchOpen('workers')}><summary>Workers (${workers.filter(w => w.active).length} active)</summary><div class="gap-repair-list">${workers.map(w => `<div class="gap-repair-row"><div><strong>${escape(w.worker)}</strong> <small class="muted">${w.active ? (w.current ? `on ${escape(w.current)}` : 'waiting') : 'idle'}</small></div><small class="muted">${w.repaired} repaired${w.errors ? ` · ${w.errors} failed` : ''} · ${patchAgo(w.lastSeen)}</small></div>`).join('')}</div></details>` : ''}
-      ${ps.log?.length ? `<details class="gap-repair-details" ${patchOpen('log')}><summary>Patch log (${ps.log.length})</summary><pre class="gap-repair-log">${escape(ps.log.join('\n'))}</pre></details>` : ''}
-    </div>`;
-}
-
-function renderGapRepairSection(narration, gr, patchStatus = null) {
-  const completed = Number(narration?.completed ?? narration?.done ?? 0);
-  const eligible = Number(narration?.eligible ?? narration?.total ?? 0);
-  const remaining = Number(narration?.remaining ?? Math.max(0, eligible - completed));
-  const n = { completed, eligible, remaining };
-  const allDone = n.eligible > 0 && n.remaining === 0;
-  const pct = gr.total ? Math.round((gr.processed / gr.total) * 100) : 0;
-  const statusBadge = gr.running
-    ? `<span class="badge-owed">${gr.mode === 'apply' ? 'Repairing…' : 'Scanning…'} ${gr.processed.toLocaleString()} / ${gr.total.toLocaleString()} (${pct}%)</span>`
-    : patchStatus?.running
-      ? `<span class="badge-owed">Patching paragraphs… ${patchStatus.processed || 0} / ${patchStatus.total || 0}</span>`
-      : allDone
-        ? `<span class="badge-paid">All ${n.eligible.toLocaleString()} sermons narrated — ready</span>`
-        : `<span class="muted">${n.completed.toLocaleString()} / ${n.eligible.toLocaleString()} narrated (${n.remaining.toLocaleString()} remaining)</span>`;
-
-  const progressHtml = (gr.running || gr.finishedAt)
-    ? `<div class="gap-repair-progress">
-        <div class="narration-worker-row">
-          <strong>${gr.running ? `${gr.mode === 'apply' ? 'Repairing' : 'Scanning'}: ${escape(gr.currentSlug || 'starting…')}` : `Last ${gr.mode === 'apply' ? 'repair' : 'scan'} finished`}</strong>
-          <span>${gr.processed.toLocaleString()} / ${gr.total.toLocaleString()} (${pct}%)</span>
-        </div>
-        <progress max="${Math.max(1, gr.total)}" value="${gr.processed}"></progress>
-        <small class="muted">Clean: <strong>${gr.clean.toLocaleString()}</strong> · ${gr.mode === 'apply' ? `Repaired: <strong>${gr.repaired.toLocaleString()}</strong> · Skipped (already fixed): <strong>${gr.alreadyRepaired.toLocaleString()}</strong> · Dead air removed: <strong>${(gr.secondsRemoved / 60).toFixed(1)} min</strong>` : `Needs repair: <strong>${gr.needsRepair.toLocaleString()}</strong> (${gr.totalGaps.toLocaleString()} gaps)`} · Silent paragraphs: <strong>${gr.silentParagraphSermons.length}</strong>${gr.errors ? ` · Errors: <strong>${gr.errors}</strong>` : ''}</small>
-      </div>`
-    : '';
-
-  const topHtml = gr.topAffected?.length
-    ? `<details class="gap-repair-details"><summary>Top affected sermons (${gr.topAffected.length})</summary>
-        <div class="gap-repair-list">${gr.topAffected.map(item => `<div class="gap-repair-row"><a href="#sermon/${encodeURIComponent(item.slug)}">${escape(item.slug)}</a><small class="muted">${item.gapCount} gap${item.gapCount === 1 ? '' : 's'} · max ${item.maxGap}s · total ${item.totalGapSeconds}s${item.secondsRemoved ? ` · fixed -${item.secondsRemoved}s` : ''}</small></div>`).join('')}</div>
-      </details>`
-    : '';
-
-  const silentHtml = gr.silentParagraphSermons?.length
-    ? `<details class="gap-repair-details" open><summary>Sermons with silent or truncated paragraphs (${gr.silentParagraphSermons.length})</summary>
-        <div class="actions" style="margin:6px 0">
-          <button type="button" class="primary" data-action="admin-patch-all" data-items="${escape(JSON.stringify(gr.silentParagraphSermons.map(item => ({ slug: item.slug, anchors: item.paragraphs.map(p => p.anchor) }))))}">Patch all ${gr.silentParagraphSermons.length} on server</button>
-          <button type="button" class="quiet" data-action="admin-requeue-all" data-slugs="${escape(gr.silentParagraphSermons.map(item => item.slug).join(','))}">Re-queue all</button>
-        </div>
-        <div class="gap-repair-list">${gr.silentParagraphSermons.map(item => `<div class="gap-repair-row"><div><a href="#sermon/${encodeURIComponent(item.slug)}">${escape(item.slug)}</a> <small class="muted">${item.paragraphs.map(p => `${p.anchor} (${p.kind || 'silent'}, ${p.duration}s)`).join(', ')}</small></div><div class="actions"><button type="button" data-action="admin-patch-sermon" data-id="${escape(item.slug)}" data-anchors="${escape(item.paragraphs.map(p => p.anchor).join(','))}">Patch on server</button><button type="button" class="quiet" data-action="admin-requeue-sermon" data-id="${escape(item.slug)}">Re-queue</button></div></div>`).join('')}</div>
-      </details>`
-    : '';
-
-  const patchHtml = (patchStatus && (patchStatus.running || patchStatus.finishedAt || patchStatus.live?.remainingSermons))
-    ? renderPatchProgress(patchStatus)
-    : '';
-
-  const logHtml = gr.recentLog?.length
-    ? `<pre class="gap-repair-log">${escape(gr.recentLog.join('\n'))}</pre>`
-    : '';
-
-  return `<section class="panel" id="admin-gap-repair" data-remaining="${n.remaining}">
-    <div class="narration-heading"><h2>Audio silence gap repair</h2>${statusBadge}</div>
-    <p class="muted">Scans finished MP3s for long dead-air gaps (&ge; threshold), trims them down to natural pulpit pauses with smooth fades, and updates each sermon&rsquo;s paragraph timestamps and audio hash. Wait until narration is complete before running the full-library repair, or enter a single slug to test.</p>
-    <div class="gap-repair-controls">
-      <label class="gap-repair-field"><span>Min gap (sec)</span><input id="gap-min-input" type="number" step="0.1" min="1.2" max="10" value="${gr.minGap || 2.0}" ${gr.running ? 'disabled' : ''}></label>
-      <label class="gap-repair-field gap-repair-slug"><span>Single sermon slug (optional)</span><input id="gap-slug-input" type="text" placeholder="Leave blank for all sermons" ${gr.running ? 'disabled' : ''}></label>
-      <div class="actions">
-        ${gr.running
-          ? `<button type="button" class="primary" data-action="admin-gap-cancel" ${gr.cancelRequested ? 'disabled' : ''}>${gr.cancelRequested ? 'Cancelling…' : 'Cancel job'}</button>`
-          : `<button type="button" data-action="admin-gap-scan">Scan library (dry-run)</button>
-             <button type="button" class="primary" data-action="admin-gap-apply">Run gap repair</button>`}
-      </div>
-    </div>
-    ${progressHtml}
-    ${patchHtml}
-    ${topHtml}
-    ${silentHtml}
-    ${logHtml}
-  </section>`;
-}
-
-function scheduleGapRepairPoll(running) {
-  if (gapRepairTimer) {
-    clearTimeout(gapRepairTimer);
-    gapRepairTimer = null;
-  }
-  if (!running || location.hash !== '#admin') return;
-  gapRepairTimer = setTimeout(async () => {
-    if (location.hash !== '#admin') return;
-    try {
-      const data = await request('/api/admin/gap-repair');
-      const host = document.querySelector('#admin-gap-repair');
-      if (host && location.hash === '#admin') {
-        const minVal = document.querySelector('#gap-min-input')?.value;
-        const slugVal = document.querySelector('#gap-slug-input')?.value;
-        host.outerHTML = renderGapRepairSection(data.narration, data.gapRepair, data.patchStatus);
-        if (minVal && document.querySelector('#gap-min-input')) document.querySelector('#gap-min-input').value = minVal;
-        if (slugVal && document.querySelector('#gap-slug-input')) document.querySelector('#gap-slug-input').value = slugVal;
-      }
-      scheduleGapRepairPoll(Boolean(data.gapRepair?.running || data.patchStatus?.running));
-    } catch {
-      scheduleGapRepairPoll(false);
-    }
-  }, 2500);
-}
-
-async function renderAdminPage(current = renderId) {
-  if (dialog.open) dialog.close();
-  main.innerHTML = `<div class="stack"><div class="heading"><h1>Admin panel</h1><a class="button quiet" href="#library">← Library</a></div><p class="message">Loading fleet and contributor stats…</p></div>`;
-  try {
-    const data = await request('/api/admin/overview');
-    if (current !== renderId) return;
-    const s = data.summary;
-    const stats = `<section class="admin-stats admin-stats-page">
-      <div class="admin-stat"><strong>${s.totalVolunteerSermons.toLocaleString()}</strong><span>Volunteer sermons</span></div>
-      <div class="admin-stat"><strong>${s.totalPaidSermons.toLocaleString()}</strong><span>Already paid</span></div>
-      <div class="admin-stat${s.totalUnpaidSermons > 0 ? ' admin-stat-owed' : ''}"><strong>${s.totalUnpaidSermons.toLocaleString()}</strong><span>Unpaid / owed</span></div>
-      <div class="admin-stat"><strong>${s.totalVolunteers.toLocaleString()}</strong><span>Contributors</span></div>
-      <div class="admin-stat"><strong>${data.activeWorkers.length.toLocaleString()}</strong><span>Live workers</span></div>
-      <div class="admin-stat"><strong>${s.totalAccounts.toLocaleString()}</strong><span>Total accounts</span></div>
+// ── Account ──
+function accountView() {
+  document.title = 'Account · Spurgeon’s Sermons';
+  const st = stats();
+  const settingsHtml = `<section class="panel">
+      <h2>Settings</h2>
+      <div class="setting"><span>Theme</span><div class="segmented compact">${[['system', 'Auto'], ['light', 'Light'], ['sepia', 'Sepia'], ['dark', 'Dark']].map(([k, l]) => `<button type="button" data-theme-set="${k}" aria-selected="${settings.theme === k}">${l}</button>`).join('')}</div></div>
+      <div class="setting"><span>Transcript text size</span><div class="stepper"><button type="button" class="icon-btn sm" data-action="text-size" data-step="-1" aria-label="Smaller">−</button><output data-text-size>${settings.textSize}</output><button type="button" class="icon-btn sm" data-action="text-size" data-step="1" aria-label="Larger">+</button></div></div>
+      <div class="setting"><span>Default speed</span><button type="button" class="btn ghost sm" data-action="speed"><span data-speed-label>${settings.rate}×</span></button></div>
+      <div class="setting"><span>Skip back</span><select data-setting-select="skipBack">${[5, 10, 15, 30].map(n => `<option value="${n}" ${settings.skipBack === n ? 'selected' : ''}>${n} seconds</option>`).join('')}</select></div>
+      <div class="setting"><span>Skip forward</span><select data-setting-select="skipFwd">${[10, 15, 30, 45, 60].map(n => `<option value="${n}" ${settings.skipFwd === n ? 'selected' : ''}>${n} seconds</option>`).join('')}</select></div>
+      <label class="switch row-switch"><span>Play the next sermon automatically</span><input type="checkbox" data-setting="autoplay" ${settings.autoplay ? 'checked' : ''}><span class="switch-ui"></span></label>
+      <label class="switch row-switch"><span>Continue through the volume when the queue is empty</span><input type="checkbox" data-setting="continueVolume" ${settings.continueVolume ? 'checked' : ''}><span class="switch-ui"></span></label>
+      <label class="switch row-switch"><span>Scroll the transcript with the audio</span><input type="checkbox" data-setting="followAlong" ${settings.followAlong ? 'checked' : ''}><span class="switch-ui"></span></label>
     </section>`;
-
-    const leadersHtml = data.leaderboard.length
-      ? `<section class="panel"><div class="narration-heading"><h2>Contributors &amp; payouts</h2><small class="muted">Total progress is never reset when recording payouts.</small></div>
-        <div class="admin-table-list">${data.leaderboard.map((row, idx) => `<div class="admin-contributor-row">
-          <div class="admin-contributor-info">
-            <div class="admin-contributor-head"><strong>#${idx + 1} ${escape(row.email)}</strong>${row.unpaidSermons > 0 ? `<span class="badge-owed">${row.unpaidSermons.toLocaleString()} unpaid</span>` : '<span class="badge-paid">All paid</span>'}</div>
-            <small class="muted">Total done: <strong>${row.sermonsDone.toLocaleString()}</strong> · Paid: <strong>${row.paidSermons.toLocaleString()}</strong> · ${row.activeKeys} active ${row.activeKeys === 1 ? 'key' : 'keys'}${row.lastSeenAt ? ` · Last active ${dateString(row.lastSeenAt)}` : ''}</small>
-          </div>
-          <div class="admin-payout-controls">
-            ${row.unpaidSermons > 0 ? `<button type="button" class="primary" data-action="admin-payout-all" data-id="${row.id}">Mark all paid (+${row.unpaidSermons})</button>` : ''}
-            <form class="admin-payout-form" data-account-id="${row.id}">
-              <input type="number" name="amount" min="1" max="100000" value="${row.unpaidSermons > 0 ? row.unpaidSermons : 1}" aria-label="Sermons paid for ${escape(row.email)}">
-              <button type="submit" name="mode" value="add">+ Add paid</button>
-              <button type="submit" name="mode" value="set" class="quiet">Set total paid</button>
-            </form>
-          </div>
-        </div>`).join('')}</div></section>`
-      : `<section class="panel"><h2>Contributors &amp; payouts</h2><p class="muted">No volunteer accounts yet.</p></section>`;
-
-    const activeHtml = `<section class="panel"><div class="narration-heading"><h2>Live workers right now (${data.activeWorkers.length})</h2></div>
-      ${data.activeWorkers.length
-        ? `<div class="narration-workers">${data.activeWorkers.map(w => {
-            const pct = w.total ? Math.round((w.done / w.total) * 100) : 0;
-            return `<div class="narration-worker">
-              <div class="narration-worker-row"><strong>${escape(w.worker)}${w.account ? ` <span class="muted">(${escape(w.account)})</span>` : ''}</strong><span>${escape(w.slug)} · ${w.done} / ${w.total} segments (${pct}%)</span></div>
-              <progress max="${w.total}" value="${w.done}"></progress>
-            </div>`;
-          }).join('')}</div>`
-        : '<p class="muted">No live workers reporting heartbeats right now.</p>'}</section>`;
-
-    const keysHtml = `<section class="panel"><h2>All volunteer machines (${data.keys.length})</h2>
-      ${data.keys.length
-        ? `<div class="volunteer-keys">${data.keys.map(k => `<div class="volunteer-key-row"><div><strong>${escape(k.label)}</strong> <small class="muted">(${escape(k.email)})</small><small class="muted">${k.sermonsDone.toLocaleString()} sermons · Created ${dateString(k.createdAt)}${k.lastSeenAt ? ` · Last active ${dateString(k.lastSeenAt)}` : ''}${k.revoked ? ' · Revoked' : ''}</small></div>${k.revoked ? '<small class="muted">Revoked</small>' : `<button type="button" class="quiet" data-action="admin-revoke" data-id="${k.id}">Revoke</button>`}</div>`).join('')}</div>`
-        : '<p class="muted">No volunteer machines registered yet.</p>'}</section>`;
-
-    const [reportData, backupsData] = await Promise.all([
-      request(`/api/admin/verify/report?filter=${encodeURIComponent(adminVerifyUi.filter)}&search=${encodeURIComponent(adminVerifyUi.search)}&limit=200`).catch(() => ({ summary: {}, items: [] })),
-      request('/api/admin/backups').catch(() => ({ backups: [], totalCount: 0, totalBytes: 0 })),
-    ]);
-    adminVerifyUi.lastReport = reportData;
-    adminVerifyUi.lastBackups = backupsData;
-    const verifyHtml = renderVerifySection(data.verify, data.backupSummary, data.patchStatus);
-    const backupsHtml = renderBackupsSection(backupsData);
-    const gapRepairHtml = renderGapRepairSection(data.narration, data.gapRepair || { running: false, total: 0, processed: 0, clean: 0, needsRepair: 0, repaired: 0, alreadyRepaired: 0, errors: 0, totalGaps: 0, secondsRemoved: 0, topAffected: [], silentParagraphSermons: [], recentLog: [] }, data.patchStatus);
-
-    main.innerHTML = `<div class="stack">
-      <div class="heading"><div><a class="button quiet" href="#library">← Library</a><h1>Admin panel</h1></div><div class="actions"><button type="button" data-action="admin-refresh">Refresh</button></div></div>
-      ${stats}
-      ${verifyHtml}
-      ${backupsHtml}
-      ${gapRepairHtml}
-      ${leadersHtml}
-      ${activeHtml}
-      ${keysHtml}
-    </div>`;
-    wireAdminVerifyInputs();
-    wireAdminBackupInputs();
-    wireCompareAudio();
-    scheduleAdminVerifyPoll(Boolean(data.verify?.running || data.gapRepair?.running || data.patchStatus?.running));
-    scheduleGapRepairPoll(Boolean(data.gapRepair?.running || data.patchStatus?.running));
-
-    main.querySelectorAll('.admin-payout-form').forEach(form => {
-      form.addEventListener('submit', async event => {
-        event.preventDefault();
-        const accountId = Number(form.dataset.accountId);
-        const mode = event.submitter?.value || 'add';
-        const amount = Number(new FormData(form).get('amount'));
-        if (!Number.isSafeInteger(amount) || amount < 0) return;
-        await request('/api/admin/payout', { accountId, mode, amount });
-        notify(mode === 'set' ? `Set paid sermons to ${amount}` : `Added ${amount} paid sermons`);
-        await renderAdminPage(renderId);
-      });
-    });
-  } catch (error) {
-    if (current !== renderId) return;
-    main.innerHTML = `<div class="stack"><div class="heading"><h1>Admin panel</h1><a class="button quiet" href="#library">← Library</a></div><p class="message">${escape(error.message || 'Admin access required.')}</p></div>`;
+  const about = `<section class="panel about"><h2>About</h2><p>Text from <a href="https://thesermonarchive.org" target="_blank" rel="noopener">The Sermon Archive</a> (public domain). Narration is AI-generated, inspired by accounts of Spurgeon’s preaching, and dedicated to the public domain (CC0).</p><p class="links"><a href="${native ? `${publicOrigin}/privacy` : '/privacy'}" ${native ? 'target="_blank" rel="noopener"' : ''}>Privacy policy</a> · <a href="${native ? `${publicOrigin}/delete-account` : '/delete-account'}" ${native ? 'target="_blank" rel="noopener"' : ''}>Deleting your account</a> · <span class="muted">Keyboard: Space play/pause, J/L skip, [ ] speed</span></p></section>`;
+  if (email) {
+    const initials = email.slice(0, 1).toUpperCase();
+    main.innerHTML = `${pageHead('Account')}
+      <section class="panel profile">
+        <div class="profile-top"><span class="avatar lg">${escape(initials)}</span><div><strong>${escape(email)}</strong><small class="muted">${needsSignIn ? 'Signed out on this device. Sign in again to resume syncing.' : personal.pending.length ? `${personal.pending.length} changes waiting to sync` : lastSync ? `Synced ${relativeTime(lastSync)}` : 'Syncing…'}</small></div></div>
+        <div class="stat-row"><div class="stat"><strong>${st.finished.toLocaleString()}</strong><small>finished</small></div><div class="stat"><strong>${hoursLabel(st.seconds)}</strong><small>listened</small></div><div class="stat"><strong>${st.saved}</strong><small>saved</small></div><div class="stat"><strong>${st.notes}</strong><small>notes</small></div></div>
+        <div class="btn-row">${needsSignIn ? '<button type="button" class="btn primary" data-action="reauth">Sign in again</button>' : `<button type="button" class="btn ghost" data-action="sync-now">${icon('sync')} Sync now</button>`}<button type="button" class="btn ghost" data-action="export">${icon('download')} Export my data</button><button type="button" class="btn ghost" data-action="change-password">Change password</button><button type="button" class="btn ghost" data-action="logout">Sign out</button></div>
+      </section>
+      ${settingsHtml}
+      <section class="panel danger-zone"><h2>Delete account</h2><p class="muted">Permanently deletes your account, progress, saved sermons and notes from our server.</p><button type="button" class="btn danger" data-action="delete-account">Delete my account</button></section>
+      ${about}`;
+  } else {
+    main.innerHTML = `${pageHead('Account')}
+      <section class="panel auth">
+        <div class="auth-intro"><h2>Keep your place everywhere</h2><ul class="ticks"><li>${icon('check')} Resume any sermon on your phone, tablet or computer</li><li>${icon('check')} Sync finished and saved sermons, your queue and notes</li><li>${icon('check')} Track your streak and progress through the collection</li></ul></div>
+        <form id="auth-form" class="auth-form" novalidate>
+          <div class="segmented compact" role="tablist"><button type="button" data-mode="login" aria-selected="true">Sign in</button><button type="button" data-mode="signup" aria-selected="false">Create account</button></div>
+          <label class="field"><span>Email</span><input name="email" type="email" autocomplete="email" required inputmode="email" autocapitalize="none" spellcheck="false"></label>
+          <label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" minlength="8" maxlength="128" required></label>
+          <label class="field" data-signup hidden><span>Confirm password</span><input name="confirm" type="password" autocomplete="new-password" minlength="8" maxlength="128"></label>
+          ${st.finished || st.saved || st.progress || st.notes ? '<label class="check"><input type="checkbox" name="merge" checked> Keep the progress saved on this device</label>' : ''}
+          <p class="form-error" id="auth-error" role="alert"></p>
+          <button class="btn primary block" type="submit" id="auth-submit">Sign in</button>
+          <p class="muted small" data-signup hidden>Use at least 8 characters. We only use your email to sign you in.</p>
+        </form>
+      </section>
+      ${settingsHtml}${about}`;
+    wireAuthForm();
   }
 }
 
-function showAccountDeletion() {
-  accountBody.innerHTML = `<h2 id="account-title">Delete account</h2><p>This removes the notes, favorites, and progress for ${escape(email)} from the server and this device.</p><form id="delete-account" class="stack"><label class="field"><span>Confirm password</span><input type="password" name="password" required autocomplete="current-password"></label><div class="actions"><button type="submit" class="primary">Permanently delete account</button><button type="button" data-action="account">Cancel</button></div><p id="account-error" role="status"></p></form>`;
-  const form = document.querySelector('#delete-account');
-  form.addEventListener('submit', async event => {
+function wireAuthForm() {
+  const form = $('#auth-form');
+  if (!form) return;
+  let mode = 'login';
+  $$('[data-mode]', form).forEach(b => {
+    b.onclick = () => {
+      mode = b.dataset.mode;
+      $$('[data-mode]', form).forEach(x => x.setAttribute('aria-selected', x === b));
+      $$('[data-signup]', form).forEach(x => { x.hidden = mode !== 'signup'; });
+      form.password.autocomplete = mode === 'signup' ? 'new-password' : 'current-password';
+      $('#auth-submit').textContent = mode === 'signup' ? 'Create account' : 'Sign in';
+      $('#auth-error').textContent = '';
+    };
+  });
+  form.onsubmit = async event => {
     event.preventDefault();
-    const owner = email;
-    const password = new FormData(form).get('password');
-    const submit = form.querySelector('button[type=submit]');
-    submit.disabled = true;
-    deletingAccount = true;
+    const error = $('#auth-error');
+    const address = form.email.value.trim();
+    const password = form.password.value;
+    if (!/^\S+@\S+\.\S+$/.test(address)) { error.textContent = 'Enter your email address.'; return; }
+    if (password.length < 8) { error.textContent = 'Passwords are at least 8 characters.'; return; }
+    if (mode === 'signup' && password !== form.confirm.value) { error.textContent = 'The passwords don’t match.'; return; }
+    const button = $('#auth-submit');
+    button.disabled = true;
+    error.textContent = '';
     try {
-      await request('/api/delete-account', { password });
-      reading = null;
-      closeAudio();
-      email = null;
-      isAdmin = false;
-      needsSignIn = false;
-      localStorage.removeItem('spurgeon-profile');
-      const draftPrefix = `spurgeon-draft/${owner}/`;
-      for (const key of Object.keys(localStorage)) if (key.startsWith(draftPrefix)) localStorage.removeItem(key);
-      await forgetProfile(owner);
-      personal = await profile('guest');
-      updateAccountStatus();
-      dialog.close();
-      await render();
-      notify('Account deleted');
-    } catch (error) { form.querySelector('#account-error').textContent = error.message; }
-    finally { deletingAccount = false; submit.disabled = false; }
+      const result = await S.request(`/api/${mode}`, { email: address, password });
+      await signedIn(result, form.merge ? form.merge.checked : true);
+      toast(mode === 'signup' ? 'Account created. Your library now syncs.' : 'Signed in');
+    } catch (err) {
+      error.textContent = err.message || 'Something went wrong. Try again.';
+    } finally { button.disabled = false; }
+  };
+}
+
+async function signedIn(result, merge) {
+  player.report(true);
+  if (result.token) S.token.set(result.token);
+  email = result.email;
+  needsSignIn = false;
+  localStorage.setItem('spurgeon-profile', email);
+  localStorage.removeItem('spurgeon-settings-version');
+  if (merge) await S.mergeGuest(email);
+  personal = await S.profile(email);
+  await synchronize();
+  adoptSyncedSettings();
+  updateChrome();
+  if (location.hash === '#account') location.hash = '#home'; else render();
+}
+
+async function signOut() {
+  player.report(true);
+  flushTally();
+  await synchronize();
+  await S.request('/api/logout', {}).catch(() => {});
+  S.token.set(null);
+  email = null;
+  needsSignIn = false;
+  localStorage.removeItem('spurgeon-profile');
+  personal = await S.profile('guest');
+  player.stop();
+  updateChrome();
+  render();
+  toast('Signed out');
+}
+
+function passwordSheet(kind) {
+  const del = kind === 'delete';
+  openSheet(`<h2 id="sheet-title">${del ? 'Delete your account?' : 'Change password'}</h2>
+    ${del ? '<p class="muted">This permanently deletes your account, listening progress, saved sermons, queue and notes from our server. It can’t be undone. Data saved on this device stays until you remove the app or clear its data.</p>' : '<p class="muted">You’ll stay signed in here and be signed out on your other devices.</p>'}
+    <form id="pw-form" class="stack">
+      <label class="field"><span>${del ? 'Password' : 'Current password'}</span><input name="password" type="password" autocomplete="current-password" required minlength="8" autofocus></label>
+      ${del ? '' : '<label class="field"><span>New password</span><input name="next" type="password" autocomplete="new-password" required minlength="8"></label>'}
+      <p class="form-error" role="alert"></p>
+      <div class="sheet-actions"><button type="button" class="btn ghost" data-action="close-sheet">Cancel</button><button type="submit" class="btn ${del ? 'danger' : 'primary'}">${del ? 'Delete account' : 'Change password'}</button></div>
+    </form>`, root => {
+    const form = root.querySelector('#pw-form');
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const error = form.querySelector('.form-error');
+      try {
+        if (del) {
+          await S.request('/api/delete-account', { password: form.password.value });
+          const old = email;
+          S.token.set(null);
+          email = null;
+          localStorage.removeItem('spurgeon-profile');
+          await S.forgetProfile(old);
+          personal = await S.profile('guest');
+          player.stop();
+          closeSheet();
+          updateChrome();
+          render();
+          toast('Your account has been deleted');
+        } else {
+          if (form.next.value.length < 8) { error.textContent = 'Choose a new password of at least 8 characters.'; return; }
+          const result = await S.request('/api/change-password', { password: form.password.value, newPassword: form.next.value });
+          if (result.token) S.token.set(result.token);
+          closeSheet();
+          toast('Password changed');
+        }
+      } catch (err) { error.textContent = err.message; }
+    };
   });
 }
 
-function closeAudio() {
-  if (!playing) return;
-  checkpointAudio(true);
-  const blob = playing.blob;
-  playing = null;
-  audio.pause();
-  audio.removeAttribute('src');
-  audio.load();
-  if (blob) URL.revokeObjectURL(blob);
-  player.hidden = true;
-  setSleepTimer(0);
-  markAudioPassage();
-  document.body.classList.remove('playing');
-  if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
+function reauthSheet() {
+  openSheet(`<h2 id="sheet-title">Sign in again</h2><p class="muted">Your session ended. Sign in to send the changes saved on this device.</p>
+    <form id="reauth" class="stack"><label class="field"><span>Email</span><input name="email" type="email" value="${escape(email)}" autocomplete="email" required></label><label class="field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required minlength="8" autofocus></label><p class="form-error" role="alert"></p><button class="btn primary block" type="submit">Sign in</button></form>`, root => {
+    const form = root.querySelector('#reauth');
+    form.onsubmit = async event => {
+      event.preventDefault();
+      try {
+        const result = await S.request('/api/login', { email: form.email.value.trim(), password: form.password.value });
+        if (result.email !== email) { await signedIn(result, false); } else { if (result.token) S.token.set(result.token); needsSignIn = false; await synchronize(); render(); }
+        closeSheet();
+        toast('Signed in');
+      } catch (err) { form.querySelector('.form-error').textContent = err.message; }
+    };
+  });
+}
+
+function legalShell(title, body) {
+  main.innerHTML = `<article class="legal">${pageHead(title)}${body}<p><a class="btn ghost" href="${location.pathname === '/' ? '#home' : '/'}">Back to the library</a></p></article>`;
+}
+function privacyView() {
+  document.title = 'Privacy policy · Spurgeon’s Sermons';
+  legalShell('Privacy policy', `<p class="muted">Last updated 21 December 2026</p>
+    <p>Spurgeon’s Sermons is a free library of Charles Haddon Spurgeon’s sermons, available on the web and as a mobile app. This policy explains what information the service handles.</p>
+    <h2>Without an account</h2><p>You can listen and read without an account. Your progress, saved sermons, notes, queue and settings are stored only on your device.</p>
+    <h2>With an account</h2><p>If you create an account we store your email address, a salted and hashed password (never the password itself), sign-in sessions, and the library activity you choose to sync: listening positions, finished and saved sermons, your queue, private notes, playback settings and daily listening totals. This is used only to sync your library between your devices.</p>
+    <h2>What we don’t do</h2><p>We do not show ads, sell data, use third-party analytics or tracking, or share your information with anyone. Searches are processed on our server and are not stored with your account.</p>
+    <h2>Server logs</h2><p>Like any web service, our host may briefly keep technical logs such as IP addresses to keep the service secure and working.</p>
+    <h2>Deleting your data</h2><p>You can export your data or delete your account at any time from the Account page. Deleting your account immediately removes your email, password, sessions and all synced activity from our server. See <a href="/delete-account">deleting your account</a>.</p>
+    <h2>Children</h2><p>The service is suitable for all ages and does not knowingly collect information from children beyond what is described above.</p>
+    <h2>Changes</h2><p>If this policy changes we will update this page and the date above.</p>`);
+}
+function deleteAccountView() {
+  document.title = 'Delete your account · Spurgeon’s Sermons';
+  legalShell('Deleting your account', `<p>You can delete your Spurgeon’s Sermons account and all associated data at any time.</p>
+    <h2>In the app or on the website</h2><ol><li>Open <strong>Account</strong> (the profile icon).</li><li>Sign in if you aren’t already.</li><li>Choose <strong>Delete my account</strong> and confirm with your password.</li></ol>
+    <h2>What is deleted</h2><p>Your email address, password hash, all sign-in sessions, listening positions, finished and saved sermons, your queue, private notes, settings and listening history are permanently deleted from our server straight away. Nothing is retained.</p>
+    <p>Information saved only on your device (for guests, or downloaded audio) is removed when you uninstall the app or clear its storage.</p>
+    <p>If you can no longer sign in, contact us through the developer email address listed on the app’s Google Play page and we will delete the account for you.</p>
+    ${email ? '<p><button type="button" class="btn danger" data-action="delete-account">Delete my account now</button></p>' : '<p><a class="btn primary" href="#account">Sign in to delete your account</a></p>'}`);
+}
+
+function notFound() {
+  main.innerHTML = `<div class="empty big"><h1>Not found</h1><p>That page isn’t in the library.</p><a class="btn primary" href="#home">Go home</a></div>`;
+}
+
+// ───────────────────────── Actions ─────────────────────────
+function menuSheet(id) {
+  const item = byId.get(id);
+  const saved = isSaved(id);
+  const done = isDone(id);
+  const queued = queue().includes(id);
+  const audio = hasAudio(id);
+  openSheet(`<div class="sheet-item-head">${cover(item, 'sm')}<div><h2 id="sheet-title">${escape(titleOf(item))}</h2><p class="muted small">${metaLine(item)}</p></div></div>
+    <div class="menu">
+      ${audio ? `<button type="button" class="menu-item" data-do="play">${icon('play')}<span>${inProgress(id) ? `Resume · ${minutes(durationOf(id) - listenedSeconds(id))} left` : 'Play'}</span></button>
+      <button type="button" class="menu-item" data-do="next">${icon('queue-next')}<span>Play next</span></button>
+      <button type="button" class="menu-item" data-do="${queued ? 'unqueue' : 'queue'}">${icon(queued ? 'close' : 'queue-add')}<span>${queued ? 'Remove from Up next' : 'Add to Up next'}</span></button>` : ''}
+      <button type="button" class="menu-item" data-do="save">${icon(saved ? 'bookmark-fill' : 'bookmark')}<span>${saved ? 'Remove from saved' : 'Save'}</span></button>
+      <button type="button" class="menu-item" data-do="done">${icon(done ? 'close' : 'check-circle')}<span>${done ? 'Mark as unfinished' : 'Mark as finished'}</span></button>
+      ${inProgress(id) ? `<button type="button" class="menu-item" data-do="reset">${icon('history')}<span>Clear listening position</span></button>` : ''}
+      ${audio ? `<button type="button" class="menu-item" data-do="${downloaded.has(id) ? 'undownload' : 'download'}">${icon(downloaded.has(id) ? 'trash' : 'download')}<span>${downloaded.has(id) ? 'Remove download' : 'Download for offline'}</span></button>` : ''}
+      <a class="menu-item" href="${sermonLink(id)}" data-do="open">${icon('text')}<span>Open transcript</span></a>
+      <button type="button" class="menu-item" data-do="share">${icon('share')}<span>Share</span></button>
+    </div>`, root => {
+    root.querySelectorAll('[data-do]').forEach(b => {
+      b.onclick = async event => {
+        const action = b.dataset.do;
+        if (action !== 'open') event.preventDefault();
+        closeSheet();
+        if (action === 'play') play(id);
+        else if (action === 'next') addToQueue(id, { next: true });
+        else if (action === 'queue') addToQueue(id);
+        else if (action === 'unqueue') setQueue(queue().filter(x => x !== id));
+        else if (action === 'save') toggleSave(id);
+        else if (action === 'done') toggleDone(id);
+        else if (action === 'reset') { await put(id, 'listen', null); toast('Listening position cleared'); }
+        else if (action === 'download') downloadSermon(id);
+        else if (action === 'undownload') removeDownloaded(id);
+        else if (action === 'share') share(id);
+        refreshRows([id]);
+      };
+    });
+  });
+}
+
+async function toggleSave(id) {
+  const next = !isSaved(id);
+  await put(id, 'favorite', next);
+  refreshRows([id]);
+  toast(next ? 'Saved to your library' : 'Removed from saved');
+}
+async function toggleDone(id) {
+  const next = !isDone(id);
+  await put(id, 'listenDone', next);
+  if (!next && val(id, 'readDone')) await put(id, 'readDone', false);
+  refreshRows([id]);
+  toast(next ? 'Marked as finished' : 'Marked as unfinished', { label: 'Undo', run: () => toggleDone(id) });
+}
+
+async function share(id) {
+  const item = byId.get(id);
+  const link = `${publicOrigin}/sermon/${id}`;
+  const data = { title: titleOf(item), text: `“${titleOf(item)}” by C. H. Spurgeon${item.scripture ? ` (${item.scripture})` : ''}`, url: link };
+  try {
+    if (plugins.Share?.share) await plugins.Share.share({ ...data, dialogTitle: 'Share sermon' });
+    else if (navigator.share) await navigator.share(data);
+    else { await navigator.clipboard.writeText(link); toast('Link copied'); }
+  } catch { /* Sharing was cancelled. */ }
+}
+
+async function downloadSermon(id) {
+  if (downloading.has(id)) return;
+  let info = audioIdx[id];
+  if (!info) { const m = await getManifest(id); if (!m) { toast('Audio isn’t available'); return; } info = [m.seconds, m.edition]; }
+  downloading.set(id, 0);
+  renderHeroActions(id);
+  try {
+    const [manifest, text] = await Promise.all([getManifest(id), sermonText(id)]);
+    const response = await fetch(S.url(`/audio/${id}.mp3?v=${encodeURIComponent(info[1])}`));
+    if (!response.ok || !response.body) throw new Error('Download failed');
+    const total = Number(response.headers.get('content-length')) || manifest?.bytes || 0;
+    const reader = response.body.getReader();
+    const chunks = [];
+    let received = 0;
+    let lastPaint = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      received += value.length;
+      if (total && Date.now() - lastPaint > 250) { lastPaint = Date.now(); downloading.set(id, received / total); if ($('[data-hero]')?.dataset.hero === id) renderHeroActions(id); }
+    }
+    const blob = new Blob(chunks, { type: 'audio/mpeg' });
+    if (total && blob.size < total * 0.98) throw new Error('The download was incomplete');
+    await S.saveDownload(id, { audio: blob, recording: { edition: info[1], seconds: info[0], paragraphs: manifest?.paragraphs || [] }, text });
+    downloaded.add(id);
+    navigator.storage?.persist?.().catch(() => {});
+    toast(`Downloaded “${titleOf(byId.get(id))}”`);
+  } catch (error) {
+    toast(error.message || 'Download failed');
+  } finally {
+    downloading.delete(id);
+    refreshRows([id]);
+  }
+}
+
+async function removeDownloaded(id) {
+  await S.removeDownload(id);
+  downloaded.delete(id);
+  refreshRows([id]);
+  toast('Download removed');
+}
+
+function playCollection(queueAll = false) {
+  const ids = safeJson(main.dataset.collection);
+  if (!Array.isArray(ids)) return;
+  const playable = ids.filter(id => hasAudio(id));
+  const resume = playable.filter(inProgress);
+  const unfinished = playable.filter(id => !isDone(id));
+  if (queueAll) {
+    const add = unfinished.filter(id => id !== player.state.id);
+    setQueue([...queue(), ...add]);
+    toast(`Added ${add.length} sermons to Up next`);
+    return;
+  }
+  const first = resume[0] || unfinished[0] || playable[0];
+  if (first) play(first);
 }
 
 document.addEventListener('click', async event => {
-  const button = event.target.closest('[data-action]');
-  if (!button) return;
-  const { action, id, key } = button.dataset;
-  if (action === 'save-note') return;
+  const closeNp = event.target.closest('[data-close-np]');
+  if (closeNp) { history.replaceState(null, '', location.href); closeNowPlaying(true); }
+  const target = event.target.closest('[data-action], [data-theme-set], [data-browse-tab]');
+  if (!target) return;
+  if (target.dataset.browseTab) { browseTab = target.dataset.browseTab; return; }
+  if (target.dataset.themeSet) {
+    saveSettings({ theme: target.dataset.themeSet });
+    $$('[data-theme-set]').forEach(b => b.setAttribute('aria-selected', b === target));
+    return;
+  }
+  const { action, id } = target.dataset;
+  if (target.tagName === 'A' && !['menu'].includes(action)) return;
   event.preventDefault();
   try {
-    if (action === 'favorite' || action === 'readDone' || action === 'listenDone') {
-      const next = !value(id, action);
-      await store(id, action, next);
-      button.setAttribute('aria-pressed', next);
-      button.textContent = action === 'favorite' ? (next ? '★' : '☆') : action === 'readDone' ? (next ? '✓ Read' : 'Mark read') : (next ? '✓ Listened' : 'Mark listened');
-      if (location.hash === '#saved') await render();
-    } else if (action === 'next' || action === 'prev') {
-      selected.page += action === 'next' ? 1 : -1;
-      drawResults(location.hash === '#timeline');
-      document.querySelector('#results').scrollIntoView({ block: 'start' });
-      document.querySelector('#results .title')?.focus({ preventScroll: true });
-    } else if (action === 'theme') {
-      const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-      document.documentElement.dataset.theme = theme;
-      localStorage.setItem('spurgeon-theme', theme);
-    } else if (action === 'download') {
-      await saveText(id);
-      button.textContent = 'Saved offline';
-      navigator.storage?.persist?.().catch(() => {});
-      notify('Sermon text saved for offline reading');
-    } else if (action === 'export-text' && reading?.sermon) await exportText(reading.sermon);
-    else if (action === 'export-epub') {
-      const volume = selected.volume;
-      const response = await fetch(button.href);
-      if (!response.ok) throw new Error('The EPUB is available after all indexed texts for this volume are imported');
-      await saveFile(await response.blob(), `spurgeon-volume-${volume}.epub`);
+    switch (action) {
+      case 'play': return play(id);
+      case 'reload': return location.reload();
+      case 'play-at': return play(id, { at: Number(target.dataset.seconds) });
+      case 'toggle': return player.toggle();
+      case 'skip-back': return player.skip(-settings.skipBack);
+      case 'skip-fwd': return player.skip(settings.skipFwd);
+      case 'speed': return speedSheet();
+      case 'sleep': return sleepSheet();
+      case 'open-player': return openNowPlaying();
+      case 'close-player': return closeNowPlaying();
+      case 'np-more': return player.state.id && menuSheet(player.state.id);
+      case 'np-transcript': history.replaceState(null, '', location.href); closeNowPlaying(true); location.hash = sermonLink(player.state.id); return;
+      case 'close-sheet': return closeSheet();
+      case 'menu': return menuSheet(id);
+      case 'save': return toggleSave(id);
+      case 'done': return toggleDone(id);
+      case 'queue-add': addToQueue(id); return refreshRows([id]);
+      case 'queue-remove': setQueue(queue().filter(x => x !== id)); if (parseRoute().page === 'queue') render({ keepScroll: true }); else refreshRows([id]); return;
+      case 'queue-up':
+      case 'queue-down': {
+        const list = queue();
+        const i = list.indexOf(id);
+        const j = action === 'queue-up' ? i - 1 : i + 1;
+        if (i < 0 || j < 0 || j >= list.length) return;
+        [list[i], list[j]] = [list[j], list[i]];
+        setQueue(list);
+        return render({ keepScroll: true });
+      }
+      case 'queue-clear': {
+        const old = queue();
+        setQueue([]);
+        render({ keepScroll: true });
+        return toast('Up next cleared', { label: 'Undo', run: () => { setQueue(old); render({ keepScroll: true }); } });
+      }
+      case 'play-collection': return playCollection(false);
+      case 'queue-collection': return playCollection(true);
+      case 'download': return downloadSermon(id);
+      case 'download-remove': return removeDownloaded(id);
+      case 'clear-downloads': {
+        if (!await confirmSheet({ title: 'Remove all downloads?', body: 'Downloaded audio will be deleted from this device. Your progress is not affected.', confirm: 'Remove all', danger: true })) return;
+        for (const d of await S.listDownloads()) await S.removeDownload(d.id);
+        downloaded.clear();
+        return render();
+      }
+      case 'share': return share(id);
+      case 'tab-text': return reading?.showTab('text');
+      case 'text-size': {
+        saveSettings({ textSize: Math.min(30, Math.max(15, settings.textSize + Number(target.dataset.step))) });
+        $$('[data-text-size]').forEach(el => { el.textContent = settings.textSize; });
+        return;
+      }
+      case 'jump-current': {
+        if (player.state.id !== reading?.id) { toast('Play this sermon to follow the audio'); return; }
+        lastManualScroll = 0;
+        followAlong(true);
+        markedParagraph?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        return;
+      }
+      case 'play-from': {
+        const manifest = await getManifest(id);
+        const point = manifest?.paragraphs?.find(p => p.anchor === target.dataset.anchor);
+        $$('.para-play').forEach(b => b.remove());
+        if (point) play(id, { at: point.seconds });
+        return;
+      }
+      case 'note-edit': {
+        const note = personal.entries[target.dataset.key];
+        const form = $('#note-form');
+        form.dataset.editKey = target.dataset.key.split('/').slice(1).join('/');
+        form.dataset.base = note.version;
+        $('#note-text').value = note.value.text;
+        $('#note-text').focus();
+        $('#note-where').textContent = 'Editing note';
+        return;
+      }
+      case 'note-delete': {
+        const [sermon, ...kind] = target.dataset.key.split('/');
+        await put(sermon, kind.join('/'), null);
+        drawNotes(sermon);
+        return toast('Note deleted');
+      }
+      case 'sync-now': await synchronize(); toast(needsSignIn ? 'Sign in again to sync' : 'Synced'); return render({ keepScroll: true });
+      case 'reauth': return reauthSheet();
+      case 'export': {
+        await synchronize();
+        const saved = await S.profile(profileKey());
+        const blob = new Blob([JSON.stringify({ version: 2, exportedAt: new Date().toISOString(), entries: Object.values(saved.entries).filter(e => e.value !== null) }, null, 2)], { type: 'application/json' });
+        return saveBlob(blob, 'spurgeons-sermons-library.json');
+      }
+      case 'change-password': return passwordSheet('change');
+      case 'delete-account': return email ? passwordSheet('delete') : (location.hash = '#account');
+      case 'logout': return signOut();
+      default:
     }
-    else if (action === 'volume-download') await downloadVolume();
-    else if (action === 'remove-download') { await removeDownload(id); await render(); }
-    else if (action === 'play' || action === 'note-play') await startAudio(id, action === 'note-play' ? Number(button.dataset.seconds) : undefined);
-    else if (action === 'focus-notes' || action === 'player-note') {
-      if (action === 'player-note' && playing?.id !== reading?.id) {
-        if (!playing) return;
-        history.replaceState(null, '', sermonLink(playing.id));
-        await render();
-      }
-      const form = document.querySelector('#notes-form');
-      if (form && reading) {
-        if (!form.dataset.editKey && form.dataset.noteAnchor === undefined) captureNoteLocation(form, reading.id);
-        form.note.focus();
-      }
-    } else if (action === 'current-passage') {
-      markAudioPassage();
-      if (markedParagraph) markedParagraph.scrollIntoView({ block: 'center' });
-      else notify('Start this sermon to jump to the audio passage');
-    }
-    else if (action === 'close-player') closeAudio();
-    else if (action === 'playback-options') { checkSleepTimer(); playbackDialog.showModal(); }
-    else if (action === 'audio-skip') seekAudio(Number(button.dataset.offset));
-    else if (action === 'saved-filter') {
-      myLibraryFilter = button.dataset.filter;
-      await renderCollection('saved', renderId);
-      main.querySelector(`[data-filter="${myLibraryFilter}"]`)?.focus({ preventScroll: true });
-    }
-    else if (action === 'download-audio' || action === 'export-audio') {
-      button.disabled = true;
-      try {
-        const local = await download(id);
-        const recording = (reading?.id === id ? reading.recording : null) || await media(id, local);
-        if (!recording) throw new Error('No available narration');
-        const blob = local?.audio && local.recording?.edition === recording.edition ? local.audio : await fetchAudio(id, recording);
-        if (action === 'export-audio') {
-          await saveFile(blob, `${id}${recording.excerpt ? '-preview' : ''}.mp3`);
-          return;
-        }
-        await saveDownload(id, { audio: blob, recording });
-        button.textContent = 'Audio saved offline';
-        navigator.storage?.persist?.().catch(() => {});
-        notify('Narration saved for offline listening');
-      } finally { button.disabled = false; }
-    } else if (action === 'edit-note') {
-      const note = personal.entries[key];
-      const form = document.querySelector('#notes-form');
-      form.dataset.editKey = key.split('/').slice(1).join('/');
-      form.dataset.base = note.version;
-      form.note.value = note.value.text;
-      form.note.focus();
-    } else if (action === 'delete-note') {
-      const [sermon, ...kind] = key.split('/');
-      await store(sermon, kind.join('/'), null);
-      drawNotes(sermon);
-      notify('Note deleted');
-    } else if (action === 'filter-audio') {
-      selected.audioOnly = true;
-      selected.page = 0;
-      const box = document.querySelector('#audio-only');
-      if (box) box.checked = true;
-      drawResults(location.hash === '#timeline');
-      document.querySelector('#browse')?.scrollIntoView({ behavior: 'smooth' });
-    } else if (action === 'account') renderAccount();
-    else if (action === 'volunteer') await renderVolunteer();
-    else if (action === 'admin') {
-      if (dialog.open) dialog.close();
-      if (location.hash === '#admin') await renderAdminPage(renderId);
-      else location.hash = '#admin';
-    } else if (action === 'admin-refresh') await renderAdminPage(renderId);
-    else if (action === 'admin-payout-all') {
-      await request('/api/admin/payout', { accountId: Number(id), mode: 'mark-all-paid' });
-      notify('Marked all unpaid sermons as paid');
-      await renderAdminPage(renderId);
-    } else if (action === 'admin-revoke') {
-      await request('/api/admin/revoke', { id: Number(id) });
-      notify('Volunteer key revoked');
-      await renderAdminPage(renderId);
-    } else if (action === 'admin-verify-start' || action === 'admin-verify-recheck-failed' || action === 'admin-verify-one-fast' || action === 'admin-verify-one-whisper') {
-      captureVerifyForm();
-      const f = adminVerifyUi.form;
-      const slugList = action === 'admin-verify-one-fast' || action === 'admin-verify-one-whisper'
-        ? [id]
-        : f.slugs.split(',').map(s => s.trim()).filter(Boolean);
-      const mode = action === 'admin-verify-one-fast'
-        ? 'fast'
-        : action === 'admin-verify-one-whisper'
-          ? 'whisper'
-          : f.mode;
-      await request('/api/admin/verify/start', {
-        mode,
-        slugs: slugList.length ? slugList : undefined,
-        onlyFailedFromReport: action === 'admin-verify-recheck-failed',
-        minGap: Number(f.minGap) || 2.0,
-        thresholdDb: Number(f.thresholdDb) || -38,
-        minWpm: Number(f.minWpm) || 95,
-        maxWpm: Number(f.maxWpm) || 225,
-        model: f.model,
-        device: f.device,
-        beamSize: Number(f.beamSize) || 3,
-        shard: f.shard || undefined,
-        skipHashes: f.skipHashes,
-        resume: f.resume,
-      });
-      notify(`Started ${mode} verification${slugList.length === 1 ? ` for ${slugList[0]}` : ''}`);
-      await refreshAdminVerifyPanel();
-    } else if (action === 'admin-verify-cancel') {
-      await request('/api/admin/verify/cancel', {});
-      notify('Cancelling verification…');
-      await refreshAdminVerifyPanel();
-    } else if (action === 'admin-verify-clear') {
-      if (!window.confirm('Clear the saved verification report? Backups will NOT be deleted.')) return;
-      await request('/api/admin/verify/clear', {});
-      adminVerifyUi.expanded.clear();
-      notify('Cleared verification report');
-      await refreshAdminVerifyPanel();
-    } else if (action === 'admin-verify-filter') {
-      adminVerifyUi.filter = button.dataset.filter || 'all';
-      await refreshAdminVerifyPanel();
-    } else if (action === 'admin-verify-toggle') {
-      if (adminVerifyUi.expanded.has(id)) adminVerifyUi.expanded.delete(id);
-      else adminVerifyUi.expanded.add(id);
-      const wrap = document.querySelector('#verify-results-wrap');
-      if (wrap) {
-        wrap.outerHTML = renderVerifyResults(adminVerifyUi.lastReport, adminVerifyUi.lastBackups, Boolean(adminVerifyUi.patchRunning));
-        wireAdminVerifyInputs();
-      }
-    } else if (action === 'admin-compare-play' || action === 'admin-compare-play-backup') {
-      const slugBackups = (adminVerifyUi.lastBackups?.backups || []).filter(b => b.slug === id);
-      const chosenBackup = action === 'admin-compare-play-backup' ? button.dataset.backupId : (slugBackups[0]?.id || '');
-      adminVerifyUi.compare = {
-        slug: id,
-        backupId: chosenBackup,
-        source: action === 'admin-compare-play-backup' ? 'backup' : 'current',
-        startSec: Number(button.dataset.start || 0),
-      };
-      const host = document.querySelector('#verify-compare-player');
-      if (host) {
-        host.outerHTML = renderComparePlayer();
-      } else {
-        const resWrap = document.querySelector('#verify-results-wrap');
-        if (resWrap) resWrap.insertAdjacentHTML('beforebegin', renderComparePlayer());
-      }
-      wireCompareAudio();
-      document.querySelector('#verify-compare-player')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    } else if (action === 'admin-compare-switch') {
-      if (!adminVerifyUi.compare) return;
-      const curTime = document.querySelector('#verify-compare-audio')?.currentTime || 0;
-      adminVerifyUi.compare.source = button.dataset.source || 'current';
-      if (button.dataset.backupId) adminVerifyUi.compare.backupId = button.dataset.backupId;
-      adminVerifyUi.compare.startSec = curTime;
-      const host = document.querySelector('#verify-compare-player');
-      if (host) {
-        host.outerHTML = renderComparePlayer();
-        wireCompareAudio();
-      }
-    } else if (action === 'admin-compare-close') {
-      adminVerifyUi.compare = null;
-      document.querySelector('#verify-compare-player')?.remove();
-    } else if (action === 'admin-gap-fix-one' || action === 'admin-gap-fix-batch') {
-      captureVerifyForm();
-      const slugs = action === 'admin-gap-fix-batch' ? (button.dataset.slugs || '').split(',').filter(Boolean) : [id];
-      const minGap = Number(adminVerifyUi.form.minGap) || 2.0;
-      const backup = adminVerifyUi.form.autoBackup !== false;
-      if (!slugs.length) return;
-      await request('/api/admin/gap-repair', { action: 'start', mode: 'apply', minGap, slugs, force: true, backup });
-      notify(`Fixing gaps on ${slugs.length} sermon(s)${backup ? ' (auto-backup enabled)' : ''}`);
-      scheduleGapRepairPoll(true);
-      await refreshAdminVerifyPanel();
-    } else if (action === 'admin-backup-create' || action === 'admin-backup-create-one') {
-      const slug = action === 'admin-backup-create-one' ? id : (document.querySelector('#backup-slug-input')?.value || '').trim();
-      const reason = action === 'admin-backup-create-one' ? 'manual' : ((document.querySelector('#backup-reason-input')?.value || '').trim() || 'manual');
-      if (!slug) { notify('Enter a sermon slug to back up'); return; }
-      await request('/api/admin/backups/create', { slug, reason });
-      notify(`Backed up ${slug} (${reason})`);
-      await refreshAdminVerifyPanel();
-    } else if (action === 'admin-backup-restore') {
-      const backupId = button.dataset.backupId;
-      if (!backupId || !window.confirm(`Restore ${id} from backup ${backupId}? Current audio will be saved as a pre-restore backup first.`)) return;
-      await request('/api/admin/backups/restore', { slug: id, backupId, safetyBackup: true });
-      notify(`Restored ${id} from ${backupId}. Click "Re-check" or "A/B Play" to verify.`);
-      await refreshAdminVerifyPanel();
-    } else if (action === 'admin-backup-delete') {
-      const backupId = button.dataset.backupId;
-      if (!backupId || !window.confirm(`Permanently delete backup ${backupId} for ${id}?`)) return;
-      await request('/api/admin/backups/delete', { slug: id, backupId });
-      notify(`Deleted backup ${backupId}`);
-      await refreshAdminVerifyPanel();
-    } else if (action === 'admin-backup-prune') {
-      if (!window.confirm('Delete older backups and keep only the latest 1 backup per sermon?')) return;
-      const res = await request('/api/admin/backups/prune', { keepPerSermon: 1 });
-      notify(`Pruned ${res.deleted} old backup(s), freed ${fmtBytes(res.bytesFreed)}`);
-      await refreshAdminVerifyPanel();
-    } else if (action === 'admin-gap-scan' || action === 'admin-gap-apply') {
-      captureVerifyForm();
-      const mode = action === 'admin-gap-apply' ? 'apply' : 'scan';
-      const minGap = Number(document.querySelector('#gap-min-input')?.value) || 2.0;
-      const slug = (document.querySelector('#gap-slug-input')?.value || '').trim();
-      const remaining = Number(document.querySelector('#admin-gap-repair')?.dataset.remaining || 0);
-      if (mode === 'apply' && !slug && remaining > 0) {
-        const ok = window.confirm(`Narration is not finished yet (${remaining.toLocaleString()} sermons remaining). Run full-library gap repair anyway?`);
-        if (!ok) return;
-      }
-      const res = await request('/api/admin/gap-repair', { action: 'start', mode, minGap, slug: slug || undefined, backup: adminVerifyUi.form.autoBackup !== false });
-      notify(mode === 'apply' ? 'Gap repair started (auto-backup enabled)' : 'Gap scan started');
-      const host = document.querySelector('#admin-gap-repair');
-      if (host) {
-        const statusData = await request('/api/admin/gap-repair');
-        host.outerHTML = renderGapRepairSection(statusData.narration, res.gapRepair || statusData.gapRepair);
-        scheduleGapRepairPoll(true);
-      }
-    } else if (action === 'admin-gap-cancel') {
-      await request('/api/admin/gap-repair', { action: 'cancel' });
-      notify('Cancelling gap repair job…');
-      scheduleGapRepairPoll(true);
-    } else if (action === 'admin-patch-sermon' || action === 'admin-patch-all') {
-      const items = action === 'admin-patch-all'
-        ? JSON.parse(button.dataset.items || '[]')
-        : [{ slug: id, anchors: (button.dataset.anchors || '').split(',').filter(Boolean) }];
-      if (!items.length) return;
-      const res = await request('/api/admin/patch-paragraphs', { items, backup: adminVerifyUi.form.autoBackup !== false });
-      notify(`Queued ${items.length} sermon(s) for server-side paragraph patching`);
-      const host = document.querySelector('#admin-gap-repair');
-      if (host) {
-        const statusData = await request('/api/admin/gap-repair');
-        host.outerHTML = renderGapRepairSection(statusData.narration, statusData.gapRepair, res.patchStatus || statusData.patchStatus);
-        scheduleGapRepairPoll(true);
-      }
-    } else if (action === 'admin-requeue-sermon') {
-      if (!window.confirm(`Move ${id} out of the library so active workers re-render it cleanly?`)) return;
-      const res = await request('/api/admin/requeue-sermon', { slug: id, backup: adminVerifyUi.form.autoBackup !== false });
-      notify(res.requeued?.length ? `Re-queued ${id} for re-render` : `${id} was already removed`);
-      button.disabled = true;
-      button.textContent = 'Re-queued';
-    } else if (action === 'admin-requeue-all') {
-      const slugs = (button.dataset.slugs || '').split(',').filter(Boolean);
-      if (!slugs.length) return;
-      if (!window.confirm(`Move ${slugs.length} flagged sermon(s) out of the library so active workers re-render them cleanly?`)) return;
-      const res = await request('/api/admin/requeue-sermon', { slugs, backup: adminVerifyUi.form.autoBackup !== false });
-      notify(`Re-queued ${(res.requeued || []).length} sermon(s) for re-render`);
-      await renderAdminPage(renderId);
-    }
-    else if (action === 'copy-text') {
-      await navigator.clipboard.writeText(button.dataset.copy || '');
-      notify('Copied to clipboard');
-    } else if (action === 'download-colab') {
-      const nb = buildLinkedColabNotebook(button.dataset.token || '', button.dataset.label || 'Colab GPU', email);
-      const handle = (email || 'worker').split('@')[0].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'worker';
-      await saveFile(new Blob([nb], { type: 'application/x-ipynb+json' }), `spurgeon-colab-${handle}.ipynb`);
-      notify('Downloaded account-linked Colab notebook');
-    } else if (action === 'quick-colab') {
-      const inputLabel = document.querySelector('#volunteer-form input[name="label"]')?.value.trim();
-      const label = inputLabel || 'Colab GPU';
-      const created = await request('/api/volunteer/token', { label });
-      const nb = buildLinkedColabNotebook(created.token, created.label, email);
-      const handle = (email || 'worker').split('@')[0].toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'worker';
-      await saveFile(new Blob([nb], { type: 'application/x-ipynb+json' }), `spurgeon-colab-${handle}.ipynb`);
-      notify('Created account key and downloaded linked Colab notebook');
-      await renderVolunteer(created);
-    } else if (action === 'revoke-volunteer') {
-      await request('/api/volunteer/revoke', { id: Number(id) });
-      notify('Volunteer key revoked');
-      await renderVolunteer();
-    }
-    else if (action === 'sync') { await synchronize(); renderAccount(); }
-    else if (action === 'export-activity') await exportActivity();
-    else if (action === 'delete-account') showAccountDeletion();
-    else if (action === 'logout') {
-      saveReading();
-      reading = null;
-      closeAudio();
-      await synchronize();
-      await request('/api/logout', {});
-      email = null;
-      isAdmin = false;
-      needsSignIn = false;
-      localStorage.removeItem('spurgeon-profile');
-      personal = await profile('guest');
-      updateAccountStatus();
-      dialog.close();
-      await render();
-    }
-  } catch (error) { notify(error.message || 'That action is unavailable'); }
+  } catch (error) {
+    toast(error.message || 'Something went wrong');
+  }
 });
 
-window.addEventListener('scroll', () => { if (reading) reading.changed = true; }, { passive: true });
-window.addEventListener('hashchange', () => render().catch(error => notify(error.message)));
-window.addEventListener('online', synchronize);
-window.addEventListener('pagehide', () => { saveReading(); checkpointAudio(true); });
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { saveReading(); checkpointAudio(true); }
-  else { checkSleepTimer(); synchronize(); refreshNarration(); }
+// Tap a paragraph to play from it.
+main.addEventListener('click', event => {
+  const para = event.target.closest('#prose [data-anchor]');
+  if (!para || !reading || !hasAudio(reading.id) || event.target.closest('button, a') || getSelection()?.toString()) return;
+  const existing = para.querySelector('.para-play');
+  $$('.para-play').forEach(b => b.remove());
+  if (existing) return;
+  para.insertAdjacentHTML('afterbegin', `<button type="button" class="para-play" data-action="play-from" data-id="${reading.id}" data-anchor="${para.dataset.anchor}">${icon('play', 'i tiny')} Play from here</button>`);
 });
-setInterval(saveReading, 1100);
-setInterval(synchronize, 30000);
-if (localNarration) setInterval(refreshNarration, 15000);
-audio.addEventListener('timeupdate', () => { checkpointAudio(); markAudioPassage(); if (sleepDeadline && Date.now() >= sleepDeadline) checkSleepTimer(); });
-audio.addEventListener('pause', () => checkpointAudio(true));
-audio.addEventListener('seeked', () => checkpointAudio(true));
-audio.addEventListener('ended', () => {
-  checkpointAudio(true);
-  if (playing && !playing.recording.excerpt) store(playing.id, 'listenDone', true).catch(() => {});
-});
-speed.addEventListener('change', () => { audio.playbackRate = Number(speed.value); localStorage.setItem('spurgeon-speed', speed.value); });
-sleepTimer.addEventListener('change', () => setSleepTimer(Number(sleepTimer.value)));
 
-async function initialize() {
-  document.documentElement.dataset.theme = localStorage.getItem('spurgeon-theme') || 'light';
-  applyFont();
-  const savedSpeed = localStorage.getItem('spurgeon-speed');
-  if ([...speed.options].some(option => option.value === savedSpeed)) speed.value = savedSpeed;
-  if (!apiOrigin && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
-  personal = await profile(profileKey());
-  updateAccountStatus();
-  const data = await content('/library/catalog.json').catch(() => download(catalogKey).then(result => result?.text));
-  if (!data?.items) throw new Error('The sermon catalog is unavailable. Connect to the library server and try again.');
-  items = data.items;
-  byId = new Map(items.map(item => [item.id, item]));
-  saveDownload(catalogKey, { text: data }).catch(() => {});
-  await refreshAudioIndex(false);
-  await render();
-  if (!localMobile) {
-    fetch(url('/exports/spurgeons-sermons-epub-library.zip'), { method: 'HEAD', signal: AbortSignal.timeout(5000) }).then(response => {
-      hasLibraryExport = response.ok && response.headers.get('content-type') === 'application/zip';
-      const link = document.querySelector('#epub-library');
-      if (link) link.hidden = Boolean(selected.volume) || !hasLibraryExport;
-    }).catch(() => {});
+document.addEventListener('change', event => {
+  const el = event.target;
+  if (el.dataset.setting) {
+    saveSettings({ [el.dataset.setting]: el.checked });
+    $$(`[data-setting="${el.dataset.setting}"]`).forEach(other => { other.checked = el.checked; });
+    if (el.dataset.setting === 'followAlong' && el.checked) { lastManualScroll = 0; followAlong(true); }
+  } else if (el.dataset.settingSelect) saveSettings({ [el.dataset.settingSelect]: Number(el.value) });
+});
+
+async function saveBlob(blob, filename) {
+  if (native && plugins.Filesystem && plugins.Share) {
+    const data = await new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result).split(',')[1]); r.onerror = () => reject(r.error); r.readAsDataURL(blob); });
+    const file = await plugins.Filesystem.writeFile({ path: filename, data, directory: 'CACHE' });
+    await plugins.Share.share({ title: filename, files: [file.uri] });
+    return;
   }
-  const session = await request('/api/session').catch(() => null);
-  const wasAdmin = isAdmin;
-  isAdmin = Boolean(session?.isAdmin);
-  if ((session?.email && session.email !== email) || isAdmin !== wasAdmin) {
-    email = session?.email || email;
-    needsSignIn = false;
-    if (email) localStorage.setItem('spurgeon-profile', email);
-    personal = await profile(profileKey());
-    updateAccountStatus();
-    await render();
-  }
-  await synchronize();
+  const href = URL.createObjectURL(blob);
+  const link = Object.assign(document.createElement('a'), { href, download: filename });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
 }
 
-initialize().catch(error => { main.innerHTML = `<p class="message">${escape(error.message)}</p>`; });
+// Scrubber
+const range = $('#np-range');
+range.addEventListener('input', () => {
+  const length = player.length || durationOf(player.state.id);
+  const t = (Number(range.value) / 1000) * length;
+  range.style.setProperty('--fill', `${Number(range.value) / 10}%`);
+  $('#np-elapsed').textContent = clock(t);
+  $('#np-left').textContent = `-${clock(length - t)}`;
+});
+range.addEventListener('change', () => player.seek((Number(range.value) / 1000) * (player.length || durationOf(player.state.id))));
+
+// Swipe down to close the full player.
+(() => {
+  const np = $('.np-inner');
+  let startY = null;
+  np.addEventListener('touchstart', e => { if (e.target.closest('input, .np-live')) return; startY = e.touches[0].clientY; }, { passive: true });
+  np.addEventListener('touchmove', e => { if (startY == null) return; const dy = Math.max(0, e.touches[0].clientY - startY); np.style.transform = `translateY(${dy}px)`; }, { passive: true });
+  np.addEventListener('touchend', e => {
+    if (startY == null) return;
+    const dy = e.changedTouches[0].clientY - startY;
+    np.style.transform = '';
+    startY = null;
+    if (dy > 120) closeNowPlaying();
+  });
+})();
+
+document.addEventListener('keydown', event => {
+  if (event.target.closest('input, textarea, select, [contenteditable]') || event.ctrlKey || event.metaKey || event.altKey) {
+    if (event.key === 'Escape') event.target.blur?.();
+    return;
+  }
+  const key = event.key;
+  if (key === 'Escape') { if (closeSheet() || closeNowPlaying()) event.preventDefault(); return; }
+  if (key === '/') { event.preventDefault(); location.hash = '#search'; return; }
+  if (!player.state.id) return;
+  const actions = {
+    ' ': () => player.toggle(), k: () => player.toggle(),
+    j: () => player.skip(-settings.skipBack), ArrowLeft: () => player.skip(-settings.skipBack),
+    l: () => player.skip(settings.skipFwd), ArrowRight: () => player.skip(settings.skipFwd),
+    '[': () => saveSettings({ rate: Math.max(0.5, player.state.rate - 0.1) }), ']': () => saveSettings({ rate: Math.min(3, player.state.rate + 0.1) }),
+    n: () => { const next = nextAfter(player.state.id); if (next) play(next); },
+  };
+  if (actions[key] && !(key === ' ' && event.target.closest('button, a'))) { event.preventDefault(); actions[key](); }
+});
+
+function updateChrome() {
+  const count = queue().length;
+  $$('[data-queue-count]').forEach(el => { el.hidden = !count; el.textContent = count; });
+  $$('[data-account-name]').forEach(el => { el.textContent = email ? email.split('@')[0] : 'Sign in'; });
+  $$('[data-sync-status]').forEach(el => { el.textContent = !email ? 'Sync across devices' : needsSignIn ? 'Sign in again to sync' : personal.pending.length ? 'Syncing…' : 'Synced'; });
+  $$('[data-avatar]').forEach(el => { el.innerHTML = email ? escape(email[0].toUpperCase()) : icon('user'); el.classList.toggle('signed-in', Boolean(email)); el.classList.toggle('warn', needsSignIn); });
+}
+
+// ───────────────────────── Lifecycle ─────────────────────────
+window.addEventListener('hashchange', () => {
+  scrollMemory.set(lastHash, window.scrollY);
+  lastHash = location.hash;
+  closeSheet();
+  if (!$('#np').hidden && !history.state?.np) closeNowPlaying(true);
+  render().catch(error => toast(error.message));
+});
+window.addEventListener('popstate', event => {
+  if (!event.state?.np && !$('#np').hidden) closeNowPlaying(true);
+});
+window.addEventListener('scroll', () => { if (reading) reading.changed = true; }, { passive: true });
+for (const type of ['wheel', 'touchmove', 'keydown']) window.addEventListener(type, () => { lastManualScroll = Date.now(); }, { passive: true });
+window.addEventListener('online', () => { synchronize(); });
+window.addEventListener('pagehide', () => { saveReading(); player.report(true); flushTally(); synchronize(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { saveReading(); player.report(true); flushTally(); synchronize(); }
+  else { synchronize(); if (player.state.id) updatePlayerUI(); }
+});
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (settings.theme === 'system') applyTheme(); });
+setInterval(saveReading, 1500);
+setInterval(() => { if (email && !document.hidden) synchronize(); }, 60000);
+setInterval(() => { if (player.state.sleepAt || player.playing) updatePlayerUI(); }, 1000);
+
+if (native && plugins.App) {
+  plugins.App.addListener('backButton', () => {
+    if (closeSheet() || closeNowPlaying()) return;
+    if (location.hash && location.hash !== '#home' && location.hash !== '#') history.back();
+    else plugins.App.minimizeApp?.();
+  });
+  plugins.App.addListener('pause', () => { player.report(true); flushTally(); synchronize(); });
+  plugins.App.addListener('resume', () => synchronize());
+}
+
+async function loadCatalog() {
+  const cached = await S.download('spurgeon-catalog').then(r => r?.text).catch(() => null);
+  const fresh = S.content('/library/catalog.json', 20000).then(data => { S.saveDownload('spurgeon-catalog', { text: data }).catch(() => {}); return data; });
+  if (cached?.items) { fresh.then(data => { if (data?.items?.length && data.items.length !== items.length) { setCatalog(data.items); render({ keepScroll: true }); } }).catch(() => {}); return cached; }
+  return fresh;
+}
+
+function setCatalog(list) {
+  items = list;
+  byId = new Map(items.map(item => [item.id, item]));
+  order = new Map(items.map((item, i) => [item.id, i]));
+}
+
+async function loadAudioIndex() {
+  const cached = safeJson(localStorage.getItem('spurgeon-audio-index'));
+  if (cached.audio) audioIdx = cached.audio;
+  const refresh = S.content('/api/audio-index', 20000).then(data => {
+    if (!data?.audio) return;
+    const changed = Object.keys(data.audio).length !== Object.keys(audioIdx).length;
+    audioIdx = data.audio;
+    try { localStorage.setItem('spurgeon-audio-index', JSON.stringify({ audio: data.audio })); } catch {}
+    if (changed) render({ keepScroll: true });
+  }).catch(() => {});
+  if (!cached.audio) await refresh;
+}
+
+async function initialize() {
+  applyTheme();
+  updateSkipLabels();
+  if (!native && 'serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+  personal = await S.profile(profileKey());
+  adoptSyncedSettings();
+  updateChrome();
+  const [catalog] = await Promise.all([loadCatalog(), loadAudioIndex()]);
+  if (!catalog?.items) throw new Error('The sermon library couldn’t be loaded. Check your connection and try again.');
+  setCatalog(catalog.items);
+  downloaded = new Set((await S.listDownloads().catch(() => [])).filter(d => d.audio).map(d => d.id));
+  document.body.classList.add('ready');
+  await render();
+  // Restore the last sermon into the mini player, paused, so the reader can resume with one tap.
+  const last = Object.values(personal.entries).filter(e => e.key.endsWith('/listen') && e.value && inProgress(e.key.split('/')[0])).sort((a, b) => b.changed - a.changed)[0];
+  if (last && !player.state.id) play(last.key.split('/')[0], { autoplay: false }).catch(() => {});
+  if (!native || !email) {
+    const session = await S.request('/api/session').catch(() => null);
+    if (session?.email && session.email !== email) await signedIn(session, true);
+    else if (session && !session.email && email && !S.token.get()) { needsSignIn = true; updateChrome(); }
+  }
+  synchronize();
+}
+
+initialize().catch(error => {
+  main.innerHTML = `<div class="empty big"><h1>Couldn’t open the library</h1><p>${escape(error.message)}</p><button type="button" class="btn primary" data-action="reload">Try again</button></div>`;
+});
