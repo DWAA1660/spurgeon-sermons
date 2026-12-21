@@ -86,6 +86,11 @@ def main():
     backend = os.environ.get("SPURGEON_BACKEND", "standard" if single_batch else "auto").strip() or "auto"
     batch_override = int(os.environ["SPURGEON_BATCH_SIZE"]) if os.environ.get("SPURGEON_BATCH_SIZE") else None
     custom_prefix = os.environ.get("SPURGEON_WORKER_PREFIX", "").strip()
+    # Repair-first slots per GPU: they fix paragraphs queued by the admin (garbled headings,
+    # truncations), and render new sermons in small batches whenever that queue is empty.
+    # Default: half of each GPU's slots, at least one. SPURGEON_PATCH_WORKERS=0 turns it off.
+    patch_override = os.environ.get("SPURGEON_PATCH_WORKERS", "").strip()
+    narrate_batch = max(1, int(os.environ.get("SPURGEON_NARRATE_BATCH", "2")))
 
     if not torch.cuda.is_available():
         raise RuntimeError("No CUDA GPU detected. Go to Runtime -> Change runtime type -> GPU.")
@@ -145,6 +150,11 @@ def main():
                 worker_name = f"{base_prefix}-g{g['index']}-{local_idx}"
             else:
                 worker_name = f"{base_prefix}-{local_idx}"
+            patch_slots = (
+                min(g["workers"], max(0, int(patch_override)))
+                if patch_override
+                else max(1, (g["workers"] + 1) // 2)
+            )
             worker_plan.append(
                 {
                     "global_idx": len(worker_plan) + 1,
@@ -153,6 +163,7 @@ def main():
                     "gpu_slug": g["slug"],
                     "batch_size": g["batch_size"],
                     "worker_name": worker_name,
+                    "repair_first": local_idx <= patch_slots,
                 }
             )
 
@@ -233,7 +244,7 @@ def main():
         flush=True,
     )
 
-    def spawn_worker(worker_info, append: bool = False):
+    def spawn_worker(worker_info, append: bool = False, phase: str = "narrate"):
         i = worker_info["global_idx"]
         wdir = os.path.join(work_root, f"work-{i}")
         os.makedirs(wdir, exist_ok=True)
@@ -242,6 +253,23 @@ def main():
         env = base_env.copy()
         # Pin this worker's model to a specific GPU (loaded independently per GPU)
         env["CUDA_VISIBLE_DEVICES"] = str(worker_info["gpu_index"])
+        if phase == "patch":
+            pdir = os.path.join(work_root, f"patch-work-{i}")
+            os.makedirs(pdir, exist_ok=True)
+            ref_copy = os.path.join(pdir, "narrator-reference.wav")
+            if not os.path.exists(ref_copy) and os.path.exists(ref_path):
+                shutil.copyfile(ref_path, ref_copy)
+            cmd = [
+                sys.executable, "-u", os.path.join(repo_dir, "scripts", "patch_paragraphs.py"),
+                "--server", server,
+                "--work-dir", pdir,
+                "--worker-name", worker_info["worker_name"],
+                "--backend", backend,
+                "--poll-seconds", "15",
+                "--exit-when-idle", "120",
+            ]
+            return subprocess.Popen(cmd, env=env, stdout=log_f,
+                                    stderr=subprocess.STDOUT), log_f, log_path
         cmd = [
             sys.executable, "-u", os.path.join(repo_dir, "scripts", "narrate.py"),
             "--all", "--stream-drafts", "--clean-work",
@@ -257,6 +285,8 @@ def main():
             cmd.extend(["--shard", f"{i}/{total_workers}"])
         else:
             cmd.append("--shuffle")
+        if worker_info.get("repair_first"):
+            cmd.extend(["--limit", str(narrate_batch)])
         return subprocess.Popen(cmd, env=env, stdout=log_f,
                                 stderr=subprocess.STDOUT), log_f, log_path
 
@@ -294,8 +324,13 @@ def main():
 
     state = {}
     for idx, wi in enumerate(worker_plan):
-        proc, log_f, log_path = spawn_worker(wi)
+        phase = "patch" if wi["repair_first"] else "narrate"
+        proc, log_f, log_path = spawn_worker(wi, phase=phase)
         state[wi["global_idx"]] = {
+            "phase": phase,
+            "phase_started": time.time(),
+            "respawn_at": None,
+            "patched": 0,
             "proc": proc,
             "log_f": log_f,
             "reader": open(log_path, "r", errors="replace"),
@@ -326,6 +361,8 @@ def main():
     print_keywords = (
         "Published", "Already", "Loading", "faster-qwen3-tts",
         "unavailable", "needs retry", "Error", "Traceback", "OutOfMemory",
+        "Patching ", "Uploaded patched", "ERROR", "Patch queue empty",
+        "No paragraph patches", "cannot take paragraph repairs",
     )
 
     seg_window = collections.deque()
@@ -350,6 +387,7 @@ def main():
         tot_ret = sum(s["retries"] for s in state.values())
         tot_err = sum(s["errors"] for s in state.values())
         tot_rst = sum(s["restarts"] for s in state.values())
+        tot_patch = sum(s["patched"] for s in state.values())
         alive_n = sum(1 for s in state.values() if s["proc"].poll() is None)
 
         seg_per_min_5m = sum(c for _, c in seg_window) / w_mins if w_mins > 0 else 0.0
@@ -386,7 +424,9 @@ def main():
             gpu_str = "GPU stats N/A"
 
         prog = " | ".join(
-            f"W{i}[G{s['gpu_index']}]:{s['cur_seg']}/{s['tot_seg']}({s['published']}p)"
+            f"W{i}[G{s['gpu_index']}]:"
+            + ("repair" if s["phase"] == "patch" else f"{s['cur_seg']}/{s['tot_seg']}")
+            + f"({s['published']}p/{s['patched']}r)"
             for i, s in state.items()
         )
         tag = (
@@ -403,6 +443,8 @@ def main():
             f"pace | Total Segs: {tot_seg} ({tot_seg/mins:.1f}/min avg)\n"
             f"UPLOAD : {tot_pub} Published ({actual_sermons_hr:.1f}/hr confirmed) | "
             f"Skipped: {tot_skip} | Retries: {tot_ret} | Errors: {tot_err} | Restarts: {tot_rst}\n"
+            f"REPAIR : {tot_patch} sermons repaired | "
+            f"{sum(1 for s in state.values() if s['phase'] == 'patch')} slot(s) repairing now\n"
             f"ACTIVE : {prog}\n"
             f"==================================================================",
             flush=True,
@@ -434,6 +476,8 @@ def main():
                             seg_window.append((now, inc))
                         if "published to " in low:
                             st["published"] += 1
+                        if "uploaded patched " in low:
+                            st["patched"] += 1
                         if "already" in low:
                             st["skipped"] += 1
                         if "needs retry" in low or "unavailable" in low:
@@ -446,6 +490,23 @@ def main():
                 rc = st["proc"].poll()
                 if rc is None:
                     alive += 1
+                elif st["worker_info"].get("repair_first") and (rc == 0 or st["restarts"] < 5):
+                    # Repair-first slots alternate: repair queue -> a few new sermons -> repeat.
+                    alive += 1
+                    if st["respawn_at"] is None:
+                        if rc != 0:
+                            st["restarts"] += 1
+                            print(f"[W{i}|G{st['gpu_index']}] {st['phase']} exited ({rc}); "
+                                  f"switching phase ({st['restarts']}/5 errors)", flush=True)
+                        quick = now - st["phase_started"] < 60
+                        st["respawn_at"] = now + (30 if quick else 2)
+                    elif now >= st["respawn_at"]:
+                        st["log_f"].close()
+                        st["phase"] = "narrate" if st["phase"] == "patch" else "patch"
+                        st["proc"], st["log_f"], _ = spawn_worker(
+                            st["worker_info"], append=True, phase=st["phase"])
+                        st["phase_started"] = time.time()
+                        st["respawn_at"] = None
                 elif rc != 0 and st["restarts"] < 5:
                     st["restarts"] += 1
                     st["log_f"].close()

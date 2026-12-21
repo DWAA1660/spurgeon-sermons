@@ -826,6 +826,7 @@ function buildLinkedColabNotebook(token, label, ownerEmail = email) {
           'This notebook is pre-linked to your account on `https://spurgeon.faithcentral.app`.\n',
           '1. Select **Runtime → Change runtime type → GPU** (T4, L4, or A100).\n',
           '2. Click **Runtime → Run all**. (Keep this file private — it contains your personal volunteer key, which you can revoke anytime on the website.)\n',
+          '\nHalf of each GPU\'s worker slots repair queued paragraphs in published audio first (each take is checked with Whisper before upload), and render new sermons whenever that queue is empty. Set `SPURGEON_PATCH_WORKERS=0` to only render new sermons.\n',
         ],
       },
       {
