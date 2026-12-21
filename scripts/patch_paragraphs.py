@@ -199,6 +199,169 @@ class TranscriptGate:
         return passed, diff["ratio"]
 
 
+ROMAN_HEADING = re.compile(r"^(VIII|VII|IX|VI|IV|III|II|X|V|I)\.\s+")
+ROMAN_WORD = {"I": "one", "II": "two", "III": "three", "IV": "four", "V": "five",
+              "VI": "six", "VII": "seven", "VIII": "eight", "IX": "nine", "X": "ten"}
+NUMBER_HEARD = {
+    "one": {"one", "won", "1"}, "two": {"two", "to", "too", "2"}, "three": {"three", "3"},
+    "four": {"four", "for", "4"}, "five": {"five", "5"}, "six": {"six", "6"}, "seven": {"seven", "7"},
+    "eight": {"eight", "ate", "8"}, "nine": {"nine", "9"}, "ten": {"ten", "10"},
+}
+NUMERAL_PAUSE = 0.42      # silence after the spoken number, like the narrator's own heading pause
+MAX_GARBLE_SECONDS = 4.0  # a garbled numeral is short; anything longer means the alignment is off
+
+# Set by run_remote_poll: pre-recorded number clips and a lazy loader for the full narrator,
+# which is only needed when a heading cannot be fixed by swapping the number alone.
+NUMERAL_BANK = None
+NARRATOR_LOADER = None
+
+
+class NumeralBank:
+    """The narrator's "One." ... "Ten." recordings, fetched once from the server."""
+
+    def __init__(self, clips: dict[str, list[np.ndarray]]):
+        self.clips = clips
+
+    @classmethod
+    def from_server(cls, hub, work_dir: Path) -> "NumeralBank":
+        import soundfile as sf
+        folder = work_dir / "numerals"
+        folder.mkdir(parents=True, exist_ok=True)
+        _, _, payload = hub._request("GET", "/assets/numerals/numerals.json", timeout=30, retries=3)
+        manifest = json.loads(payload.decode("utf-8"))
+        clips = {}
+        for word, variants in manifest["words"].items():
+            for variant in variants:
+                path = folder / variant["file"]
+                if not path.is_file() or sha256_file(path) != variant["sha256"]:
+                    hub.download_file(f"/assets/numerals/{variant['file']}", path)
+                    if sha256_file(path) != variant["sha256"]:
+                        raise ValueError(f"Checksum mismatch for numeral {variant['file']}")
+                audio, rate = sf.read(path, dtype="float32")
+                if rate != SAMPLE_RATE:
+                    raise ValueError(f"Numeral {variant['file']} is {rate} Hz")
+                clips.setdefault(word, []).append(np.asarray(audio, dtype=np.float32).reshape(-1))
+        return cls(clips)
+
+    def pick(self, word: str, key: str) -> np.ndarray:
+        variants = self.clips[word]
+        return variants[int(hashlib.sha256(key.encode()).hexdigest(), 16) % len(variants)]
+
+
+def _to_16k(samples: np.ndarray) -> np.ndarray:
+    return np.interp(np.arange(0, len(samples), 1.5), np.arange(len(samples)), samples).astype(np.float32)
+
+
+def _active_rms(samples: np.ndarray, threshold_db: float = -40.0) -> float:
+    hop = int(SAMPLE_RATE * 0.02)
+    n = len(samples) // hop
+    if n == 0:
+        return 0.0
+    rms = np.sqrt(np.mean(samples[: n * hop].reshape(n, hop) ** 2, axis=1) + 1e-12)
+    loud = rms[20 * np.log10(rms) >= threshold_db]
+    return float(np.sqrt(np.mean(loud ** 2))) if len(loud) else 0.0
+
+
+def _heard_tokens(asr, verify, samples: np.ndarray) -> list[str]:
+    """What Whisper hears in a short clip, as normalized words."""
+    segments, _ = asr.transcribe(_to_16k(samples), language="en", beam_size=3, temperature=0,
+                                 condition_on_previous_text=False, vad_filter=False)
+    return verify.normalize_words(" ".join(segment.text for segment in segments))
+
+
+def _speech_islands(samples: np.ndarray, min_gap: float = 0.18) -> list[tuple[int, int]]:
+    """Stretches of speech (sample start, end) separated by pauses of at least min_gap seconds."""
+    hop = int(SAMPLE_RATE * 0.01)
+    n = len(samples) // hop
+    if n == 0:
+        return []
+    rms = np.sqrt(np.mean(samples[: n * hop].reshape(n, hop) ** 2, axis=1) + 1e-12)
+    db = 20 * np.log10(rms)
+    threshold = max(-50.0, float(np.percentile(db, 95)) - 30.0)
+    loud = db >= threshold
+    islands, i = [], 0
+    while i < n:
+        if not loud[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and loud[j]:
+            j += 1
+        if islands and (i - islands[-1][1]) * 0.01 < min_gap:
+            islands[-1] = (islands[-1][0], j)
+        else:
+            islands.append((i, j))
+        i = j
+    return [(a * hop, b * hop) for a, b in islands if (b - a) >= 3]  # ignore clicks under 30 ms
+
+
+def swap_heading_numeral(samples: np.ndarray, s_idx: int, e_idx: int, text: str, slug: str, anchor: str,
+                         bank: NumeralBank, asr, verify) -> tuple[str, np.ndarray | None, int]:
+    """Replace only the spoken numeral at the start of a heading paragraph.
+
+    Returns (outcome, new_head, cut_idx): outcome is "swapped" (samples[s_idx:cut_idx] should be
+    replaced by new_head), "correct" (the narration already says the right number) or a reason
+    the swap could not be done safely, in which case the caller re-records the paragraph.
+
+    The cut is placed at the start of a stretch of speech, found from the pauses in the audio
+    rather than from Whisper's word timings, and is accepted only if Whisper then hears the
+    number followed directly by the heading's own first words.
+    """
+    match = ROMAN_HEADING.match(text)
+    if not match:
+        return "no numeral", None, 0
+    word = ROMAN_WORD[match[1]]
+    expected = verify.normalize_words(text[match.end():])[:3]
+    if len(expected) < 2:
+        return "heading too short to align", None, 0
+    window = samples[s_idx:min(e_idx, s_idx + int(SAMPLE_RATE * 12))]
+    heard = _heard_tokens(asr, verify, window[: SAMPLE_RATE * 6])
+    if heard[:1] and heard[0] in NUMBER_HEARD[word] and heard[1:3] == expected[:2]:
+        return "correct", None, 0
+
+    margin = int(SAMPLE_RATE * 0.03)
+    # The heading's first words begin at one of the first few stretches of speech. Earlier
+    # stretches are the garbled numeral; a later stretch that still starts with the heading's
+    # words would mean Whisper skipped over the garble, so the last match is the true start.
+    # A narrator who ran the numeral into the heading leaves only a short gap, hence the retry.
+    chosen, islands = None, []
+    for min_gap in (0.18, 0.07):
+        islands = _speech_islands(window, min_gap)
+        for k, (a, _) in enumerate(islands):
+            if a > SAMPLE_RATE * MAX_GARBLE_SECONDS:
+                break
+            cut = max(islands[k - 1][1] if k else 0, a - margin)
+            if _heard_tokens(asr, verify, window[cut:cut + SAMPLE_RATE * 4])[:2] == expected[:2]:
+                chosen = (k, cut)
+        if chosen is not None and chosen[0] > 0:
+            break
+    if chosen is None:
+        return "could not find where the heading starts", None, 0
+    k, cut_rel = chosen
+    cut_idx = s_idx + cut_rel
+
+    # Keep the narrator's own silence before the heading, then the number at the sermon's loudness.
+    lead = islands[0][0]
+    clip = bank.pick(word, f"{slug}:{anchor}").copy()
+    target = _active_rms(window[cut_rel:cut_rel + SAMPLE_RATE * 3])
+    have = _active_rms(clip)
+    if target > 0 and have > 0:
+        clip *= float(np.clip(target / have, 0.3, 3.0))
+    fade = int(SAMPLE_RATE * 0.008)
+    clip[:fade] *= np.linspace(0.0, 1.0, fade, dtype=np.float32)
+    clip[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+    new_head = np.concatenate([
+        window[:lead].copy(), clip, np.zeros(int(SAMPLE_RATE * NUMERAL_PAUSE), dtype=np.float32),
+    ])
+
+    # Strict check: the number, then the heading's first words, with nothing left in between.
+    after = window[cut_rel:cut_rel + SAMPLE_RATE * 4].copy()
+    check = _heard_tokens(asr, verify, np.concatenate([new_head, after]))
+    if not check or check[0] not in NUMBER_HEARD[word] or check[1:3] != expected[:2]:
+        return f"check heard {' '.join(check[:5])!r}", None, 0
+    return "swapped", new_head, cut_idx
+
+
 def synthesize_paragraph(narrator_model, prompt, sermon: dict, anchor: str, ffmpeg: str) -> tuple[np.ndarray, float]:
     """Synthesize one paragraph, retrying each chunk until it passes the checks."""
     block = next((block for block in sermon.get("blocks") or [] if block["id"] == anchor), None)
@@ -299,12 +462,39 @@ def patch_sermon_paragraphs(
         return {"slug": slug, "patched": [], "skipped": anchors}
 
     patched_anchors = []
+    verified_anchors = []
+    swapped_anchors = []
+    text_by_anchor = {block["id"]: block.get("text", "") for block in sermon.get("blocks") or []}
     for p_idx, anchor in targets:
         p_start = float(paras[p_idx]["seconds"])
         p_end = float(paras[p_idx + 1]["seconds"]) if p_idx + 1 < len(paras) else len(samples) / SAMPLE_RATE
         s_idx = max(0, min(len(samples), int(round(p_start * SAMPLE_RATE))))
         e_idx = max(s_idx, min(len(samples), int(round(p_end * SAMPLE_RATE))))
 
+        # Heading with a Roman numeral: swap only the spoken number if that can be done cleanly.
+        text = text_by_anchor.get(anchor, "")
+        if NUMERAL_BANK is not None and TRANSCRIPT_GATE is not None and ROMAN_HEADING.match(text):
+            outcome, new_head, cut_idx = swap_heading_numeral(
+                samples, s_idx, e_idx, text, slug, anchor, NUMERAL_BANK, TRANSCRIPT_GATE.asr, TRANSCRIPT_GATE.verify)
+            print(f"  {slug}:{anchor} numeral {outcome}", flush=True)
+            if outcome == "correct":
+                verified_anchors.append(anchor)
+                continue
+            if outcome == "swapped":
+                before = samples[:s_idx]
+                after = samples[cut_idx:].copy()
+                ramp = min(len(after), int(SAMPLE_RATE * 0.015))
+                after[:ramp] *= np.linspace(0.0, 1.0, ramp, dtype=np.float32)
+                samples = np.concatenate([before, new_head, after])
+                delta = (len(new_head) - (cut_idx - s_idx)) / SAMPLE_RATE
+                for j in range(p_idx + 1, len(paras)):
+                    paras[j]["seconds"] = max(0.0, round(float(paras[j]["seconds"]) + delta, 3))
+                patched_anchors.append(anchor)
+                swapped_anchors.append(anchor)
+                continue
+
+        if narrator_model is None and NARRATOR_LOADER is not None:
+            narrator_model, prompt = NARRATOR_LOADER()
         replacement, _ = synthesize_paragraph(narrator_model, prompt, sermon, anchor, ffmpeg)
 
         before = samples[:s_idx].copy()
@@ -324,17 +514,20 @@ def patch_sermon_paragraphs(
 
     credit = meta.get("credit") or "AI narration inspired by accounts of Spurgeon's preaching. CC0 1.0 Universal."
     title = sermon.get("title") or slug
-    if backup_dir is not None:
-        create_backup(backup_dir, slug, mp3_path, json_path, meta, reason="paragraph-patch")
-    encode_mp3(ffmpeg, samples, mp3_path, title=title, credit=credit)
-
-    new_sec = round(len(samples) / SAMPLE_RATE, 3)
-    meta["seconds"] = new_sec
-    meta["bytes"] = mp3_path.stat().st_size
-    meta["audioHash"] = sha256_file(mp3_path)
-    meta["paragraphs"] = paras
+    if patched_anchors:
+        if backup_dir is not None:
+            create_backup(backup_dir, slug, mp3_path, json_path, meta, reason="paragraph-patch")
+        encode_mp3(ffmpeg, samples, mp3_path, title=title, credit=credit)
+        meta["seconds"] = round(len(samples) / SAMPLE_RATE, 3)
+        meta["bytes"] = mp3_path.stat().st_size
+        meta["audioHash"] = sha256_file(mp3_path)
+        meta["paragraphs"] = paras
+    new_sec = meta.get("seconds")
     existing = meta.get("paragraphsPatched") or []
     meta["paragraphsPatched"] = sorted(set(existing + patched_anchors))
+    if verified_anchors:
+        # Headings Whisper confirmed already say the right number: recorded so they are not re-queued.
+        meta["paragraphsVerified"] = sorted(set((meta.get("paragraphsVerified") or []) + verified_anchors))
 
     staged_json = json_path.with_suffix(".tmp.json")
     staged_json.write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -345,7 +538,8 @@ def patch_sermon_paragraphs(
         pass
     staged_json.replace(json_path)
 
-    return {"slug": slug, "patched": list(reversed(patched_anchors)), "seconds": new_sec}
+    return {"slug": slug, "patched": list(reversed(patched_anchors)), "swapped": swapped_anchors,
+            "verified": verified_anchors, "seconds": new_sec}
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
@@ -425,7 +619,7 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
     With exit_when_idle > 0 the worker returns once the queue has stayed empty that many
     seconds, so the volunteer script can go back to rendering new sermons.
     """
-    global TRANSCRIPT_GATE, ON_CLIP
+    global TRANSCRIPT_GATE, ON_CLIP, NUMERAL_BANK, NARRATOR_LOADER
     if cpu_threads and not device.startswith("cuda"):
         torch.set_num_threads(cpu_threads)
     ffmpeg = get_ffmpeg()
@@ -446,9 +640,26 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
         print(f"Loading transcript gate (faster-whisper {gate_model}, CPU)...", flush=True)
         TRANSCRIPT_GATE = TranscriptGate(gate_model, cpu_threads=3 if device.startswith("cuda") else max(1, cpu_threads // 2))
 
-    print(f"Loading Qwen3-TTS model on {device} (backend={backend})...", flush=True)
-    narrator_model = narrate.model(narrate.BASE, device, backend=backend)
-    prompt = narrator_model.create_voice_clone_prompt(ref_audio=str(reference_path), ref_text=narrate.REFERENCE)
+    narrator = {}
+
+    def load_narrator():
+        if "model" not in narrator:
+            print(f"Loading Qwen3-TTS model on {device} (backend={backend})...", flush=True)
+            narrator["model"] = narrate.model(narrate.BASE, device, backend=backend)
+            narrator["prompt"] = narrator["model"].create_voice_clone_prompt(
+                ref_audio=str(reference_path), ref_text=narrate.REFERENCE)
+        return narrator["model"], narrator["prompt"]
+
+    NARRATOR_LOADER = load_narrator
+    if gate:
+        try:
+            NUMERAL_BANK = NumeralBank.from_server(hub, work_dir)
+            print(f"Loaded spoken section numbers ({sum(len(v) for v in NUMERAL_BANK.clips.values())} clips); "
+                  "headings get only their number replaced.", flush=True)
+        except Exception as exc:
+            print(f"Spoken section numbers unavailable ({exc}); re-recording whole paragraphs.", flush=True)
+    if NUMERAL_BANK is None:
+        load_narrator()
     print(f"Remote patcher ready ({worker_name}) — polling {server} every {poll_seconds}s...", flush=True)
 
     patched_count = 0
@@ -528,7 +739,8 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
             hub.download_file(f"/audio/{slug}.json", json_path)
             hub.ensure_sermon(library_dir, slug)
 
-            res = patch_sermon_paragraphs(slug, anchors, audio_dir, library_dir, narrator_model, prompt, ffmpeg, backup_dir=None)
+            res = patch_sermon_paragraphs(slug, anchors, audio_dir, library_dir, narrator.get("model"),
+                                          narrator.get("prompt"), ffmpeg, backup_dir=None)
             updated_meta = json.loads(json_path.read_text(encoding="utf-8"))
             audio_sha = updated_meta["audioHash"]
             hub._request(
@@ -549,7 +761,9 @@ def run_remote_poll(server: str, token: str, work_dir: Path, device: str, cpu_th
             )
             patched_count += 1
             print(
-                f"[{time.strftime('%H:%M:%S')}] Uploaded patched {slug}: {', '.join(res['patched'])} ({time.time() - t0:.1f}s, total patched={patched_count})",
+                f"[{time.strftime('%H:%M:%S')}] Uploaded patched {slug}: {', '.join(res['patched']) or 'none needed'}"
+                f" (numbers swapped {len(res.get('swapped', []))}, already right {len(res.get('verified', []))};"
+                f" {time.time() - t0:.1f}s, total patched={patched_count})",
                 flush=True,
             )
         except Exception as exc:
