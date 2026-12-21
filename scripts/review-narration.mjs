@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { copyFile, link, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, link, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,6 +49,7 @@ if (action === 'list') {
     try {
       await copyFile(staged, tmpAudio);
       await writeFile(tmpMetadata, approved);
+      await Promise.all([chmod(tmpAudio, 0o644), chmod(tmpMetadata, 0o644)]);
       db.exec('BEGIN IMMEDIATE');
       try {
         if (!db.prepare('SELECT 1 FROM narration_job WHERE slug = ? AND upload = ? AND published IS NULL').get(slug, row.upload)) {
