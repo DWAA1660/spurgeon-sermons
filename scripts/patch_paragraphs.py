@@ -295,6 +295,14 @@ def _speech_islands(samples: np.ndarray, min_gap: float = 0.18) -> list[tuple[in
     return [(a * hop, b * hop) for a, b in islands if (b - a) >= 3]  # ignore clicks under 30 ms
 
 
+def _same_words(heard: list[str], expected: list[str]) -> bool:
+    """Word-for-word match that forgives Whisper's homophones and near-misses (here/hear)."""
+    import difflib
+    return len(heard) == len(expected) and all(
+        h == e or (min(len(h), len(e)) >= 3 and difflib.SequenceMatcher(a=h, b=e).ratio() >= 0.75)
+        for h, e in zip(heard, expected))
+
+
 def _cuts_heading_word(removed: np.ndarray, expected: list[str], asr, verify) -> bool:
     """True if the audio about to be cut contains the heading's first word rather than a numeral.
 
@@ -314,7 +322,7 @@ def _cut_from_word_timing(window: np.ndarray, expected: list[str], asr, verify):
             for token in verify.normalize_words(w.word):
                 words.append((token, float(w.start), float(w.end)))
     tokens = [t for t, _, _ in words]
-    at = next((i for i in range(1, min(len(tokens) - 1, 5)) if tokens[i:i + 2] == expected[:2]), None)
+    at = next((i for i in range(1, min(len(tokens) - 1, 5)) if _same_words(tokens[i:i + 2], expected[:2])), None)
     if at is None or words[at][1] > MAX_GARBLE_SECONDS:
         return None
     hop = int(SAMPLE_RATE * 0.01)
@@ -349,7 +357,7 @@ def swap_heading_numeral(samples: np.ndarray, s_idx: int, e_idx: int, text: str,
         return "heading too short to align", None, 0
     window = samples[s_idx:min(e_idx, s_idx + int(SAMPLE_RATE * 12))]
     heard = _heard_tokens(asr, verify, window[: SAMPLE_RATE * 6])
-    if heard[:1] and heard[0] in NUMBER_HEARD[word] and heard[1:3] == expected[:2]:
+    if heard[:1] and heard[0] in NUMBER_HEARD[word] and _same_words(heard[1:3], expected[:2]):
         return "correct", None, 0
 
     margin = int(SAMPLE_RATE * 0.03)
@@ -364,7 +372,7 @@ def swap_heading_numeral(samples: np.ndarray, s_idx: int, e_idx: int, text: str,
             if a > SAMPLE_RATE * MAX_GARBLE_SECONDS:
                 break
             cut = max(islands[k - 1][1] if k else 0, a - margin)
-            if _heard_tokens(asr, verify, window[cut:cut + SAMPLE_RATE * 4])[:2] != expected[:2]:
+            if not _same_words(_heard_tokens(asr, verify, window[cut:cut + SAMPLE_RATE * 4])[:2], expected[:2]):
                 continue
             if k and _cuts_heading_word(window[islands[0][0]:cut], expected, asr, verify):
                 continue  # this cut would remove the heading's own first word ("The"), not a numeral
@@ -399,9 +407,9 @@ def swap_heading_numeral(samples: np.ndarray, s_idx: int, e_idx: int, text: str,
     # Strict check: the number, then the heading's first words, with nothing left in between.
     after = window[cut_rel:cut_rel + SAMPLE_RATE * 4].copy()
     check = _heard_tokens(asr, verify, np.concatenate([new_head, after]))
-    heading_follows = check[1:3] == expected[:2] or (
+    heading_follows = _same_words(check[1:3], expected[:2]) or (
         # Whisper often drops a leading "the" right after a number: "Three. (The) third particular..."
-        expected[0] in {"the", "a", "an"} and check[1:3] == expected[1:3])
+        expected[0] in {"the", "a", "an"} and _same_words(check[1:3], expected[1:3]))
     if not check or check[0] not in NUMBER_HEARD[word] or not heading_follows:
         return f"check heard {' '.join(check[:5])!r}", None, 0
     return "swapped", new_head, cut_idx
