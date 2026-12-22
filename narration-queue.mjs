@@ -17,6 +17,7 @@ const slugPattern = /^[a-z0-9-]{1,180}$/;
 const model = 'Qwen/Qwen3-TTS-12Hz-1.7B-Base';
 const license = 'https://creativecommons.org/publicdomain/zero/1.0/';
 const digest = value => createHash('sha256').update(value).digest('hex');
+const maxCodes = 50; // Of each kind, per account.
 const random = size => randomBytes(size).toString('hex');
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const workerRoot = new URL('./colab/', import.meta.url);
@@ -29,14 +30,6 @@ const narrationFiles = {
 export function createNarrationQueue({ db, root, data, reference, origin, json, body, files = narrationFiles }) {
   const worker = workerFiles('worker.py', files);
   db.exec(`
-    CREATE TABLE IF NOT EXISTS narration_grant (
-      account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
-      digest TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS background_grant (
-      account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
-      digest TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL
-    );
     CREATE TABLE IF NOT EXISTS narration_admin (
       account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE
     );
@@ -47,6 +40,20 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
       manifest TEXT, submitted INTEGER, published INTEGER
     );
   `);
+  // An account may have several codes. The tables first held one each; its codes are kept.
+  for (const table of ['narration_grant', 'background_grant']) {
+    const key = db.prepare(`PRAGMA table_info(${table})`).all().find(column => column.pk)?.name;
+    if (key === 'digest') continue;
+    db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE ${table}_new (
+        account INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+        digest TEXT NOT NULL PRIMARY KEY, expires INTEGER NOT NULL
+      );
+      ${key ? `INSERT INTO ${table}_new SELECT account, digest, expires FROM ${table}; DROP TABLE ${table};` : ''}
+      ALTER TABLE ${table}_new RENAME TO ${table};
+      CREATE INDEX ${table}_account ON ${table}(account);
+      COMMIT;`);
+  }
   const columns = new Set(db.prepare('PRAGMA table_info(narration_job)').all().map(column => column.name));
   for (const [name, type] of [['heartbeat_at', 'INTEGER'], ['progress_at', 'INTEGER'], ['phase', 'TEXT'], ['segments_done', 'INTEGER'], ['segments_total', 'INTEGER']]) {
     if (!columns.has(name)) db.exec(`ALTER TABLE narration_job ADD COLUMN ${name} ${type}`);
@@ -61,7 +68,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
   const findGrant = db.prepare('SELECT account, digest, expires FROM narration_grant WHERE digest = ? AND expires > ?');
   const findBackground = db.prepare('SELECT account, digest, expires FROM background_grant WHERE digest = ? AND expires > ?');
   const activeForWorker = db.prepare('SELECT * FROM narration_job WHERE grant = ? AND worker = ? AND submitted IS NULL AND lease_until > ?');
-  const countLeases = db.prepare('SELECT count(*) AS count FROM narration_job WHERE grant = ? AND submitted IS NULL AND lease_until > ?');
+  const countLeases = db.prepare('SELECT count(*) AS count FROM narration_job WHERE owner = ? AND submitted IS NULL AND lease_until > ?');
   const reserve = db.prepare(`
     INSERT INTO narration_job(slug, owner, worker, grant, lease, lease_until, source_hash, reference_hash, heartbeat_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -88,22 +95,23 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     revokeBackground(account);
   }
 
-  // One code per account; it admits narration and translation workers alike.
-  function issue(account) {
-    withdraw(account.id);
+  // A new code leaves the earlier ones, and the workers that use them, alone.
+  function add(table, account, lifetime) {
+    const now = Date.now();
+    db.prepare(`DELETE FROM ${table} WHERE expires <= ?`).run(now);
+    if (db.prepare(`SELECT count(*) AS count FROM ${table} WHERE account = ?`).get(account.id).count >= maxCodes) {
+      throw fail(429, `You have ${maxCodes} worker codes in use. Use one of those, or revoke them first.`);
+    }
     const code = `nw_${random(32)}`;
-    const expires = Date.now() + 48 * hour;
-    db.prepare('INSERT INTO narration_grant VALUES (?, ?, ?)').run(account.id, digest(code), expires);
-    return { code, expires };
+    db.prepare(`INSERT INTO ${table} (account, digest, expires) VALUES (?, ?, ?)`).run(account.id, digest(code), now + lifetime);
+    return { code, expires: now + lifetime };
   }
 
+  // Admits narration and translation workers alike.
+  const issue = account => add('narration_grant', account, 48 * hour);
+
   // An administrator's code for unattended computers. It outlives the ordinary one and admits translation workers only.
-  function issueBackground(account) {
-    const code = `nw_${random(32)}`;
-    const expires = Date.now() + 365 * 24 * hour;
-    db.prepare('INSERT OR REPLACE INTO background_grant VALUES (?, ?, ?)').run(account.id, digest(code), expires);
-    return { code, expires };
-  }
+  const issueBackground = account => add('background_grant', account, 365 * 24 * hour);
 
   // Translation workers may also come without an account. They make up their own identity, "an_" and 64
   // hexadecimal digits, which only keeps their leases apart. translation-queue.mjs limits what they can do.
@@ -154,7 +162,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
         db.exec('COMMIT');
         return { job: describe(existing), remaining: pending.length };
       }
-      if (countLeases.get(grant.digest, now).count >= 16) throw fail(429, 'This account has 16 active workers');
+      if (countLeases.get(grant.account, now).count >= 16) throw fail(429, 'This account has 16 active workers');
       let remaining = 0;
       let job = null;
       for (const item of pending) {
@@ -386,7 +394,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     return json(response, 200, { ok: true });
   }
 
-  return { handle, revoke, issue, issueBackground, revokeBackground, authorize, isAdmin };
+  return { handle, revoke, issue, revokeCodes: withdraw, issueBackground, revokeBackground, authorize, isAdmin };
 }
 
 export async function sha256File(path) {

@@ -1204,7 +1204,7 @@ async function translationsView(_, current) {
       ${review.length ? review.map(person => `<div class="setting"><span><bdi data-verbatim>${escape(person.email)}</bdi><small class="muted block-small">${person.review} waiting · ${person.published} published · ${person.active} in progress</small></span><span class="btn-row">${person.review ? `<button type="button" class="btn ghost sm" data-action="translation-sample" data-account="${person.id}">Read a sample</button><button type="button" class="btn ghost sm" data-action="translation-reject" data-account="${person.id}">Discard</button>` : ''}${person.trusted ? '<span class="pill">Approved</span>' : `<button type="button" class="btn primary sm" data-action="translation-trust" data-account="${person.id}">${person.id > 0 ? 'Approve' : 'Publish these'}</button>`}</span></div>`).join('') : '<p class="muted">Nobody has contributed yet.</p>'}
       ${status.failed.length ? `<p class="muted small">${status.failed.length} sermons were set aside after repeated failures. <button type="button" class="link" data-action="translation-retry">Try them again</button></p>` : ''}</section>` : ''}
     ${native ? '' : `<section class="panel"><h2>Help translate</h2><p class="muted">Lend a GPU with the Colab notebook, or a Windows or Linux computer without one by pasting a single command. You need an account so the work can be coordinated.</p>
-      <div class="btn-row">${email ? `<button type="button" class="btn primary" data-action="translation-code">Generate worker code</button><a class="btn ghost" href="/api/translation/notebook" download>${icon('download')} Download the Colab notebook</a>` : '<a class="btn primary" href="#account">Sign in to help</a>'}<button type="button" class="btn ghost" data-action="anonymous-worker" data-verbatim>Help without an account</button></div></section>`}
+      <div class="btn-row">${email ? `<button type="button" class="btn primary" data-action="translation-code">Generate worker code</button><a class="btn ghost" href="/api/translation/notebook" download>${icon('download')} Download the Colab notebook</a><button type="button" class="btn ghost" data-action="translation-revoke">Revoke my codes</button>` : '<a class="btn primary" href="#account">Sign in to help</a>'}<button type="button" class="btn ghost" data-action="anonymous-worker" data-verbatim>Help without an account</button></div></section>`}
     ${status && !native ? `<section class="panel" data-verbatim><h2>Background workers</h2><p class="muted">Install a worker on computers you manage. It starts with the computer, shows no window and needs no one signed in.</p>
       <div class="btn-row"><button type="button" class="btn primary" data-action="background-code">Generate background code</button><button type="button" class="btn ghost" data-action="background-revoke">Revoke</button></div></section>` : ''}
     <section class="panel"><h2>Progress</h2><div class="language-list">${translated.map(entry => `<div class="language-row"><span><strong data-verbatim lang="${entry.tag}" dir="${entry.dir}">${escape(entry.name)}</strong> <small class="muted" data-verbatim>${escape(entry.english)}</small></span><small>${entry.sermons.toLocaleString()} of ${total.toLocaleString()}</small>${progressBar(entry.sermons, total)}</div>`).join('')}</div></section>`;
@@ -1292,7 +1292,7 @@ function accountView() {
         <p class="muted">Upload a fresh copy of the account-linked notebook to Colab. Older notebooks that clone the GitHub repository can fail with a missing <code>scripts/narrate.py</code> error.</p>
         <div class="btn-row"><a class="btn ghost" href="/api/narration/notebook" download>${icon('download')} Download account-linked notebook</a>
         <button type="button" class="btn ghost" data-action="narration-code">Generate worker code</button>
-        <button type="button" class="btn ghost" data-action="narration-revoke">Revoke worker code</button>
+        <button type="button" class="btn ghost" data-action="narration-revoke">Revoke worker codes</button>
         <a class="btn ghost" href="/admin" data-narration-admin hidden>Narration monitor</a></div>
       </section>` : ''}
       <section class="panel"><h2>Help translate</h2><p class="muted">Lend a GPU to translate the sermons into more languages.</p><div class="btn-row"><a class="btn ghost" href="#translations">${icon('globe')} See progress or help</a></div></section>
@@ -1380,14 +1380,9 @@ function codeSheet(content) {
 }
 
 async function workerCode(kind) {
-  if (!await confirmSheet({
-    title: 'Generate worker code',
-    body: 'The new code works for 48 hours. Any workers using your previous code will release their jobs.',
-    confirm: 'Generate code',
-  })) return;
   const { code, expires } = await S.request(`/api/${kind}/code`, {});
   codeSheet(`<h2 id="sheet-title">Worker code</h2>
-    <p class="muted">The code gives access to the work queue until ${escape(new Date(expires).toLocaleString())}. You can use it on several computers.</p>
+    <p class="muted">The code gives access to the work queue until ${escape(new Date(expires).toLocaleString())}. You can use it on several computers. Codes you made earlier keep working.</p>
     ${copyField('For the Colab notebook', code)}
     ${kind === 'translation' ? `<div data-verbatim>${gemmaFields(`-Code ${code}`, code)}<h3>With this computer’s processor</h3></div>${copyField('For a Windows computer: paste into PowerShell', windowsCommand(`-Code ${code}`))}${copyField('For a Linux computer: paste into a terminal', linuxCommand(code))}
     <p class="muted small">These two use the processor. They need 8 GB of free memory and download 7 GB, or 32 GB for the better model when 22 GB of memory is free. Press Ctrl+C to stop.</p>` : ''}`);
@@ -1404,14 +1399,9 @@ function anonymousWorker() {
 }
 
 async function backgroundCode() {
-  if (!await confirmSheet({
-    title: 'Generate background code',
-    body: 'The new code works for a year. Background workers that use your previous one stop until you install them again with the new code.',
-    confirm: 'Generate code',
-  })) return;
   const { code, expires } = await S.request('/api/translation/background', {});
   codeSheet(`<div data-verbatim><h2 id="sheet-title">Background workers</h2>
-    <p class="muted">Works until ${escape(new Date(expires).toLocaleDateString())}, on as many computers as you like. It is shown only once.</p>
+    <p class="muted">Works until ${escape(new Date(expires).toLocaleDateString())}, on as many computers as you like. It is shown only once. Codes you made earlier keep working.</p>
     ${copyField('Windows, run as SYSTEM', windowsCommand(`-Code ${code}`))}
     ${copyField('Windows, run as an administrator', windowsCommand(`-Code ${code} -Background`))}
     ${copyField('Linux', linuxCommand(`${code} background`, 'sudo sh'))}
@@ -1763,10 +1753,16 @@ document.addEventListener('click', async event => {
       case 'translation-code': return await workerCode('translation');
       case 'anonymous-worker': return anonymousWorker();
       case 'background-code': return await backgroundCode();
+      case 'translation-revoke':
+        if (await confirmSheet({ title: 'Revoke your worker codes', body: 'Every worker started with a code you generated stops, on all computers. Unfinished sermons go back to the queue. Background workers go on.', confirm: 'Revoke codes', danger: true })) {
+          await S.request('/api/translation/code', { revoke: true });
+          toast('Worker codes revoked');
+        }
+        break;
       case 'background-revoke':
-        if (await confirmSheet({ title: 'Revoke the background code', body: 'Background workers stop translating until you install them again with a new code.', confirm: 'Revoke code', danger: true })) {
+        if (await confirmSheet({ title: 'Revoke background codes', body: 'All your background workers stop translating until you install them again with a new code.', confirm: 'Revoke codes', danger: true })) {
           await S.request('/api/translation/background', { revoke: true });
-          toast('Background code revoked');
+          toast('Background codes revoked');
         }
         return;
       case 'translation-sample': return await translationSample(target.dataset.account);
@@ -1788,9 +1784,9 @@ document.addEventListener('click', async event => {
       case 'language': return await languageSheet();
       case 'read-original': readOriginal = !readOriginal; saveReading(); return render({ keepScroll: true });
       case 'narration-revoke':
-        if (await confirmSheet({ title: 'Revoke worker code', body: 'Workers using this code will release their jobs.', confirm: 'Revoke code' })) {
+        if (await confirmSheet({ title: 'Revoke worker codes', body: 'All your workers stop and release their jobs, background workers included.', confirm: 'Revoke codes' })) {
           await S.request('/api/narration/revoke', {});
-          toast('Worker code revoked');
+          toast('Worker codes revoked');
         }
         return;
       case 'reauth': return reauthSheet();

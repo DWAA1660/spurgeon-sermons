@@ -29,6 +29,8 @@ python3 launcher.py https://spurgeon.faithcentral.app translation --endpoint htt
 
 Add `--limit 1` for a trial of one sermon.
 
+A worker code lasts 48 hours. Making another leaves the earlier ones and their workers alone. They share one limit of sermons at a time. **Revoke my codes** ends all of them at once, and so does changing the password, which ends background codes too.
+
 ### Windows and Linux computers without a GPU
 
 **Generate worker code** also shows a command for Windows and one for Linux. Each downloads what it needs into `spurgeon-translation` in the person's home folder, a private Python included if the computer has none, and works until Ctrl+C. Deleting that folder removes everything. The model runs in llama.cpp:
@@ -42,7 +44,7 @@ Add `--limit 1` for a trial of one sermon.
 
 ### Unattended computers
 
-An administrator of the site can press **Generate background code** on the same page. That code lasts a year, works on any number of computers (up to 96 sermons at once) and only for translations. A new one replaces it.
+An administrator of the site can press **Generate background code** on the same page. That code lasts a year, works on any number of computers (up to 96 sermons at once) and only for translations. **Revoke** ends all your background codes.
 
 Run the Windows command as SYSTEM, for example from a remote management tool. It works from `cmd` and PowerShell alike, asks nothing, and exits with status 1 if it fails. It installs the scheduled task **Spurgeon Translation** in `C:\ProgramData\spurgeon-translation`, which starts with the computer, checks every hour that it is still running, and does not run on battery. As root, the Linux command installs the systemd service `spurgeon-translation` in `/var/lib/spurgeon-translation`.
 

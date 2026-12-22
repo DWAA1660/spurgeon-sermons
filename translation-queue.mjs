@@ -50,7 +50,12 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     VALUES (?, ?, 'leased', ?, ?, ?, ?, ?, ?)
     ON CONFLICT (lang, slug) DO UPDATE SET state = 'leased', owner = excluded.owner, grant = excluded.grant,
       lease = excluded.lease, lease_until = excluded.lease_until, source_hash = excluded.source_hash, changed = excluded.changed`);
-  const activeLeases = db.prepare("SELECT count(*) AS count FROM translation_job WHERE grant = ? AND state = 'leased' AND lease_until > ?");
+  const active = "SELECT count(*) AS count FROM translation_job WHERE state = 'leased' AND lease_until > ?";
+  const activeByGrant = db.prepare(`${active} AND grant = ?`);
+  // An account's codes share one limit, and its background codes another.
+  const activeByAccount = db.prepare(`${active} AND owner = ? AND (grant IN (SELECT digest FROM background_grant)) = (? IN (SELECT digest FROM background_grant))
+    AND grant IN (SELECT digest FROM narration_grant UNION ALL SELECT digest FROM background_grant)`);
+  const activeLeases = (grant, now) => (grant.anonymous ? activeByGrant.get(now, grant.digest) : activeByAccount.get(now, grant.account, grant.digest)).count;
   const closedJobs = db.prepare(`SELECT lang, count(*) AS count FROM translation_job
     WHERE (state IN ('published', 'review') OR failures >= ? OR (state = 'leased' AND lease_until > ?)) AND slug != ? GROUP BY lang`);
   const liveGrants = db.prepare('SELECT digest FROM narration_grant WHERE expires > :now UNION ALL SELECT digest FROM background_grant WHERE expires > :now');
@@ -165,7 +170,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     const strings = await interfaceSegments();
     const stringsHash = segmentsHash(strings);
     const now = Date.now();
-    if (activeLeases.get(grant.digest, now).count + limit > maxLeases) throw fail(429, 'This account already holds the maximum number of jobs');
+    if (activeLeases(grant, now) + limit > maxLeases) throw fail(429, 'This account already holds the maximum number of jobs');
     const live = new Set(liveGrants.all({ now }).map(row => row.digest));
     const closed = new Map(closedJobs.all(maxFailures, now, interfaceSlug).map(row => [row.lang, row.count]));
     const candidates = languages.filter(language => !wanted?.length || wanted.includes(language.code))
@@ -174,7 +179,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     const remaining = candidates.reduce((sum, entry) => sum + Math.max(0, items.length - entry.closed), 0);
     if (grant.anonymous) {
       const held = anonymousJobs.get(now);
-      if (held.leases >= maxAnonymous.leases || held.review >= maxAnonymous.review || activeLeases.get(grant.digest, now).count >= 2) return { jobs: [], remaining, language: null };
+      if (held.leases >= maxAnonymous.leases || held.review >= maxAnonymous.review || activeLeases(grant, now) >= 2) return { jobs: [], remaining, language: null };
     }
     const blocked = row => row && (['published', 'review'].includes(row.state) || row.failures >= maxFailures ||
       (row.state === 'leased' && row.lease_until > now && (live.has(row.grant) || row.grant?.startsWith('anon:'))));
@@ -356,7 +361,10 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     }
     if (route === 'code' && request.method === 'POST') {
       if (!account) throw fail(401, 'Sign in to contribute');
-      await body(request);
+      if ((await body(request))?.revoke) {
+        grants.revokeCodes(account.id);
+        return json(response, 200, { revoked: true });
+      }
       return json(response, 201, grants.issue(account));
     }
     if (route === 'background' && request.method === 'POST') {

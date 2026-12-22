@@ -113,7 +113,7 @@ def main():
                 fetch(code, folder / "launcher.py")
             except urllib.error.HTTPError as error:
                 if error.code == 401 and not options.background:
-                    raise SystemExit("The worker code has expired or was replaced. Generate a new one on the Translations page.") from None
+                    raise SystemExit("The worker code has expired or was revoked. Generate a new one on the Translations page.") from None
                 print(f"The site did not accept this worker ({error}).", flush=True)
             except OSError as error:
                 if status is None and not options.background:
