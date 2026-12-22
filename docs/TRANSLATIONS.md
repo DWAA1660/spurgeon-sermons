@@ -18,7 +18,7 @@ Published editions are files: `public/library/texts/<language>/<sermon>.json`. B
 
 ## Contributing a GPU
 
-Signed-in people open **Translations** on the site, download the notebook and generate a worker code. The notebook installs vLLM in its own environment and picks a model by GPU memory: Qwen3-14B-AWQ from 14 GB, Qwen3.8-27B-FP8 from 38 GB.
+Signed-in people open **Translations** on the site, download the notebook and generate a worker code. The notebook installs vLLM in its own environment and picks a model by GPU memory: Qwen3-14B-AWQ from 14 GB, Qwen3.8-27B-FP8 from 38 GB. If the model does not start, the worker prints the cause and tries safer settings, then the unquantized or the smaller model. `plan` in `colab/translator.py` lists these in order, and the full logs are `spurgeon-translation/vllm-<gpu>-<attempt>.log`.
 
 With your own model server, download `launcher.py` from this repository's `colab` folder into an empty folder and run:
 

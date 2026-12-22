@@ -943,10 +943,10 @@ async function runSearch() {
   mountList($('[data-list="search"]'), ids, { empty: q ? `No sermons match “${escape(q)}”.${search.full ? '' : ' Try searching inside the sermon text.'}` : 'No sermons match these filters.' });
 }
 
-async function libraryView(route) {
+async function libraryView(route, current) {
   document.title = 'My library · Spurgeon’s Sermons';
-  if (route.a) libraryTab = route.a;
   const tabs = [['progress', 'In progress'], ['saved', 'Saved'], ['finished', 'Finished'], ['history', 'History'], ['notes', 'Notes'], ['downloads', 'Downloads']];
+  if (tabs.some(([key]) => key === route.a)) libraryTab = route.a;
   const entries = Object.values(personal.entries);
   const byChange = kind => entries.filter(e => e.key.endsWith(`/${kind}`) && e.value).sort((a, b) => b.changed - a.changed).map(e => e.key.split('/')[0]).filter(id => byId.has(id));
   const st = stats();
@@ -954,6 +954,12 @@ async function libraryView(route) {
   main.innerHTML = `${pageHead('My library', email ? `Synced with ${escape(email)}` : native ? 'Saved on this device' : `Saved on this device · <a href="#account">Sign in</a> to sync`)}
     <div class="segmented scrollable" role="tablist">${tabs.map(([k, l]) => `<a role="tab" href="#library/${k}" aria-selected="${k === libraryTab}">${l}${counts[k] ? ` <b>${counts[k]}</b>` : ''}</a>`).join('')}</div>
     <div data-list="library"></div>`;
+  // On a phone the tabs are wider than the screen; keep the chosen one in view.
+  const bar = $('.segmented', main);
+  const chosen = $('[aria-selected="true"]', bar);
+  const barBox = bar.getBoundingClientRect();
+  const tabBox = chosen.getBoundingClientRect();
+  bar.scrollLeft += tabBox.left + tabBox.width / 2 - barBox.left - barBox.width / 2;
   const target = $('[data-list="library"]');
   if (libraryTab === 'progress') mountList(target, byChange('listen').filter(inProgress), { empty: 'Sermons you start will appear here, so you can pick up where you left off.' });
   else if (libraryTab === 'saved') mountList(target, byChange('favorite'), { empty: 'Choose Save on any sermon to keep it here.' });
@@ -967,8 +973,10 @@ async function libraryView(route) {
   } else if (libraryTab === 'downloads') {
     const list = await S.listDownloads();
     const estimate = await navigator.storage?.estimate?.().catch(() => null);
+    if (current !== renderId) return; // Another page was opened while the downloads were being counted.
+    const saved = list.filter(d => d.audio).length;
     const bytes = list.reduce((sum, d) => sum + d.bytes, 0);
-    target.insertAdjacentHTML('beforebegin', `<div class="panel slim"><p>${list.filter(d => d.audio).length} sermons downloaded · ${(bytes / 1048576).toFixed(0)} MB${estimate?.quota ? ` · ${((estimate.quota - estimate.usage) / 1073741824).toFixed(1)} GB free` : ''}</p>${list.length ? '<button type="button" class="btn ghost sm" data-action="clear-downloads">Remove all</button>' : ''}</div>`);
+    target.insertAdjacentHTML('beforebegin', `<div class="panel slim"><p>${saved} ${saved === 1 ? 'sermon' : 'sermons'} downloaded · ${(bytes / 1048576).toFixed(0)} MB${estimate?.quota ? ` · ${((estimate.quota - estimate.usage) / 1073741824).toFixed(1)} GB free` : ''}</p>${list.length ? '<button type="button" class="btn ghost sm" data-action="clear-downloads">Remove all</button>' : ''}</div>`);
     mountList(target, list.filter(d => byId.has(d.id)).sort((a, b) => b.savedAt - a.savedAt).map(d => d.id), { empty: 'Download sermons to listen offline.' });
   }
 }

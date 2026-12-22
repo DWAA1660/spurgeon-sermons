@@ -355,14 +355,30 @@ def gpus():
     return [(int(index), name.strip(), int(memory) / 1024) for index, name, memory in (line.split(",") for line in output.strip().splitlines())]
 
 
+SAFE = {"VLLM_USE_DEEP_GEMM": "0"}  # DeepGEMM has failed on some GPUs with FP8 models.
+
+
 def plan(memory):
-    """Model, sermons at once and requests at once for a GPU with this many GiB."""
+    """Sermons at once, requests at once and the ways to start a model on a GPU with this many GiB.
+
+    Each way is a model, its vLLM options and extra environment. The next one is tried when one fails.
+    """
+    # The T4 has no bfloat16.
+    small = [("Qwen/Qwen3-14B-AWQ", ["--dtype", "half", "--enable-prefix-caching", "--gpu-memory-utilization", "0.92"], {}),
+             ("Qwen/Qwen3-14B-AWQ", ["--dtype", "half", "--enforce-eager", "--gpu-memory-utilization", "0.85"], SAFE)]
     if memory >= 38:
-        return "Qwen/Qwen3.8-27B-FP8", 6, 32
+        # As in https://recipes.vllm.ai/Qwen/Qwen3.8-27B. Prefix caching would not help: this model
+        # caches in blocks longer than the instructions that the requests share.
+        text = ["--language-model-only", "--gpu-memory-utilization", "0.90"]
+        careful = ["--language-model-only", "--gpu-memory-utilization", "0.85", "--enforce-eager", "--no-enable-prefix-caching"]
+        ways = [("Qwen/Qwen3.8-27B-FP8", text, {}), ("Qwen/Qwen3.8-27B-FP8", careful, SAFE)]
+        if memory >= 80:
+            ways.append(("Qwen/Qwen3.8-27B", careful, SAFE))  # The same model without FP8.
+        return 6, 32, ways + small
     if memory >= 22:
-        return "Qwen/Qwen3-14B-AWQ", 5, 32
+        return 5, 32, small
     if memory >= 14:
-        return "Qwen/Qwen3-14B-AWQ", 3, 12
+        return 3, 12, small
     print("This GPU has less than 14 GB of memory, which is too little for the translation model.", flush=True)
     raise SystemExit(GIVE_UP)
 
@@ -374,49 +390,111 @@ def running(pid):
         return False
 
 
+FAULT = re.compile(r"^(?:[\w.]*(?:Error|Exception|Interrupt)\b(?::|$)|Fatal Python error|Segmentation fault|Killed\b|terminate called)")
+PREFIX = re.compile(r"^(?:\([^)]*pid=\d+\)\s*)?(?:(?:ERROR|CRITICAL) [\d-]+ [\d:.]+ \[[^\]]*\]\s?)?")
+
+
+def explain(log):
+    """The part of a vLLM log that says why it failed. Its last lines only repeat that it did."""
+    try:
+        lines = [PREFIX.sub("", line.rstrip()) for line in Path(log).read_text(errors="replace").splitlines()]
+    except OSError:
+        return "vLLM left no log."
+    faults = [number for number, line in enumerate(lines) if FAULT.match(line.strip()) and "See root cause above" not in line]
+    if not faults:
+        return "\n".join(lines[-60:])
+    first = faults[0]
+    shown = lines[max(0, first - 24):first + 6]
+    others = dict.fromkeys(lines[number].strip() for number in faults[1:] if lines[number].strip() not in shown)
+    return "\n".join([*shown, *list(others)[:5]])
+
+
+def end(pid):
+    """Stop a server and wait until it has gone."""
+    if running(pid):
+        os.kill(pid, signal.SIGTERM)
+    for _ in range(60):
+        if not running(pid):
+            return
+        time.sleep(1)
+
+
+def settle(index, before):
+    """Wait until the GPU has the memory of a stopped server back."""
+    for _ in range(30):
+        if used(index) <= before + 1024:
+            return
+        time.sleep(2)
+
+
+def used(index):
+    try:
+        return int(subprocess.run(["nvidia-smi", f"--id={index}", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                                  capture_output=True, text=True, check=True).stdout)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return 0
+
+
+def ready(port, alive):
+    """Wait for a server to load its model. False means that it ended or took more than half an hour."""
+    for _ in range(360):
+        if not alive():
+            return False
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5):
+                return True
+        except OSError:
+            time.sleep(5)
+    return False
+
+
 def serve(python, index):
     """Start vLLM, or use the server an earlier version of this worker left running."""
     name, memory = next((name, memory) for number, name, memory in gpus() if number == index)
-    model, jobs, requests = plan(memory)
+    jobs, requests, ways = plan(memory)
     port = 8100 + index
-    command = [python, "-m", "vllm.entrypoints.openai.api_server", "--model", model, "--host", "127.0.0.1", "--port", str(port),
-               "--max-model-len", "8192", "--max-num-seqs", str(requests), "--gpu-memory-utilization", "0.92", "--enable-prefix-caching"]
-    if "AWQ" in model:
-        command += ["--dtype", "half"]  # The T4 has no bfloat16.
-    else:
-        command += ["--limit-mm-per-prompt", '{"image": 0, "video": 0}']
-    record, process = Path(f"server-{index}.json"), None
+    commands = [[python, "-m", "vllm.entrypoints.openai.api_server", "--model", model, "--host", "127.0.0.1", "--port", str(port),
+                 "--max-model-len", "8192", "--max-num-seqs", str(requests), *options] for model, options, _ in ways]
+    record = Path(f"server-{index}.json")
     try:
         known = json.loads(record.read_text())
     except (OSError, ValueError):
-        known = {"pid": 0, "command": None}
-    pid = known["pid"]
-    if running(pid) and known["command"] != command:
-        os.kill(pid, signal.SIGTERM)
-        for _ in range(60):
-            if not running(pid):
-                break
-            time.sleep(1)
-    if known["command"] != command or not running(pid):
-        with open(f"vllm-{index}.log", "w") as log:
-            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(index)})
-        pid = process.pid
-        record.write_text(json.dumps({"pid": pid, "command": command}))
-        print(f"GPU {index} ({name}, {memory:.0f} GB): loading {model}. The first time downloads the model and takes several minutes.", flush=True)
-    for _ in range(360):
-        if process.poll() is not None if process else not running(pid):
-            break
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5):
-                print(f"GPU {index}: ready.", flush=True)
-                return Model(f"http://127.0.0.1:{port}/v1", model, model, True), jobs, requests
-        except OSError:
-            time.sleep(5)
-    if running(pid):
-        os.kill(pid, signal.SIGTERM)
-    record.unlink(missing_ok=True)
-    print("".join(open(f"vllm-{index}.log", errors="replace").readlines()[-40:]))
-    raise SystemExit(f"The model did not start on GPU {index}. The log above says why.")
+        known = {"pid": 0}
+    connect = lambda way: (Model(f"http://127.0.0.1:{port}/v1", ways[way][0], ways[way][0], True), jobs, requests)
+    order = list(range(len(ways)))
+    if known.get("commands") == commands:
+        way = known["way"]
+        if running(known["pid"]) and ready(port, lambda: running(known["pid"])):
+            print(f"GPU {index}: ready.", flush=True)
+            return connect(way)
+        order = order[way:] + order[:way]  # Begin with the one that worked before.
+    end(known["pid"])
+    # Colab's own Python settings must not reach vLLM's environment.
+    clean = {key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONHOME", "MPLBACKEND", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")}
+    before = used(index)
+    for turn, way in enumerate(order):
+        model, _, extra = ways[way]
+        log = f"vllm-{index}-{way + 1}.log"
+        print(f"GPU {index} ({name}, {memory:.0f} GB): loading {model}{f', attempt {turn + 1} of {len(order)}' if turn else ''}. "
+              "The first time downloads the model and takes several minutes.", flush=True)
+        with open(log, "w") as output:
+            process = subprocess.Popen(commands[way], stdout=output, stderr=subprocess.STDOUT, env={**clean, **extra, "CUDA_VISIBLE_DEVICES": str(index)})
+        record.write_text(json.dumps({"pid": process.pid, "way": way, "commands": commands}))
+        if ready(port, lambda: process.poll() is None):
+            print(f"GPU {index}: ready.", flush=True)
+            return connect(way)
+        status = process.poll()
+        if status is None:
+            process.terminate()
+            try:
+                process.wait(60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+        record.unlink(missing_ok=True)
+        print(f"\n── {model} did not start on GPU {index} ({'no answer for 30 minutes' if status is None else f'exit status {status}'}). The cause: ──\n"
+              f"{explain(log)}\n── Full log: {Path(log).resolve()} ──\n", flush=True)
+        settle(index, before)
+    raise SystemExit(f"No model started on GPU {index}. The causes are above.")
 
 
 def main():
