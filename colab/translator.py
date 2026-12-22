@@ -15,6 +15,7 @@ import http.client
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -119,7 +120,7 @@ def split_long(text):
     return [*pieces, current] if current else pieces
 
 
-def make_chunks(segments):
+def make_chunks(segments, most=CHUNK):
     """Groups consecutive segments; a long paragraph becomes parts p12~1, p12~2, …"""
     parts = []
     for segment in segments:
@@ -128,7 +129,7 @@ def make_chunks(segments):
         parts += [(segment["id"] if len(pieces) == 1 else f"{segment['id']}~{n + 1}", piece) for n, piece in enumerate(pieces)]
     chunks, size = [[]], 0
     for part in parts:
-        if chunks[-1] and (size + len(part[1]) > CHUNK or len(chunks[-1]) >= 24):
+        if chunks[-1] and (size + len(part[1]) > most or len(chunks[-1]) >= 24):
             chunks.append([])
             size = 0
         chunks[-1].append(part)
@@ -180,6 +181,8 @@ class Refused(Exception):
 
 
 class Model:
+    chunk = CHUNK
+
     def __init__(self, endpoint, name, label, vllm, watch=False):
         self.endpoint, self.name, self.label, self.vllm = endpoint.rstrip("/"), name, label, vllm
         self.watch = watch  # Read along, and stop a model that is stuck. On a processor that saves many minutes.
@@ -217,6 +220,93 @@ class Model:
                 # Closing the connection stops the model. The segments before the one it was stuck in are kept.
                 return output[:max(output.rfind("<<"), 0)]
         raise ConnectionError("The model server closed the connection")
+
+
+class Gemma:
+    """Gemma 4 on Google's servers, through the free tier of the Gemini API. The key comes from GEMINI_API_KEY."""
+    chunk = 4800  # Larger parts than elsewhere: more context, and fewer of the day's requests.
+    minute = (28, 15000)  # Requests and tokens a minute, a little under the 30 and 16,000 reported for the free tier.
+
+    def __init__(self, key, name="gemma-4-26b-a4b-it", endpoint="https://generativelanguage.googleapis.com/v1beta"):
+        self.key, self.url, self.label = key, f"{endpoint.rstrip('/')}/models/{name}", f"google/{name}"
+        self.recent, self.until, self.lock = [], 0, threading.Lock()
+        self.answered = self.busy = 0
+
+    def call(self, suffix="", payload=None, timeout=240):
+        request = urllib.request.Request(self.url + suffix, data=json.dumps(payload).encode() if payload else None,
+                                         headers={"x-goog-api-key": self.key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+
+    def check(self):
+        """Why Google does not accept the key or the model, or None."""
+        try:
+            self.call(timeout=60)
+        except urllib.error.HTTPError as error:
+            if error.code in (400, 401, 403, 404):
+                return self.detail(error)[0]
+        except OSError:
+            pass  # Not reachable now; the requests try again.
+        return None
+
+    @staticmethod
+    def detail(error):
+        """The message of an error, how many seconds to wait, and whether the day's allowance is used up."""
+        text = error.read().decode("utf-8", "replace")
+        try:
+            message = json.loads(text)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            message = text
+        delay = re.search(r'"retryDelay":\s*"([\d.]+)s"', text)
+        return f"{message[:300]} ({error.code})", float(delay[1]) if delay else 0, bool(re.search(r"PerDay|quota_exceeded", text))
+
+    def wait(self, tokens):
+        """Waits until another request fits in the last minute's allowance."""
+        while True:
+            with self.lock:
+                now = time.time()
+                self.recent = [(at, size) for at, size in self.recent if now - at < 60]
+                room = len(self.recent) < self.minute[0] and (not self.recent or sum(size for _, size in self.recent) + tokens <= self.minute[1])
+                if now >= self.until and room:
+                    self.recent.append((now, tokens))
+                    return
+                pause = max(self.until - now, 0 if room else self.recent[0][0] + 60 - now, 0.05)
+            time.sleep(min(pause, 30))
+
+    def ask(self, system, user, temperature, limit, most=0):
+        payload = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
+                   "generationConfig": {"temperature": temperature, "topP": 0.8, "maxOutputTokens": limit, "thinkingConfig": {"thinkingLevel": "minimal"}}}
+        failures, until = 0, 0
+        while True:
+            self.wait((len(system) + len(user)) // 3)  # English has about four characters to a token.
+            try:
+                reply = self.call(":generateContent", payload)
+                break
+            except urllib.error.HTTPError as error:
+                message, delay, day = self.detail(error)
+                if error.code == 429:
+                    # The day's allowance comes back at midnight in California. Until then it asks every half hour.
+                    with self.lock:
+                        if self.until < time.time():
+                            self.until = time.time() + (1800 if day else delay + 1 if delay else 20)
+                            print("The free allowance for today is used up. Waiting for the next day." if day else
+                                  f"Google asked to slow down. Waiting {self.until - time.time():.0f} seconds.", flush=True)
+                    continue
+                if error.code in (400, 401, 403, 404):
+                    raise ConnectionError(f"Google did not accept the request: {message}") from None  # Not the sermon's fault.
+            except (OSError, http.client.HTTPException) as error:
+                message = str(error)
+            # The free servers are often too busy for a while (503), so it keeps trying for an hour.
+            failures, until = failures + 1, until or time.time() + 3600
+            if time.time() > until:
+                raise ConnectionError(f"Google did not answer for an hour: {message}")
+            with self.lock:
+                self.busy += 1
+            time.sleep(min(60, 4 * 1.5 ** failures) * random.uniform(0.6, 1.2))
+        with self.lock:
+            self.answered += 1
+        parts = ((reply.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        return "".join(part.get("text", "") for part in parts if not part.get("thought"))
 
 
 def parse(output, wanted):
@@ -302,7 +392,7 @@ class Worker:
                     cancelled.set()
 
     def translate(self, job, language, cancelled):
-        chunks = make_chunks(job["segments"])
+        chunks = make_chunks(job["segments"], self.model.chunk)
         tails = [""] + [chunk[-1][1] for chunk in chunks]
         futures = [self.pool.submit(translate_chunk, self.model, language, job["title"], chunk, tails[index], cancelled)
                    for index, chunk in enumerate(chunks)]
@@ -749,9 +839,10 @@ def main():
     parser.add_argument("site")
     parser.add_argument("--gpu", type=int, default=0)
     parser.add_argument("--cpu", action="store_true", help="use the processor instead of a GPU")
+    parser.add_argument("--gemini", action="store_true", help="use Gemma 4 on Google's servers, with the free key in GEMINI_API_KEY")
     parser.add_argument("--languages", default="", help="ISO 639-3 codes separated by commas; empty means wherever help is needed")
     parser.add_argument("--endpoint", help="an OpenAI-compatible server that is already running")
-    parser.add_argument("--model", help="model name on that server")
+    parser.add_argument("--model", help="model name on that server, or another hosted Gemma with --gemini")
     parser.add_argument("--vllm", action="store_true", help="the server at --endpoint is vLLM")
     parser.add_argument("--jobs", type=int, default=1, help="sermons at once with --endpoint")
     parser.add_argument("--requests", type=int, default=2, help="requests at once with --endpoint")
@@ -762,7 +853,16 @@ def main():
     if not re.fullmatch(r"(?:nw|an)_[a-f0-9]{64}", code):
         print("Get a worker code from your signed-in account.", flush=True)
         raise SystemExit(GIVE_UP)
-    if options.endpoint:
+    if options.gemini:
+        key = os.environ.get("GEMINI_API_KEY", "").strip()
+        model = Gemma(key, **{name: value for name, value in {"name": options.model, "endpoint": options.endpoint}.items() if value})
+        reason = model.check() if key else "GEMINI_API_KEY is not set"
+        if reason:
+            print(f"Gemma cannot be used: {reason}. A free key comes from https://aistudio.google.com/apikey", flush=True)
+            raise SystemExit(GIVE_UP)
+        jobs, requests = 3, 12  # An answer takes a while, so several are needed to use the allowance.
+        print(f"Translating with {model.label} on Google's free servers.", flush=True)
+    elif options.endpoint:
         model, jobs, requests = Model(options.endpoint, options.model, options.model, options.vllm), options.jobs, options.requests
     elif options.cpu:
         model, jobs, requests = serve_cpu(lambda: outdated(options.site, code))

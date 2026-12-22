@@ -59,6 +59,16 @@ Run the Windows command as SYSTEM, for example from a remote management tool. It
 - Together these computers hold at most 40 sermons, and 1,000 may wait for review; then they pause. The numbers are `maxAnonymous` in `translation-queue.mjs`.
 - They do not translate the interface, and their failures do not set a sermon aside for the others.
 
+### Gemma on Google's free servers
+
+The site can translate by itself with Gemma 4 26B through the free tier of the Gemini API. Create a key at https://aistudio.google.com/apikey in a project without billing, add `GEMINI_API_KEY=...` to the site's `.env` and restart the site. Python 3 must be installed on the server. `gemma.mjs` runs the same worker as everyone else, as a computer without an account, so its work waits under **Computers without an account**. Its messages start with `Gemma:` in the site's log.
+
+- It stays under the reported limits (30 requests and 16,000 tokens a minute), and waits when Google asks it to or the day's allowance is used up.
+- Google's free servers are often too busy (503). The worker keeps trying, and this never counts against a sermon.
+- `SPURGEON_GEMMA=0` turns it off without removing the key.
+
+To run it on another computer, set `GEMINI_API_KEY` there and start `launcher.py` with `--gemini`.
+
 ### Colab limits
 
 Google's [Colab FAQ](https://research.google.com/colaboratory/faq.html) lists running distributed computing workers among the activities it restricts on free runtimes, so a free session may be stopped. Paid compute units, Kaggle and your own GPU are the dependable choices.

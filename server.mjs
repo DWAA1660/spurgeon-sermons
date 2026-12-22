@@ -12,6 +12,7 @@ import { createNarrationQueue } from './narration-queue.mjs';
 import { createTranslationQueue } from './translation-queue.mjs';
 import { languageByCode } from './languages.mjs';
 import { createPodcast } from './podcast.mjs';
+import { startGemma } from './gemma.mjs';
 
 const root = fileURLToPath(new URL('./public/', import.meta.url));
 try { process.loadEnvFile(fileURLToPath(new URL('./.env', import.meta.url))); } catch {}
@@ -406,4 +407,9 @@ const server = createServer(async (request, response) => {
     else response.destroy();
   }
 });
-server.listen(port, host, () => console.log(`Spurgeon's Sermons at http://${host}:${server.address().port}`));
+server.listen(port, host, () => {
+  console.log(`Spurgeon's Sermons at http://${host}:${server.address().port}`);
+  // Only on the public site, so a copy on a developer's computer does not translate.
+  const key = process.env.GEMINI_API_KEY?.trim();
+  if (secure && key && process.env.SPURGEON_GEMMA !== '0') startGemma({ site: `http://127.0.0.1:${server.address().port}`, data, key });
+});

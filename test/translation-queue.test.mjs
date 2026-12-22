@@ -6,7 +6,9 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { startGemma } from '../gemma.mjs';
 import { createLibrarySearch } from '../library-search.mjs';
 import { createNarrationQueue } from '../narration-queue.mjs';
 import { createTranslationQueue, interfaceSlug } from '../translation-queue.mjs';
@@ -173,6 +175,98 @@ test('a worker without an account is limited and its work always waits for revie
   assert.equal((await call('admin/sample?account=0', { as: 2 })).slug, 'one');
   assert.deepEqual(await call('admin/trust', { as: 2, send: { account: 0 } }), { status: 200, trusted: false, published: 1 });
   await access(join(root, 'library', 'texts', 'spa', 'one.json'));
+});
+
+test('the Gemma API worker keeps to the free limits and does not blame a sermon for them', { skip: !python && 'Python is not installed' }, async t => {
+  const long = sermon('long', 6);
+  long.blocks[2].text = sentence.repeat(60).trim();
+  const { call, data, db, origin, root } = await site(t, [long]);
+  await copyFile(new URL('../colab/launcher.py', import.meta.url), join(data, 'launcher.py'));
+  let requests = 0;
+  const google = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const reply = (status, value) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+    if (req.headers['x-goog-api-key'] !== 'test-key') return reply(400, { error: { code: 400, message: 'API key not valid.' } });
+    if (req.method === 'GET') return reply(200, { name: 'models/gemma-4-26b-a4b-it' });
+    assert.equal(req.url, '/v1beta/models/gemma-4-26b-a4b-it:generateContent');
+    const { contents, systemInstruction, generationConfig } = JSON.parse(raw);
+    assert.equal(generationConfig.thinkingConfig.thinkingLevel, 'minimal');
+    if (++requests === 1) return reply(429, { error: { code: 429, message: 'Slow down', details: [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '0.5s' }] } });
+    if (requests === 2) return reply(503, { error: { code: 503, message: 'Overloaded' } });
+    const parts = contents[0].parts[0].text.split(/<<([a-z]+\d*(?:~\d+)?)>>\n/).slice(1);
+    let text = '';
+    for (let i = 0; i < parts.length; i += 2) {
+      const [id, english] = [parts[i], parts[i + 1].trim()];
+      text += `<<${id}>>\n${/interface/.test(systemInstruction.parts[0].text) ? english.replace(/(\{[a-z]\})|[a-z]+/gi, (word, hole) => hole || [...word].reverse().join('')) : translate({ id, text: english })}\n`;
+    }
+    reply(200, { candidates: [{ content: { parts: [{ text: 'Let me think.', thought: true }, { text }] } }] });
+  }).listen(0, '127.0.0.1');
+  await once(google, 'listening');
+  t.after(() => { google.close(); google.closeAllConnections(); });
+  const { code } = await call('code', { as: 2, send: {} });
+  const run = async key => {
+    const worker = spawn(python, ['-B', '-u', '-c', `
+import runpy, sys, time
+sleep = time.sleep
+time.sleep = lambda seconds: sleep(min(seconds, 0.6))
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")`, fileURLToPath(new URL('../colab/translator.py', import.meta.url)), origin, '--gemini', '--languages', 'spa',
+      '--endpoint', `http://127.0.0.1:${google.address().port}/v1beta`, '--limit', '2'], { env: { ...process.env, PYTHONUTF8: '1', GEMINI_API_KEY: key } });
+    let output = '';
+    for (const stream of [worker.stdout, worker.stderr]) stream.on('data', chunk => { output += chunk; });
+    worker.stdin.end(`${code}\n`);
+    const [status] = await once(worker, 'close');
+    return { status, output };
+  };
+  const wrong = await run('wrong-key');
+  assert.equal(wrong.status, 77, wrong.output);
+  assert.match(wrong.output, /API key not valid/);
+  assert.doesNotMatch(wrong.output, /wrong-key/);
+  const { output } = await run('test-key');
+  assert.match(output, /Google asked to slow down/, output);
+  assert.match(output, /Finished 2 sermons/, output);
+  const edition = JSON.parse(await readFile(join(root, 'library', 'texts', 'spa', 'long.json'), 'utf8'));
+  assert.equal(edition.model, 'google/gemma-4-26b-a4b-it');
+  assert.ok(edition.blocks[2].text.startsWith('El Señor es') && edition.blocks[2].text.length > 5000);
+  assert.equal(db.prepare('SELECT max(failures) AS failures FROM translation_job').get().failures, 0);
+});
+
+test('the site runs Gemma itself, and its work waits for review', { skip: !python && 'Python is not installed' }, async t => {
+  const { data, db, origin } = await site(t, [sermon('one')]);
+  const google = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const reply = (status, value) => res.writeHead(status, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
+    if (req.headers['x-goog-api-key'] !== 'test-key') return reply(400, { error: { code: 400, message: 'API key not valid.' } });
+    if (req.method === 'GET') return reply(200, {});
+    const parts = JSON.parse(raw).contents[0].parts[0].text.split(/<<([a-z]+\d*(?:~\d+)?)>>\n/).slice(1);
+    let text = '';
+    for (let i = 0; i < parts.length; i += 2) text += `<<${parts[i]}>>\n${translate({ id: parts[i], text: parts[i + 1].trim() })}\n`;
+    reply(200, { candidates: [{ content: { parts: [{ text }] } }] });
+  }).listen(0, '127.0.0.1');
+  await once(google, 'listening');
+  t.after(() => { google.close(); google.closeAllConnections(); });
+  const run = async (key, last, name = python) => {
+    let output = '';
+    let stop;
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(output)), 30000);
+      stop = startGemma({ site: origin, data, key, python: name, options: ['--languages', 'spa', '--limit', '1', '--endpoint', `http://127.0.0.1:${google.address().port}/v1beta`],
+        log: line => { output += `${line}\n`; if (last.test(line)) { clearTimeout(timer); resolve(); } } });
+    });
+    stop();
+    return output;
+  };
+  const wrong = await run('wrong-key', /Correct the problem/);
+  assert.match(wrong, /Gemma: Gemma cannot be used: API key not valid/);
+  assert.doesNotMatch(wrong, /wrong-key/);
+  assert.match(await run('test-key', /cannot run here/, 'no-such-python'), /Python is not installed/);
+  const output = await run('test-key', /the worker ended \(0\)/);
+  assert.match(output, /sent for review/, output);
+  assert.doesNotMatch(output, /test-key|an_[a-f0-9]{8}/);
+  assert.deepEqual({ ...db.prepare("SELECT state, owner, model FROM translation_job WHERE slug = 'one'").get() }, { state: 'review', owner: null, model: 'google/gemma-4-26b-a4b-it' });
+  await access(join(data, 'gemma', 'launcher.py'));
 });
 
 test('the GPU worker translates a sermon end to end', { skip: !python && 'Python is not installed' }, async t => {

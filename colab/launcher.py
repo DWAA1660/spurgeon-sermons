@@ -264,7 +264,7 @@ def main():
         if release.relaunch:
             again = True
             raise SystemExit(UPDATE)
-        if "--endpoint" in extra or "--cpu" in extra:
+        if {"--endpoint", "--cpu", "--gemini"} & set(extra):
             gpus = [None]
         else:
             if not options.no_install:
