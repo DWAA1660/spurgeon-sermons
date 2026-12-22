@@ -2,7 +2,7 @@ import { apiOrigin } from './config.js';
 import * as S from './store.js';
 import { BOOKS, bookFromSlug, hue, clock, cleanTitle, cover, dailyPick, dateString, escape, hoursLabel, issueNumber, minutes, parseScripture, preachingDate, preachingYear, locale, relativeTime, slugBook, testament, volumeCover, volumeName } from './data.js';
 import { createPlayer } from './player.js';
-import { chooseLanguage, isEnglish, language, languageList, startLanguage, t, titles } from './i18n.js';
+import { chooseLanguage, isEnglish, language, languageList, refreshTitles, startLanguage, t, titles } from './i18n.js';
 
 const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -462,6 +462,15 @@ async function updateLiveTranscript(force = false) {
   if (block) Object.assign($('#np-live-text'), { textContent: block.text, ...direction(text) });
 }
 
+// Redraws the page when newly published translations concern it, but never while something is being typed.
+const staleTitle = () => reading && JSON.stringify(titles[reading.id]) !== reading.titled;
+function titlesChanged() {
+  if (!document.body.classList.contains('ready') || (reading && !staleTitle())) return;
+  if (document.activeElement?.matches('input, textarea') || $$('textarea').some(field => field.value.trim())) return;
+  render({ keepScroll: true });
+}
+const checkTranslations = () => refreshTitles().then(changed => { if (changed || staleTitle()) titlesChanged(); });
+
 const direction = text => (text?.language === language.code ? { lang: language.tag, dir: language.dir } : { lang: 'en', dir: 'ltr' });
 
 // The reader's language when it has been translated, otherwise the English.
@@ -472,7 +481,8 @@ async function sermonText(id, code = textLanguage(id)) {
   const kept = local?.text && (local.text.language || 'eng') === code ? local.text : null;
   const text = kept || await S.content(`/library/texts/${code}/${id}.json`).catch(() => null) ||
     (code === 'eng' ? await S.content(`/library/sermons/${id}.json`).catch(() => null) : await sermonText(id, 'eng'));
-  if (text) {
+  // The English shown while a translation can't be reached is not kept in its place.
+  if (text && (text.language || 'eng') === code) {
     textCache.set(key, text);
     if (textCache.size > 12) textCache.delete(textCache.keys().next().value);
   }
@@ -1081,7 +1091,8 @@ async function sermonView(route, current) {
     if (tab === 'notes') drawNotes(id);
   };
   $$('[data-tab]').forEach(b => { b.onclick = () => showTab(b.dataset.tab); });
-  reading = { id, text: null, changed: false, showTab };
+  reading = { id, text: null, changed: false, showTab, titled: JSON.stringify(titles[id]) };
+  if (!titles[id]) checkTranslations();
   const text = await sermonText(id);
   if (current !== renderId) return;
   reading.text = text;
@@ -1768,6 +1779,7 @@ document.addEventListener('click', async event => {
           ? { title: 'Publish these translations?', body: `Everything waiting from ${gemma ? 'Gemma' : 'computers without an account'} will be published. What ${gemma ? 'it sends' : 'they send'} later waits again.`, confirm: 'Publish' }
           : { title: 'Approve this contributor?', body: 'Everything they have sent, and everything they send from now on, will be published.', confirm: 'Approve' })) return;
         const { published } = await S.request('/api/translation/admin/trust', { account: Number(target.dataset.account) });
+        await refreshTitles(true);
         toast(`Published ${published} translations`);
         return render({ keepScroll: true });
       }
@@ -1904,11 +1916,12 @@ window.addEventListener('online', () => { synchronize(); });
 window.addEventListener('pagehide', () => { saveReading(); player.report(true); flushTally(); synchronize(); });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { saveReading(); player.report(true); flushTally(); synchronize(); }
-  else { synchronize(); if (player.state.id) updatePlayerUI(); }
+  else { synchronize(); checkTranslations(); if (player.state.id) updatePlayerUI(); }
 });
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (settings.theme === 'system') applyTheme(); });
 setInterval(saveReading, 1500);
 setInterval(() => { if (email && !document.hidden) synchronize(); }, 60000);
+setInterval(() => { if (reading && (!titles[reading.id] || staleTitle()) && !document.hidden) checkTranslations(); }, 60000);
 setInterval(() => { if (player.state.sleepAt || player.playing) updatePlayerUI(); }, 1000);
 
 if (native && plugins.App) {
@@ -1954,7 +1967,7 @@ async function initialize() {
   personal = await S.profile(profileKey());
   adoptSyncedSettings();
   updateChrome();
-  const [catalog] = await Promise.all([loadCatalog(), loadAudioIndex(), startLanguage(() => { if (parseRoute().page !== 'sermon') render({ keepScroll: true }); })]);
+  const [catalog] = await Promise.all([loadCatalog(), loadAudioIndex(), startLanguage(titlesChanged)]);
   if (!catalog?.items) throw new Error('The sermon library couldn’t be loaded. Check your connection and try again.');
   setCatalog(catalog.items);
   downloaded = new Set((await S.listDownloads().catch(() => [])).filter(d => d.audio).map(d => d.id));

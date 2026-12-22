@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { strToU8, zipSync } from 'fflate';
+import { correctPassage } from './text-clean.mjs';
 
 function xml(value) {
   return String(value ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[&<>"']/g, mark => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[mark]);
@@ -14,7 +15,7 @@ export async function volumeEpub(root, volume) {
   const sermons = await Promise.all(entries.map(async entry => {
     if (!/^[a-z0-9-]+$/.test(entry.id)) throw new Error('Invalid catalog entry');
     const text = await readFile(join(library, 'sermons', `${entry.id}.json`), 'utf8').catch(error => error.code === 'ENOENT' ? null : Promise.reject(error));
-    return text ? JSON.parse(text) : null;
+    return text ? correctPassage(JSON.parse(text)) : null;
   }));
   if (sermons.some(sermon => !sermon)) return null;
   const heading = volume === null ? "Spurgeon's Sermons, Supplemental Collection" : `Spurgeon's Sermons, Volume ${volume}`;

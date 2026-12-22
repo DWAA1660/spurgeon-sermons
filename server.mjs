@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { createLibrarySearch } from './library-search.mjs';
 import { volumeEpub } from './epub.mjs';
+import { correctCatalog } from './text-clean.mjs';
 import { createNarrationQueue } from './narration-queue.mjs';
 import { createTranslationQueue } from './translation-queue.mjs';
 import { languageByCode } from './languages.mjs';
@@ -290,6 +291,24 @@ const podcast = createPodcast({ root, origin: (origin || `http://127.0.0.1:${por
 
 const mime = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.jpg': 'image/jpeg', '.png': 'image/png', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.mp3': 'audio/mpeg', '.zip': 'application/zip', '.txt': 'text/plain; charset=utf-8' };
 
+// The imported catalog stays as it is on disk; wrong Scripture passages are corrected as it is served.
+const correctionsFile = new URL('./text-repairs.json', import.meta.url);
+let servedCatalog = null;
+async function catalogFile(request, response) {
+  const file = resolve(root, 'library', 'catalog.json');
+  const [info, corrections] = await Promise.all([stat(file).catch(() => null), stat(correctionsFile)]);
+  if (!info?.isFile()) return json(response, 404, { error: 'Not available' });
+  if (servedCatalog?.modified !== info.mtimeMs) {
+    const text = JSON.stringify(correctCatalog(JSON.parse(await readFile(file, 'utf8'))));
+    servedCatalog = { modified: info.mtimeMs, body: Buffer.from(text), etag: `"${createHash('sha256').update(text).digest('hex').slice(0, 24)}"` };
+  }
+  const { body, etag } = servedCatalog;
+  const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache', ETag: etag, 'Last-Modified': new Date(Math.max(info.mtimeMs, corrections.mtimeMs)).toUTCString() };
+  if (request.headers['if-none-match'] === etag) return response.writeHead(304, headers).end();
+  response.writeHead(200, { ...headers, 'Content-Length': body.length });
+  response.end(request.method === 'HEAD' ? undefined : body);
+}
+
 async function staticFile(request, response, path) {
   const file = resolve(root, `.${path}`);
   if (!file.startsWith(root.endsWith(sep) ? root : root + sep)) return json(response, 404, { error: 'Not found' });
@@ -397,6 +416,7 @@ const server = createServer(async (request, response) => {
       const edition = await translation.english(cleaned[1]);
       return edition ? json(response, 200, edition, { 'Cache-Control': 'public, max-age=3600' }) : json(response, 404, { error: 'Not available' });
     }
+    if (path === '/library/catalog.json') return await catalogFile(request, response);
     if (path.startsWith('/library/') && !/^\/library\/(catalog\.json|sermons\/[a-z0-9-]+\.json|texts\/[a-z]{3}\/[a-z0-9-]+\.json)$/.test(path)) return json(response, 404, { error: 'Not found' });
     if (path.startsWith('/audio/') && !/^\/audio\/[a-z0-9-]+(?:\.preview)?\.(mp3|json)$/.test(path)) return json(response, 404, { error: 'Not found' });
     if (path.startsWith('/exports/') && path !== '/exports/spurgeons-sermons-epub-library.zip') return json(response, 404, { error: 'Not found' });

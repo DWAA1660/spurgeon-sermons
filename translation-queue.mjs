@@ -7,7 +7,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { cleanSermon, segmentsHash, segmentsOf } from './text-clean.mjs';
+import { cleanSermon, passages, segmentsHash, segmentsOf } from './text-clean.mjs';
 import { languageByCode, languages, segmentProblem, source } from './languages.mjs';
 import { workerFiles } from './worker-files.mjs';
 
@@ -125,7 +125,45 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
         insert.run(code, slug, edition.sourceHash, edition.model ?? null, edition.title ?? null, edition.subtitle ?? null, edition.scripture ?? null, Date.now());
       }
     }
+    await correctPassages();
     revisions.clear();
+  }
+
+  // Translations made before a wrong passage was corrected: the right numbers replace the wrong ones. Where the
+  // book itself was wrong, the translated reference is dropped and readers see the corrected one.
+  async function correctPassages() {
+    const numbers = reference => /\d[\d:., –-]*$/.exec(reference || '')?.[0];
+    const swap = (text, [before, after]) => {
+      const [from, to] = [numbers(before), numbers(after)];
+      if (!from || from === to || before.slice(0, -from.length) !== after.slice(0, -to.length)) return null;
+      const pattern = new RegExp(`(?<!\\d)${from.replace(/[.]/g, '\\.')}(?!\\d)`);
+      return pattern.test(text || '') ? text.replace(pattern, to) : null;
+    };
+    const find = db.prepare("SELECT lang, slug, state FROM translation_job WHERE slug = ? AND state IN ('published', 'review')");
+    const update = db.prepare('UPDATE translation_job SET source_hash = ?, scripture = ?, subtitle = ? WHERE lang = ? AND slug = ?');
+    for (const [slug, fix] of passages) {
+      const rows = find.all(slug);
+      if (!rows.length) continue;
+      const original = await readFile(join(library, 'sermons', `${slug}.json`), 'utf8').then(JSON.parse).catch(() => null);
+      if (!original) continue;
+      const [wrong, right] = [cleanSermon(original, { corrected: false }), cleanSermon(original)];
+      const [wrongHash, rightHash] = [wrong, right].map(edition => segmentsHash(segmentsOf(edition)));
+      for (const { lang, state } of rows) {
+        const path = file(state === 'published' ? texts : staging, lang, slug);
+        const edition = await readFile(path, 'utf8').then(JSON.parse).catch(() => null);
+        if (edition?.sourceHash !== wrongHash || wrongHash === rightHash) continue;
+        if (fix.from !== fix.to) edition.scripture = swap(edition.scripture, [fix.from, fix.to]);
+        if (!right.subtitle) edition.subtitle = null;
+        for (const pair of fix.printed || []) {
+          const index = right.blocks.findIndex((block, at) => block.text !== wrong.blocks[at].text && block.text.includes(pair[1]));
+          const text = swap(edition.blocks[index]?.text, pair);
+          if (text) edition.blocks[index].text = text;
+        }
+        edition.sourceHash = rightHash;
+        await save(path, edition);
+        update.run(rightHash, edition.scripture, edition.subtitle, lang, slug);
+      }
+    }
   }
 
   function publicLanguage(language, totals = {}) {

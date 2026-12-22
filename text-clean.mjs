@@ -16,6 +16,19 @@ const books = 'Genesis|Gen|Exodus|Exod|Ex|Leviticus|Lev|Numbers|Num|Deuteronomy|
 const romanReference = new RegExp(`\\b(${books})(\\.?) ([ivxlc]+)[.,:]? ?(?=\\d)`, 'g');
 const joinedReference = new RegExp(`\\b(${books})(?=\\d+(?::\\d|\\.?$|\\.))`, 'gi');
 
+// Passages the source catalog or the printed page got wrong, each checked against the King James text:
+// "from" is the catalog's reference, "to" the right one, and "printed" what to change in the sermon's opening.
+export const passages = new Map(Object.entries(repairs.passages));
+export function correctPassage(item) {
+  const fix = passages.get(item.id);
+  if (!fix || (item.scripture ?? null) !== fix.from) return item;
+  // A few subtitles are only the same reference again.
+  const subtitle = item.subtitle && /^(?:[123] )?[A-Z][a-z. A-Z]* [ivxlc]+\. \d+\.?$/.test(item.subtitle) ? null : item.subtitle;
+  return { ...item, subtitle, scripture: fix.to };
+}
+export const correctCatalog = catalog => ({ ...catalog, items: catalog.items.map(correctPassage) });
+const exactly = reference => new RegExp(`${reference.replace(/[.]/g, '\\.')}(?!\\d)`);
+
 export function romanToNumber(roman) {
   const values = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 };
   const upper = roman.toUpperCase();
@@ -111,7 +124,8 @@ function wordUsage(blocks) {
 
 // role: 'front' (number, date, place), 'text' (the Scripture text), 'section' (a numbered division),
 // 'exposition' (heading of the printed Bible exposition), 'back' (hymns and readings) or 'body'.
-export function cleanSermon(sermon) {
+export function cleanSermon(source, { corrected = true } = {}) {
+  const sermon = corrected ? correctPassage(source) : source;
   const title = cleanTitle(sermon.title);
   const blocks = [];
   const own = repairs.sermons[sermon.id] || [];
@@ -134,6 +148,10 @@ export function cleanSermon(sermon) {
       else if (text.length < 400 && backMatter.test(text)) entry.role = 'back';
     }
     blocks.push(entry);
+  }
+  if (corrected) for (const [before, after] of passages.get(sermon.id)?.printed || []) {
+    const block = blocks.slice(0, 12).find(({ text }) => exactly(before).test(text));
+    if (block) block.text = block.text.replace(exactly(before), after);
   }
   return {
     schemaVersion: 1, id: sermon.id, language: 'eng', title,

@@ -106,6 +106,20 @@ async function load(key, path, use) {
   await fresh.then(use).catch(() => {});
 }
 
+// The list of translated sermons decides whether a page is shown in the reader's language, and sermons are
+// published at any time. Resolves to whether the list changed.
+let titlesChecked = 0;
+export async function refreshTitles(now = false) {
+  if (isEnglish() || (!now && Date.now() - titlesChecked < 30000)) return false;
+  titlesChecked = Date.now();
+  const reply = await S.content(`/api/translation/titles/${language.code}?at=${titlesChecked}`).catch(() => null);
+  if (!reply?.titles) return false;
+  const changed = JSON.stringify(reply.titles) !== JSON.stringify(titles);
+  titles = reply.titles;
+  if (changed) S.saveDownload(`spurgeon-titles-${language.code}`, { text: reply }).catch(() => {});
+  return changed;
+}
+
 export async function startLanguage(onTitles) {
   if (!localStorage.getItem('spurgeon-language')) {
     // First visit: follow the browser if the interface exists in its language.
@@ -118,12 +132,13 @@ export async function startLanguage(onTitles) {
     }
   }
   if (isEnglish()) return;
+  const key = `spurgeon-titles-${language.code}`;
+  const stored = await S.download(key).then(record => record?.text?.titles).catch(() => null);
+  if (stored) titles = stored;
+  const fresh = refreshTitles(true);
+  if (stored) fresh.then(changed => { if (changed) onTitles(); });
   await Promise.all([
+    stored ? null : fresh,
     load(`spurgeon-interface-${language.code}`, `/library/texts/${language.code}/site-interface.json`, edition => { if (edition?.strings) useWords(edition.strings); }),
-    load(`spurgeon-titles-${language.code}`, `/api/translation/titles/${language.code}`, (reply, later) => {
-      const changed = later && Object.keys(reply.titles).length !== Object.keys(titles).length;
-      titles = reply.titles;
-      if (changed) onTitles();
-    }),
   ]);
 }

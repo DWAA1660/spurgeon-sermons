@@ -1,8 +1,9 @@
 // Builds the web assets bundled into the Android and iOS apps (www/).
 // The apps stream audio and sync accounts through the public website origin.
-import { cp, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { resolve, sep } from 'node:path';
+import { correctCatalog } from '../text-clean.mjs';
 
 const source = new URL('../public/', import.meta.url);
 const target = new URL('../www/', import.meta.url);
@@ -27,4 +28,6 @@ for (const path of ['library/catalog.json', ...extras]) {
     console.warn(`Skipped missing ${path}`);
   });
 }
+const catalog = new URL('library/catalog.json', target);
+await readFile(catalog, 'utf8').then(text => writeFile(catalog, JSON.stringify(correctCatalog(JSON.parse(text)))), error => { if (error.code !== 'ENOENT') throw error; });
 console.log(`Built www/ for ${origin || 'a same-origin server'}${bundleAllText ? ' with all sermon texts' : ''}.`);

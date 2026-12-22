@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { cleanTitle } from './text-clean.mjs';
+import { cleanTitle, correctCatalog } from './text-clean.mjs';
 
 const firstDay = Date.UTC(2016, 0, 1, 12);
 const day = 24 * 60 * 60 * 1000;
@@ -17,7 +17,7 @@ const csv = value => /[",\n\r]/.test(value ?? '') ? `"${String(value).replaceAll
 const clock = seconds => [seconds / 3600, seconds / 60 % 60, seconds % 60].map(part => String(Math.floor(part)).padStart(2, '0')).join(':');
 
 export async function podcastEpisodes(root, origin, audio) {
-  const { items } = JSON.parse(await readFile(join(root, 'library', 'catalog.json'), 'utf8'));
+  const { items } = correctCatalog(JSON.parse(await readFile(join(root, 'library', 'catalog.json'), 'utf8')));
   const episodes = await Promise.all(items.map(async (item, index) => {
     if (!audio[item.id]) return null;
     const file = await stat(join(root, 'audio', `${item.id}.mp3`)).catch(() => null);

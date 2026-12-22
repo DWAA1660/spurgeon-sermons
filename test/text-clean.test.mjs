@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { cleanSermon, cleanText, romanToNumber, segmentsHash, segmentsOf } from '../text-clean.mjs';
+import { cleanSermon, cleanText, correctCatalog, correctPassage, passages, romanToNumber, segmentsHash, segmentsOf } from '../text-clean.mjs';
 
 test('repairs import and scanning damage without touching sound text', () => {
   const cases = [
@@ -61,4 +61,21 @@ test('turns small-capital openings into ordinary words but keeps names and the d
 test('separates words the scan ran together and leaves real compounds alone', () => {
   assert.equal(cleanText('He came andput it ofscripture; OLORD, help'), 'He came and put it of scripture; O LORD, help');
   for (const word of ['sawdust', 'themselves', 'often', 'Andrew', 'willing', 'within', 'Justin', 'godfather', 'notice', 'areas']) assert.equal(cleanText(word), word);
+});
+
+test('corrects passages the catalog or the printed page got wrong, and leaves the rest alone', () => {
+  const block = text => ({ id: 'p1', type: 'paragraph', text });
+  const baptism = { id: 'christian-baptism', title: 'Christian Baptism', scripture: 'Joel 2:12', blocks: [block('"Buried with Him in Baptism." Colossians 2:12.')] };
+  assert.equal(cleanSermon(baptism).scripture, 'Colossians 2:12');
+  assert.equal(baptism.scripture, 'Joel 2:12', 'the imported sermon is not modified');
+  const rock = { id: 'god-alone-the-salvation-of-his-people', title: 'God Alone', scripture: 'Psalms 92:2', blocks: [block('"He only is my rock and my salvation."—Psalm xcii. 2.')] };
+  assert.equal(cleanSermon(rock).scripture, 'Psalms 62:2');
+  assert.match(cleanSermon(rock).blocks[0].text, /Psalm 62:2\.$/);
+  assert.match(cleanSermon(rock, { corrected: false }).blocks[0].text, /Psalm 92:2\.$/);
+  assert.equal(correctPassage({ id: 'christian-baptism', scripture: 'Colossians 2:12' }).scripture, 'Colossians 2:12', 'a corrected import is kept');
+  assert.deepEqual(correctCatalog({ items: [{ id: 'other', scripture: 'Joel 2:12' }] }).items, [{ id: 'other', scripture: 'Joel 2:12' }]);
+  for (const [id, fix] of passages) {
+    assert.match(fix.to, /^(?:[123] )?[A-Z][A-Za-z ]+ \d+:\d+(?:–\d+)?$/, id);
+    assert.ok(fix.from !== fix.to || fix.printed, `${id} changes something`);
+  }
 });

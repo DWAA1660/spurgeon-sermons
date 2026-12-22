@@ -13,6 +13,7 @@ import { startGemma } from '../gemma.mjs';
 import { createLibrarySearch } from '../library-search.mjs';
 import { createNarrationQueue } from '../narration-queue.mjs';
 import { createTranslationQueue, interfaceSlug } from '../translation-queue.mjs';
+import { cleanSermon, segmentsHash, segmentsOf } from '../text-clean.mjs';
 import { languageByCode, languages, scriptPattern, segmentProblem } from '../languages.mjs';
 
 const python = ['python3', 'python'].find(name => { try { execFileSync(name, ['--version'], { stdio: 'ignore' }); return true; } catch { return false; } });
@@ -357,4 +358,27 @@ test('the GPU worker translates a sermon end to end', { skip: !python && 'Python
   assert.ok(edition.blocks[2].text.startsWith('El Señor es') && edition.blocks[2].text.length > 5000);
   const strings = JSON.parse(await readFile(join(root, 'library', 'texts', 'spa', `${interfaceSlug}.json`), 'utf8')).strings;
   assert.equal(Object.keys(strings).length, JSON.parse(await readFile(new URL('../public/i18n/source.json', import.meta.url), 'utf8')).length);
+});
+
+test('existing translations of a sermon with a wrong passage are corrected once', async t => {
+  const rock = { id: 'god-alone-the-salvation-of-his-people', title: 'God Alone', scripture: 'Psalms 92:2', blocks: [{ id: 'p1', type: 'paragraph', text: '"He only is my rock and my salvation."—Psalm 92:2.' }, { id: 'p2', type: 'paragraph', text: sentence }] };
+  const baptism = { id: 'christian-baptism', title: 'Christian Baptism', scripture: 'Joel 2:12', blocks: [{ id: 'p1', type: 'paragraph', text: '"Buried with Him in Baptism." Colossians 2:12.' }] };
+  const { call, queue, root } = await site(t, [rock, baptism, sermon('other')]);
+  const folder = join(root, 'library', 'texts', 'spa');
+  await mkdir(folder, { recursive: true });
+  const store = (source, scripture, blocks) => writeFile(join(folder, `${source.id}.json`), JSON.stringify({
+    id: source.id, language: 'spa', title: 'Título', scripture, model: 'test', sourceHash: segmentsHash(segmentsOf(cleanSermon(source, { corrected: false }))),
+    blocks: blocks.map((text, index) => ({ id: `p${index + 1}`, text })),
+  }));
+  await store(rock, 'Salmos 92:2', ['«Él solo es mi roca.»—Salmo 92:2.', 'Texto.']);
+  await store(baptism, 'Joel 2:12', ['«Sepultados con Él.» Colosenses 2:12.']);
+  await queue.adopt();
+  await queue.adopt();
+  const read = async id => JSON.parse(await readFile(join(folder, `${id}.json`), 'utf8'));
+  const { titles } = await call('titles/spa');
+  assert.equal(titles[rock.id][1], 'Salmos 62:2');
+  assert.equal((await read(rock.id)).blocks[0].text, '«Él solo es mi roca.»—Salmo 62:2.');
+  assert.equal((await read(rock.id)).sourceHash, segmentsHash(segmentsOf(cleanSermon(rock))));
+  assert.equal(titles[baptism.id][1], null, 'a wrong book falls back to the corrected English reference');
+  assert.equal((await read(baptism.id)).blocks[0].text, '«Sepultados con Él.» Colosenses 2:12.');
 });
