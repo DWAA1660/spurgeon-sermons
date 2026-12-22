@@ -149,6 +149,32 @@ test('a background code is for administrators, outlives the ordinary code and ca
   assert.equal((await call('claim', { code, send: {} })).status, 401);
 });
 
+test('a worker without an account is limited and its work always waits for review', async t => {
+  const { call, db, root } = await site(t, [sermon('one', 2), sermon('two', 2), sermon('three', 2)]);
+  const [first, second] = ['an_' + 'a'.repeat(64), 'an_' + 'b'.repeat(64)];
+  const claim = code => call('claim', { code, send: { languages: ['spa'], limit: 12 } });
+  assert.equal((await call('claim', { code: 'an_short', send: {} })).status, 401);
+  const [a, b] = [await claim(first), await claim(second)];
+  assert.deepEqual([a, b].map(reply => reply.jobs.map(job => job.slug)), [['one'], ['two']], 'one sermon each, and never the interface');
+  const finish = (code, job) => call(`jobs/spa/${job.slug}/complete`, { code, send: { lease: job.lease, model: 'test/model', segments: answer(job) } });
+  assert.equal((await finish(second, a.jobs[0])).status, 409, 'another worker cannot finish it');
+  assert.equal((await finish(first, a.jobs[0])).state, 'review');
+  await assert.rejects(access(join(root, 'library', 'texts', 'spa', 'one.json')));
+  // Failing keeps the sermon away from anonymous workers only.
+  const fail = (code, job) => call(`jobs/spa/${job.slug}/release`, { code, send: { lease: job.lease, reason: 'bad' } });
+  await fail(second, b.jobs[0]);
+  await fail(second, (await claim(second)).jobs[0]);
+  assert.equal((await claim(second)).jobs[0].slug, 'three');
+  assert.equal(db.prepare("SELECT failures FROM translation_job WHERE slug = 'two'").get().failures, 0);
+  const { code } = await call('code', { as: 1, send: {} });
+  assert.ok((await claim(code)).jobs.some(job => job.slug === 'two'));
+  const status = await call('admin/status', { as: 2 });
+  assert.deepEqual([status.contributors[0].id, status.contributors[0].review, status.contributors[0].trusted], [0, 1, false]);
+  assert.equal((await call('admin/sample?account=0', { as: 2 })).slug, 'one');
+  assert.deepEqual(await call('admin/trust', { as: 2, send: { account: 0 } }), { status: 200, trusted: false, published: 1 });
+  await access(join(root, 'library', 'texts', 'spa', 'one.json'));
+});
+
 test('the GPU worker translates a sermon end to end', { skip: !python && 'Python is not installed' }, async t => {
   const long = sermon('long', 6);
   long.blocks[2].text = sentence.repeat(60).trim();

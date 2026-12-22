@@ -730,7 +730,7 @@ def main():
     parser.add_argument("--python", default=sys.executable, help="Python that has vLLM installed")
     options = parser.parse_args()
     code = sys.stdin.readline().strip()
-    if not re.fullmatch(r"nw_[a-f0-9]{64}", code):
+    if not re.fullmatch(r"(?:nw|an)_[a-f0-9]{64}", code):
         print("Get a worker code from your signed-in account.", flush=True)
         raise SystemExit(GIVE_UP)
     if options.endpoint:

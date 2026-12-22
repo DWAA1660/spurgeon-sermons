@@ -1201,10 +1201,10 @@ async function translationsView(_, current) {
   const review = status?.contributors.filter(person => person.review || person.trusted || person.active) || [];
   target.innerHTML = `
     ${status ? `<section class="panel"><h2>Contributors</h2><p class="muted small">Translations from a new contributor wait here until you approve them. Read a sample first.</p>
-      ${review.length ? review.map(person => `<div class="setting"><span><bdi data-verbatim>${escape(person.email)}</bdi><small class="muted block-small">${person.review} waiting · ${person.published} published · ${person.active} in progress</small></span><span class="btn-row">${person.review ? `<button type="button" class="btn ghost sm" data-action="translation-sample" data-account="${person.id}">Read a sample</button><button type="button" class="btn ghost sm" data-action="translation-reject" data-account="${person.id}">Discard</button>` : ''}${person.trusted ? '<span class="pill">Approved</span>' : `<button type="button" class="btn primary sm" data-action="translation-trust" data-account="${person.id}">Approve</button>`}</span></div>`).join('') : '<p class="muted">Nobody has contributed yet.</p>'}
+      ${review.length ? review.map(person => `<div class="setting"><span><bdi data-verbatim>${escape(person.email)}</bdi><small class="muted block-small">${person.review} waiting · ${person.published} published · ${person.active} in progress</small></span><span class="btn-row">${person.review ? `<button type="button" class="btn ghost sm" data-action="translation-sample" data-account="${person.id}">Read a sample</button><button type="button" class="btn ghost sm" data-action="translation-reject" data-account="${person.id}">Discard</button>` : ''}${person.trusted ? '<span class="pill">Approved</span>' : `<button type="button" class="btn primary sm" data-action="translation-trust" data-account="${person.id}">${person.id ? 'Approve' : 'Publish these'}</button>`}</span></div>`).join('') : '<p class="muted">Nobody has contributed yet.</p>'}
       ${status.failed.length ? `<p class="muted small">${status.failed.length} sermons were set aside after repeated failures. <button type="button" class="link" data-action="translation-retry">Try them again</button></p>` : ''}</section>` : ''}
     ${native ? '' : `<section class="panel"><h2>Help translate</h2><p class="muted">Lend a GPU with the Colab notebook, or a Windows or Linux computer without one by pasting a single command. You need an account so the work can be coordinated.</p>
-      <div class="btn-row">${email ? `<button type="button" class="btn primary" data-action="translation-code">Generate worker code</button><a class="btn ghost" href="/api/translation/notebook" download>${icon('download')} Download the Colab notebook</a>` : '<a class="btn primary" href="#account">Sign in to help</a>'}</div></section>`}
+      <div class="btn-row">${email ? `<button type="button" class="btn primary" data-action="translation-code">Generate worker code</button><a class="btn ghost" href="/api/translation/notebook" download>${icon('download')} Download the Colab notebook</a>` : '<a class="btn primary" href="#account">Sign in to help</a>'}<button type="button" class="btn ghost" data-action="anonymous-worker" data-verbatim>Help without an account</button></div></section>`}
     ${status && !native ? `<section class="panel" data-verbatim><h2>Background workers</h2><p class="muted">Install a worker on computers you manage. It starts with the computer, shows no window and needs no one signed in.</p>
       <div class="btn-row"><button type="button" class="btn primary" data-action="background-code">Generate background code</button><button type="button" class="btn ghost" data-action="background-revoke">Revoke</button></div></section>` : ''}
     <section class="panel"><h2>Progress</h2><div class="language-list">${translated.map(entry => `<div class="language-row"><span><strong data-verbatim lang="${entry.tag}" dir="${entry.dir}">${escape(entry.name)}</strong> <small class="muted" data-verbatim>${escape(entry.english)}</small></span><small>${entry.sermons.toLocaleString()} of ${total.toLocaleString()}</small>${progressBar(entry.sermons, total)}</div>`).join('')}</div></section>`;
@@ -1386,6 +1386,14 @@ async function workerCode(kind) {
     ${copyField('For the Colab notebook', code)}
     ${kind === 'translation' ? `${copyField('For a Windows computer: paste into PowerShell', windowsCommand(`-Code ${code}`))}${copyField('For a Linux computer: paste into a terminal', linuxCommand(code))}
     <p class="muted small">These two use the processor. They need 8 GB of free memory and download 7 GB, or 32 GB for the better model when 22 GB of memory is free. Press Ctrl+C to stop.</p>` : ''}`);
+}
+
+function anonymousWorker() {
+  codeSheet(`<div data-verbatim><h2 id="sheet-title">Help without an account</h2>
+    <p class="muted">Your computer’s translations are checked before they appear on the site.</p>
+    ${copyField('Windows: paste into PowerShell', windowsCommand('-Anonymous'))}
+    ${copyField('Linux: paste into a terminal', linuxCommand('anonymous'))}
+    <p class="muted small">Works on the processor until you press Ctrl+C. Needs 8 GB of free memory and downloads 7 GB, or 32 GB when 22 GB of memory is free. Run as SYSTEM or root, it installs a background worker.</p></div>`);
 }
 
 async function backgroundCode() {
@@ -1746,6 +1754,7 @@ document.addEventListener('click', async event => {
       case 'sync-now': await synchronize(); toast(needsSignIn ? 'Sign in again to sync' : 'Synced'); return render({ keepScroll: true });
       case 'narration-code': return await workerCode('narration');
       case 'translation-code': return await workerCode('translation');
+      case 'anonymous-worker': return anonymousWorker();
       case 'background-code': return await backgroundCode();
       case 'background-revoke':
         if (await confirmSheet({ title: 'Revoke the background code', body: 'Background workers stop translating until you install them again with a new code.', confirm: 'Revoke code', danger: true })) {
@@ -1755,7 +1764,9 @@ document.addEventListener('click', async event => {
         return;
       case 'translation-sample': return await translationSample(target.dataset.account);
       case 'translation-trust': {
-        if (!await confirmSheet({ title: 'Approve this contributor?', body: 'Everything they have sent, and everything they send from now on, will be published.', confirm: 'Approve' })) return;
+        if (!await confirmSheet(target.dataset.account === '0'
+          ? { title: 'Publish these translations?', body: 'Everything waiting from computers without an account will be published. What they send later waits again.', confirm: 'Publish' }
+          : { title: 'Approve this contributor?', body: 'Everything they have sent, and everything they send from now on, will be published.', confirm: 'Approve' })) return;
         const { published } = await S.request('/api/translation/admin/trust', { account: Number(target.dataset.account) });
         toast(`Published ${published} translations`);
         return render({ keepScroll: true });

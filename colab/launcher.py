@@ -247,7 +247,7 @@ def main():
     parser.add_argument("--no-install", action="store_true", help="the packages are already installed")
     options, extra = parser.parse_known_args()
     code = sys.stdin.readline().strip()
-    if not re.fullmatch(r"nw_[a-f0-9]{64}", code):
+    if not re.fullmatch(r"(?:nw|an)_[a-f0-9]{64}", code):
         say("Get a worker code from your signed-in account.")
         raise SystemExit(GIVE_UP)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

@@ -7,6 +7,7 @@
 # it installs a service named spurgeon-translation that starts with the computer. The service runs as its own
 # user with few rights, because the worker updates itself from the site.
 #
+#   anonymous           in place of the code; an administrator of the site reviews the translations
 #   languages=spa,por   only these languages
 #   folder=/mnt/big     keep the model on another disk
 #   remove              (as root) stop and delete the background worker and its files
@@ -21,6 +22,8 @@ main() {
   for word in "$@"; do
     case "$word" in
       nw_*) code=$word ;;
+      # Made up here. It tells this computer's work apart from that of others and gives access to nothing else.
+      anonymous) code=an_$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n') ;;
       languages=*) languages=${word#languages=} ;;
       folder=*) folder=${word#folder=} ;;
       background | remove) mode=$word ;;

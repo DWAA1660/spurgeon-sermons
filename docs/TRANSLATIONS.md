@@ -51,6 +51,14 @@ Run the Windows command as SYSTEM, for example from a remote management tool. It
 - The log is `work/worker.log`. Running the command again with a new code updates the installation. `-Remove` (Linux: `remove`) deletes it all.
 - Each computer downloads the model once. Start with one or two before a whole building.
 
+### Without an account
+
+`-Anonymous` (Linux: `anonymous`) replaces the worker code, for a person or for unattended computers. Such a computer makes up its own identity, which only keeps its leases apart. Because anyone can do this:
+
+- Its translations always wait for an administrator, who finds them on the Translations page under **Computers without an account**. **Publish these** publishes what is waiting and nothing later.
+- Together these computers hold at most 40 sermons, and 1,000 may wait for review; then they pause. The numbers are `maxAnonymous` in `translation-queue.mjs`.
+- They do not translate the interface, and their failures do not set a sermon aside for the others.
+
 ### Colab limits
 
 Google's [Colab FAQ](https://research.google.com/colaboratory/faq.html) lists running distributed computing workers among the activities it restricts on free runtimes, so a free session may be stopped. Paid compute units, Kaggle and your own GPU are the dependable choices.

@@ -78,7 +78,7 @@ def main():
         code = (HERE / "code.txt").read_text().strip()
     else:
         code = (os.environ.pop("SPURGEON_CODE", "") or ask()).strip()
-    if not re.fullmatch(r"nw_[a-f0-9]{64}", code):
+    if not re.fullmatch(r"(?:nw|an)_[a-f0-9]{64}", code):
         raise SystemExit("That is not a worker code. Generate one on the Translations page.")
     alone = socket.socket()
     try:

@@ -6,12 +6,13 @@
 # administrator, it installs a scheduled task named "Spurgeon Translation" that starts with the computer.
 # The task runs as LOCAL SERVICE, an account with few rights, because the worker updates itself from the site.
 #
+#   -Anonymous           without a worker code; an administrator of the site reviews the translations
 #   -Languages spa,por   only these languages
 #   -Folder D:\          keep the model on another disk
 #   -Remove              stop and delete the background worker and its files
 #
 # Plain ASCII, and nothing newer than Windows PowerShell 5.1.
-param([string]$Code = '', [string]$Languages = '', [string]$Folder = '', [switch]$Background, [switch]$Remove)
+param([string]$Code = '', [string]$Languages = '', [string]$Folder = '', [switch]$Anonymous, [switch]$Background, [switch]$Remove)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -76,9 +77,15 @@ if ($Remove) {
   return
 }
 
+if ($Anonymous) {
+  # Made up here. It tells this computer's work apart from that of others and gives access to nothing else.
+  $bytes = New-Object byte[] 32
+  [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+  $Code = 'an_' + (-join ($bytes | ForEach-Object { $_.ToString('x2') }))
+}
 $Code = $Code.Trim()
 if (-not $Code -and -not $Background) { $Code = (Read-Host 'Paste your worker code and press Enter').Trim() }
-if ($Code -notmatch '^nw_[a-f0-9]{64}$') { throw 'That is not a worker code. Generate one on the Translations page.' }
+if ($Code -notmatch '^(nw|an)_[a-f0-9]{64}$') { throw 'That is not a worker code. Generate one on the Translations page.' }
 try { Invoke-RestMethod -Uri "$site/api/translation/worker" -Headers @{ Authorization = "Bearer $Code" } | Out-Null }
 catch { throw "The site did not accept the worker code. It may have expired or been replaced. ($($_.Exception.Message))" }
 

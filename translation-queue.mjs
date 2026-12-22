@@ -14,6 +14,8 @@ import { workerFiles } from './worker-files.mjs';
 const leaseTime = 20 * 60 * 1000;
 const maxFailures = 3;
 const maxLeases = 96;
+// Together, workers without an account can hold and submit this much. More waits until an administrator has reviewed it.
+const maxAnonymous = { leases: 40, review: 1000, failures: 2 };
 export const interfaceSlug = 'site-interface';
 const slugPattern = /^[a-z0-9-]{1,180}$/;
 const fail = (status, message) => Object.assign(new Error(message), { status });
@@ -54,6 +56,11 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
   const liveGrants = db.prepare('SELECT digest FROM narration_grant WHERE expires > :now UNION ALL SELECT digest FROM background_grant WHERE expires > :now');
   const isTrusted = db.prepare('SELECT 1 FROM translation_trust WHERE account = ?');
   const revisions = new Map();
+  const anonymousJobs = db.prepare("SELECT coalesce(sum(state = 'leased' AND lease_until > ?), 0) AS leases, coalesce(sum(state = 'review'), 0) AS review FROM translation_job WHERE grant LIKE 'anon:%'");
+  // Sermons that anonymous workers failed at. They are left to the others, and not set aside for everyone.
+  const anonymousFailures = new Map();
+  // The jobs of one contributor. Account 0 stands for everyone without an account.
+  const from = account => account === 0 ? { where: "grant LIKE 'anon:%'", values: [] } : { where: 'owner = ?', values: [account] };
 
   let catalogCache = null;
   async function catalog() {
@@ -136,7 +143,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
   async function claimNow(grant, input) {
     const wanted = input?.languages;
     if (wanted !== undefined && (!Array.isArray(wanted) || wanted.length > languages.length || !wanted.every(code => languageByCode.has(code)))) throw fail(400, 'Unknown language');
-    const limit = Math.min(12, Math.max(1, Number(input?.limit) || 1));
+    const limit = grant.anonymous ? 1 : Math.min(12, Math.max(1, Number(input?.limit) || 1));
     const items = await catalog();
     const strings = await interfaceSegments();
     const stringsHash = segmentsHash(strings);
@@ -148,16 +155,21 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       .map(language => ({ language, closed: closed.get(language.code) || 0 }))
       .sort((x, y) => x.language.wave - y.language.wave || x.closed - y.closed);
     const remaining = candidates.reduce((sum, entry) => sum + Math.max(0, items.length - entry.closed), 0);
+    if (grant.anonymous) {
+      const held = anonymousJobs.get(now);
+      if (held.leases >= maxAnonymous.leases || held.review >= maxAnonymous.review || activeLeases.get(grant.digest, now).count >= 2) return { jobs: [], remaining, language: null };
+    }
     const blocked = row => row && (['published', 'review'].includes(row.state) || row.failures >= maxFailures ||
-      (row.state === 'leased' && row.lease_until > now && live.has(row.grant)));
+      (row.state === 'leased' && row.lease_until > now && (live.has(row.grant) || row.grant?.startsWith('anon:'))));
     for (const { language } of candidates) {
       const rows = new Map(listJobs.all(language.code).map(row => [row.slug, row]));
       const site = rows.get(interfaceSlug);
       const open = [];
       // The interface comes first, and again when its English wording changes.
-      if (!blocked(site) || (site.state === 'published' && site.source_hash !== stringsHash)) open.push(interfaceSlug);
+      if (!grant.anonymous && (!blocked(site) || (site.state === 'published' && site.source_hash !== stringsHash))) open.push(interfaceSlug);
       for (const { id } of items) {
         if (open.length >= limit) break;
+        if (grant.anonymous && anonymousFailures.get(`${language.code}/${id}`) >= maxAnonymous.failures) continue;
         if (!blocked(rows.get(id))) open.push(id);
       }
       const jobs = [];
@@ -218,7 +230,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       license: 'https://creativecommons.org/publicdomain/zero/1.0/',
       blocks: work.edition.blocks.map(block => ({ ...block, text: result[block.id] })),
     } : { ...common, title: null, strings: Object.fromEntries(work.segments.map(({ id, text }) => [text, result[id]])) };
-    const publish = grants.isAdmin({ id: grant.account }) || Boolean(isTrusted.get(grant.account));
+    const publish = !grant.anonymous && (grants.isAdmin({ id: grant.account }) || Boolean(isTrusted.get(grant.account)));
     await save(file(publish ? texts : staging, lang, slug), edition);
     // The lease may have lapsed while the file was being written.
     heldJob(grant, lang, slug, input.lease);
@@ -229,7 +241,8 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
   }
 
   async function publishReviewed(account) {
-    const rows = db.prepare("SELECT lang, slug FROM translation_job WHERE owner = ? AND state = 'review'").all(account);
+    const { where, values } = from(account);
+    const rows = db.prepare(`SELECT lang, slug FROM translation_job WHERE ${where} AND state = 'review'`).all(...values);
     const mark = db.prepare("UPDATE translation_job SET state = 'published', changed = ? WHERE lang = ? AND slug = ? AND state = 'review'");
     for (const { lang, slug } of rows) {
       await mkdir(join(texts, lang), { recursive: true });
@@ -248,15 +261,19 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       const contributors = db.prepare(`SELECT account.id, account.email, translation_trust.account IS NOT NULL AS trusted,
           sum(state = 'review') AS review, sum(state = 'published') AS published, sum(state = 'leased' AND lease_until > ?) AS active, max(changed) AS changed
         FROM translation_job JOIN account ON account.id = owner LEFT JOIN translation_trust ON translation_trust.account = account.id
-        GROUP BY account.id ORDER BY review DESC, changed DESC`).all(Date.now());
+        GROUP BY account.id ORDER BY review DESC, changed DESC`).all(Date.now()).map(row => ({ ...row, trusted: Boolean(row.trusted) || grants.isAdmin({ id: row.id }) }));
+      const anonymous = db.prepare(`SELECT count(*) AS jobs, sum(state = 'review') AS review, sum(state = 'published') AS published, sum(state = 'leased' AND lease_until > ?) AS active, max(changed) AS changed
+        FROM translation_job WHERE grant LIKE 'anon:%'`).get(Date.now());
+      if (anonymous.jobs) contributors.unshift({ ...anonymous, id: 0, email: 'Computers without an account', trusted: false });
       return json(response, 200, {
-        checkedAt: Date.now(), total, contributors: contributors.map(row => ({ ...row, trusted: Boolean(row.trusted) || grants.isAdmin({ id: row.id }) })),
+        checkedAt: Date.now(), total, contributors,
         languages: list.slice(1).map(language => ({ ...language, ...byLanguage.get(language.code) })),
         failed: db.prepare('SELECT lang, slug, reason FROM translation_job WHERE failures >= ? ORDER BY changed DESC LIMIT 100').all(maxFailures),
       });
     }
     if (route === 'sample' && request.method === 'GET') {
-      const row = db.prepare("SELECT lang, slug FROM translation_job WHERE owner = ? AND state = 'review' AND slug != ? ORDER BY random() LIMIT 1").get(Number(url.searchParams.get('account')), interfaceSlug);
+      const { where, values } = from(Number(url.searchParams.get('account')));
+      const row = db.prepare(`SELECT lang, slug FROM translation_job WHERE ${where} AND state = 'review' AND slug != ? ORDER BY random() LIMIT 1`).get(...values, interfaceSlug);
       if (!row) return json(response, 404, { error: 'Nothing from this contributor is waiting for review' });
       const [edition, original] = await Promise.all([readFile(file(staging, row.lang, row.slug), 'utf8').then(JSON.parse), english(row.slug)]);
       return json(response, 200, { ...row, title: edition.title, original: original.title, language: publicLanguage(languageByCode.get(row.lang)), blocks: edition.blocks.map((block, index) => ({ id: block.id, english: original.blocks[index]?.text, text: block.text })) });
@@ -264,6 +281,8 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     if (request.method !== 'POST') throw fail(405, 'Method unavailable');
     const input = await body(request);
     if (route === 'trust') {
+      // Nobody can vouch for what comes later without an account, so this publishes only what is waiting.
+      if (input?.account === 0) return json(response, 200, { trusted: false, published: await publishReviewed(0) });
       if (!db.prepare('SELECT 1 FROM account WHERE id = ?').get(Number(input?.account))) throw fail(404, 'Unknown contributor');
       if (input.trusted === false) {
         db.prepare('DELETE FROM translation_trust WHERE account = ?').run(input.account);
@@ -273,7 +292,8 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       return json(response, 200, { trusted: true, published: await publishReviewed(input.account) });
     }
     if (route === 'reject') {
-      const rows = db.prepare("SELECT lang, slug FROM translation_job WHERE owner = ? AND state = 'review'").all(Number(input?.account));
+      const { where, values } = from(Number(input?.account));
+      const rows = db.prepare(`SELECT lang, slug FROM translation_job WHERE ${where} AND state = 'review'`).all(...values);
       for (const { lang, slug } of rows) {
         await rm(file(staging, lang, slug), { force: true });
         db.prepare("DELETE FROM translation_job WHERE lang = ? AND slug = ? AND state = 'review'").run(lang, slug);
@@ -350,9 +370,10 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     const input = await body(request, 6 * 1024 * 1024);
     if (operation === 'complete') return json(response, 200, await complete(grant, lang, slug, input));
     heldJob(grant, lang, slug, input?.lease);
+    if (grant.anonymous && input.reason) anonymousFailures.set(`${lang}/${slug}`, (anonymousFailures.get(`${lang}/${slug}`) || 0) + 1);
     // A job that keeps failing is set aside for an administrator. Handing one back unfinished is not a failure.
     db.prepare("UPDATE translation_job SET state = 'open', lease = NULL, lease_until = 0, failures = failures + ?, reason = ?, changed = ? WHERE lang = ? AND slug = ?")
-      .run(input.reason ? 1 : 0, input.reason ? String(input.reason).slice(0, 300) : null, Date.now(), lang, slug);
+      .run(input.reason && !grant.anonymous ? 1 : 0, input.reason ? String(input.reason).slice(0, 300) : null, Date.now(), lang, slug);
     return json(response, 200, { ok: true });
   }
 

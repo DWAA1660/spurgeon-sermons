@@ -105,7 +105,11 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     return { code, expires };
   }
 
+  // Translation workers may also come without an account. They make up their own identity, "an_" and 64
+  // hexadecimal digits, which only keeps their leases apart. translation-queue.mjs limits what they can do.
   function authorize(request, background = false) {
+    const anonymous = background && /^Bearer (an_[a-f0-9]{64})$/.exec(request.headers.authorization || '')?.[1];
+    if (anonymous) return { account: null, digest: `anon:${digest(anonymous)}`, anonymous: true };
     const token = /^Bearer (nw_[a-f0-9]{64})$/.exec(request.headers.authorization || '')?.[1];
     const grant = token && (findGrant.get(digest(token), Date.now()) || (background && findBackground.get(digest(token), Date.now())));
     if (!grant) throw fail(401, 'Get a current worker code from your account');
