@@ -1203,8 +1203,10 @@ async function translationsView(_, current) {
     ${status ? `<section class="panel"><h2>Contributors</h2><p class="muted small">Translations from a new contributor wait here until you approve them. Read a sample first.</p>
       ${review.length ? review.map(person => `<div class="setting"><span><bdi data-verbatim>${escape(person.email)}</bdi><small class="muted block-small">${person.review} waiting · ${person.published} published · ${person.active} in progress</small></span><span class="btn-row">${person.review ? `<button type="button" class="btn ghost sm" data-action="translation-sample" data-account="${person.id}">Read a sample</button><button type="button" class="btn ghost sm" data-action="translation-reject" data-account="${person.id}">Discard</button>` : ''}${person.trusted ? '<span class="pill">Approved</span>' : `<button type="button" class="btn primary sm" data-action="translation-trust" data-account="${person.id}">Approve</button>`}</span></div>`).join('') : '<p class="muted">Nobody has contributed yet.</p>'}
       ${status.failed.length ? `<p class="muted small">${status.failed.length} sermons were set aside after repeated failures. <button type="button" class="link" data-action="translation-retry">Try them again</button></p>` : ''}</section>` : ''}
-    ${native ? '' : `<section class="panel"><h2>Help translate</h2><p class="muted">Lend a GPU for a few hours: a free Colab T4, Kaggle, or your own computer. The notebook does everything. You need an account so the work can be coordinated.</p>
-      <div class="btn-row">${email ? `<a class="btn ghost" href="/api/translation/notebook" download>${icon('download')} Download the Colab notebook</a><button type="button" class="btn primary" data-action="translation-code">Generate worker code</button>` : '<a class="btn primary" href="#account">Sign in to help</a>'}</div></section>`}
+    ${native ? '' : `<section class="panel"><h2>Help translate</h2><p class="muted">Lend a GPU with the Colab notebook, or a Windows or Linux computer without one by pasting a single command. You need an account so the work can be coordinated.</p>
+      <div class="btn-row">${email ? `<button type="button" class="btn primary" data-action="translation-code">Generate worker code</button><a class="btn ghost" href="/api/translation/notebook" download>${icon('download')} Download the Colab notebook</a>` : '<a class="btn primary" href="#account">Sign in to help</a>'}</div></section>`}
+    ${status && !native ? `<section class="panel" data-verbatim><h2>Background workers</h2><p class="muted">Install a worker on computers you manage. It starts with the computer, shows no window and needs no one signed in.</p>
+      <div class="btn-row"><button type="button" class="btn primary" data-action="background-code">Generate background code</button><button type="button" class="btn ghost" data-action="background-revoke">Revoke</button></div></section>` : ''}
     <section class="panel"><h2>Progress</h2><div class="language-list">${translated.map(entry => `<div class="language-row"><span><strong data-verbatim lang="${entry.tag}" dir="${entry.dir}">${escape(entry.name)}</strong> <small class="muted" data-verbatim>${escape(entry.english)}</small></span><small>${entry.sermons.toLocaleString()} of ${total.toLocaleString()}</small>${progressBar(entry.sermons, total)}</div>`).join('')}</div></section>`;
 }
 
@@ -1357,24 +1359,50 @@ function wireAuthForm() {
   };
 }
 
+const windowsCommand = options => `powershell -NoProfile -Command "& ([scriptblock]::Create((irm ${location.origin}/translate.ps1))) ${options}"`;
+const linuxCommand = (options, shell = 'sh') => `curl -fsSL ${location.origin}/translate.sh | ${shell} -s -- ${options}`;
+const copyField = (label, value) => `<div class="field copy-field"><span>${label}</span><textarea readonly rows="${value.length > 80 ? 3 : 2}" spellcheck="false" autocomplete="off" aria-label="${label}">${escape(value)}</textarea><button type="button" class="btn ghost sm" data-copy-field>Copy</button></div>`;
+
+function codeSheet(content) {
+  openSheet(`${content}<div class="sheet-actions"><button type="button" class="btn ghost" data-action="close-sheet">Close</button></div>`, root => {
+    for (const button of root.querySelectorAll('[data-copy-field]')) button.onclick = async () => {
+      const field = button.parentElement.querySelector('textarea');
+      try { await navigator.clipboard.writeText(field.value); toast('Copied'); }
+      catch { field.select(); }
+    };
+    return () => { for (const field of root.querySelectorAll('textarea')) field.value = ''; };
+  });
+}
+
 async function workerCode(kind) {
   if (!await confirmSheet({
     title: 'Generate worker code',
-    body: 'Paste the new code into Colab when prompted. It expires after 48 hours. Any workers using your previous code will release their jobs.',
+    body: 'The new code works for 48 hours. Any workers using your previous code will release their jobs.',
     confirm: 'Generate code',
   })) return;
   const { code, expires } = await S.request(`/api/${kind}/code`, {});
-  openSheet(`<h2 id="sheet-title">Colab worker code</h2>
-    <p class="muted">The code gives access to the work queue until ${escape(new Date(expires).toLocaleString())}. Paste it into the hidden Colab prompt.</p>
-    <label class="field"><span>Worker code</span><input readonly data-worker-code value="${escape(code)}" spellcheck="false" autocomplete="off"></label>
-    <div class="sheet-actions"><button type="button" class="btn ghost" data-action="close-sheet">Close</button><button type="button" class="btn primary" data-copy-worker>Copy code</button></div>`, root => {
-      const input = root.querySelector('[data-worker-code]');
-      root.querySelector('[data-copy-worker]').onclick = async () => {
-        try { await navigator.clipboard.writeText(input.value); toast('Worker code copied'); }
-        catch { input.select(); }
-      };
-      return () => { input.value = ''; };
-    });
+  codeSheet(`<h2 id="sheet-title">Worker code</h2>
+    <p class="muted">The code gives access to the work queue until ${escape(new Date(expires).toLocaleString())}. You can use it on several computers.</p>
+    ${copyField('For the Colab notebook', code)}
+    ${kind === 'translation' ? `${copyField('For a Windows computer: paste into PowerShell', windowsCommand(`-Code ${code}`))}${copyField('For a Linux computer: paste into a terminal', linuxCommand(code))}
+    <p class="muted small">These two use the processor. They need 8 GB of free memory and download 7 GB, or 32 GB for the better model when 22 GB of memory is free. Press Ctrl+C to stop.</p>` : ''}`);
+}
+
+async function backgroundCode() {
+  if (!await confirmSheet({
+    title: 'Generate background code',
+    body: 'The new code works for a year. Background workers that use your previous one stop until you install them again with the new code.',
+    confirm: 'Generate code',
+  })) return;
+  const { code, expires } = await S.request('/api/translation/background', {});
+  codeSheet(`<div data-verbatim><h2 id="sheet-title">Background workers</h2>
+    <p class="muted">Works until ${escape(new Date(expires).toLocaleDateString())}, on as many computers as you like. It is shown only once.</p>
+    ${copyField('Windows, run as SYSTEM', windowsCommand(`-Code ${code}`))}
+    ${copyField('Windows, run as an administrator', windowsCommand(`-Code ${code} -Background`))}
+    ${copyField('Linux', linuxCommand(`${code} background`, 'sudo sh'))}
+    ${copyField('Remove it from Windows', windowsCommand('-Remove'))}
+    ${copyField('Remove it from Linux', linuxCommand('remove', 'sudo sh'))}
+    <p class="muted small">Each computer needs 8 GB of free memory and downloads 7 GB, or 32 GB when 22 GB of memory is free. The log is C:\\ProgramData\\spurgeon-translation\\work\\worker.log.</p></div>`);
 }
 
 async function signedIn(result, merge) {
@@ -1718,6 +1746,13 @@ document.addEventListener('click', async event => {
       case 'sync-now': await synchronize(); toast(needsSignIn ? 'Sign in again to sync' : 'Synced'); return render({ keepScroll: true });
       case 'narration-code': return await workerCode('narration');
       case 'translation-code': return await workerCode('translation');
+      case 'background-code': return await backgroundCode();
+      case 'background-revoke':
+        if (await confirmSheet({ title: 'Revoke the background code', body: 'Background workers stop translating until you install them again with a new code.', confirm: 'Revoke code', danger: true })) {
+          await S.request('/api/translation/background', { revoke: true });
+          toast('Background code revoked');
+        }
+        return;
       case 'translation-sample': return await translationSample(target.dataset.account);
       case 'translation-trust': {
         if (!await confirmSheet({ title: 'Approve this contributor?', body: 'Everything they have sent, and everything they send from now on, will be published.', confirm: 'Approve' })) return;

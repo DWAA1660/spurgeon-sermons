@@ -8,6 +8,8 @@ replaced by the last one that worked until the next version appears.
 
     python launcher.py https://spurgeon.faithcentral.app translation [--gpus 0,1] [worker options]
 
+With --cpu one worker runs on the processor, on Windows or Linux. translate.py starts it that way.
+
 Uses only the standard library. The worker code is read from standard input.
 """
 
@@ -164,13 +166,36 @@ class Supervisor:
             self.status = GIVE_UP
 
 
+def program(pid):
+    """The file of a running Windows program, or nothing."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    process = wintypes.HANDLE(kernel.OpenProcess(0x1000, False, pid))
+    if not process:
+        return ""
+    status, name, size = wintypes.DWORD(), ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+    kernel.GetExitCodeProcess(process, ctypes.byref(status))
+    found = status.value == 259 and kernel.QueryFullProcessImageNameW(process, 0, name, ctypes.byref(size))
+    kernel.CloseHandle(process)
+    return name.value if found else ""
+
+
+def serving(pid):
+    """Whether this process is a model server. The number may belong to another program by now."""
+    if os.name == "nt":
+        return "llama-server" in program(pid)
+    command = Path(f"/proc/{pid}/cmdline")
+    return command.exists() and re.search(b"vllm|llama-server", command.read_bytes()) is not None
+
+
 def stop_servers():
     """End the model servers, which outlive a worker so that an update need not load the model again."""
     for record in HOME.glob("server-*.json"):
         try:
             pid = json.loads(record.read_text())["pid"]
-            command = Path(f"/proc/{pid}/cmdline")
-            if command.exists() and b"vllm" in command.read_bytes():
+            if serving(pid):
                 os.kill(pid, signal.SIGTERM)
         except (OSError, ValueError, KeyError):
             pass
@@ -239,7 +264,7 @@ def main():
         if release.relaunch:
             again = True
             raise SystemExit(UPDATE)
-        if "--endpoint" in extra:
+        if "--endpoint" in extra or "--cpu" in extra:
             gpus = [None]
         else:
             if not options.no_install:
@@ -268,4 +293,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

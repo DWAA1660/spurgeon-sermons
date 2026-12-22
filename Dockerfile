@@ -4,7 +4,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY server.mjs library-search.mjs epub.mjs narration-queue.mjs worker-files.mjs podcast.mjs ./
 COPY translation-queue.mjs languages.mjs text-clean.mjs text-repairs.json ./
-COPY colab/launcher.py colab/worker.py colab/spurgeon-worker.ipynb colab/translator.py colab/spurgeon-translator.ipynb ./colab/
+COPY colab/launcher.py colab/worker.py colab/spurgeon-worker.ipynb colab/translator.py colab/spurgeon-translator.ipynb colab/translate.ps1 colab/translate.sh colab/translate.py ./colab/
 COPY scripts/narrate.py scripts/review-narration.mjs ./scripts/
 COPY scripts/import.mjs scripts/catalog-audit.mjs scripts/chronology.mjs scripts/editorial.mjs scripts/editorial-corrections.json ./scripts/
 COPY scripts/export-library.mjs scripts/export-texts.mjs scripts/validate-library.mjs ./scripts/

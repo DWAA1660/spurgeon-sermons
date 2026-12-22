@@ -385,6 +385,11 @@ const server = createServer(async (request, response) => {
     if (path.startsWith('/api/')) return await accountApi(request, response, path);
     if (request.method !== 'GET' && request.method !== 'HEAD') return json(response, 405, { error: 'Method unavailable' });
     if (path === '/podcast.xml' || path === '/podcast.csv') return await podcast(request, response, path);
+    // The commands on the Translations page download these.
+    if (/^\/translate\.(?:ps1|sh|py)$/.test(path)) {
+      const script = (await readFile(new URL(`./colab${path}`, import.meta.url), 'utf8')).replaceAll('\r', '').replaceAll('__SITE__', expected);
+      return response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }).end(request.method === 'HEAD' ? undefined : script);
+    }
     if (appRoutes.test(path)) return await staticFile(request, response, '/index.html');
     const cleaned = /^\/library\/texts\/eng\/([a-z0-9-]{1,180})\.json$/.exec(path);
     if (cleaned) {

@@ -51,7 +51,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
   const activeLeases = db.prepare("SELECT count(*) AS count FROM translation_job WHERE grant = ? AND state = 'leased' AND lease_until > ?");
   const closedJobs = db.prepare(`SELECT lang, count(*) AS count FROM translation_job
     WHERE (state IN ('published', 'review') OR failures >= ? OR (state = 'leased' AND lease_until > ?)) AND slug != ? GROUP BY lang`);
-  const liveGrants = db.prepare('SELECT digest FROM narration_grant WHERE expires > ?');
+  const liveGrants = db.prepare('SELECT digest FROM narration_grant WHERE expires > :now UNION ALL SELECT digest FROM background_grant WHERE expires > :now');
   const isTrusted = db.prepare('SELECT 1 FROM translation_trust WHERE account = ?');
   const revisions = new Map();
 
@@ -142,7 +142,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     const stringsHash = segmentsHash(strings);
     const now = Date.now();
     if (activeLeases.get(grant.digest, now).count + limit > maxLeases) throw fail(429, 'This account already holds the maximum number of jobs');
-    const live = new Set(liveGrants.all(now).map(row => row.digest));
+    const live = new Set(liveGrants.all({ now }).map(row => row.digest));
     const closed = new Map(closedJobs.all(maxFailures, now, interfaceSlug).map(row => [row.lang, row.count]));
     const candidates = languages.filter(language => !wanted?.length || wanted.includes(language.code))
       .map(language => ({ language, closed: closed.get(language.code) || 0 }))
@@ -320,7 +320,16 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       await body(request);
       return json(response, 201, grants.issue(account));
     }
-    const grant = grants.authorize(request);
+    if (route === 'background' && request.method === 'POST') {
+      if (!account) throw fail(401, 'Sign in as an administrator');
+      if (!grants.isAdmin(account)) throw fail(403, 'Administrator access required');
+      if ((await body(request))?.revoke) {
+        grants.revokeBackground(account.id);
+        return json(response, 200, { revoked: true });
+      }
+      return json(response, 201, grants.issueBackground(account));
+    }
+    const grant = grants.authorize(request, true);
     if (await worker.handle(request, response, route)) return;
     if (request.method !== 'POST') throw fail(405, 'Method unavailable');
     if (route === 'claim') {

@@ -133,6 +133,22 @@ test('the checks accept every language and catch common model failures', () => {
   assert.equal(new Set(languages.map(language => language.code)).size, languages.length);
 });
 
+test('a background code is for administrators, outlives the ordinary code and can be revoked', async t => {
+  const { call } = await site(t, [sermon('one', 2), sermon('two', 2)]);
+  assert.equal((await call('background', { send: {} })).status, 401);
+  assert.equal((await call('background', { as: 1, send: {} })).status, 403);
+  const { code, expires } = await call('background', { as: 2, send: {} });
+  assert.ok(expires > Date.now() + 360 * 86400000);
+  const first = await call('claim', { code, send: { languages: ['spa'] } });
+  assert.equal(first.jobs.length, 1);
+  await call('code', { as: 2, send: {} });
+  const second = await call('claim', { code, send: { languages: ['spa'] } });
+  assert.equal(second.jobs.length, 1, 'a new ordinary code leaves it alone');
+  assert.notEqual(second.jobs[0].slug, first.jobs[0].slug, 'its leases count as live');
+  await call('background', { as: 2, send: { revoke: true } });
+  assert.equal((await call('claim', { code, send: {} })).status, 401);
+});
+
 test('the GPU worker translates a sermon end to end', { skip: !python && 'Python is not installed' }, async t => {
   const long = sermon('long', 6);
   long.blocks[2].text = sentence.repeat(60).trim();

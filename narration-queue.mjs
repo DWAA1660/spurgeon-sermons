@@ -33,6 +33,10 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
       account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
       digest TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS background_grant (
+      account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
+      digest TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS narration_admin (
       account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE
     );
@@ -55,6 +59,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
   const hasAdmin = db.prepare('SELECT 1 FROM narration_admin WHERE account = ?');
   const isAdmin = account => Boolean(account && hasAdmin.get(account.id));
   const findGrant = db.prepare('SELECT account, digest, expires FROM narration_grant WHERE digest = ? AND expires > ?');
+  const findBackground = db.prepare('SELECT account, digest, expires FROM background_grant WHERE digest = ? AND expires > ?');
   const activeForWorker = db.prepare('SELECT * FROM narration_job WHERE grant = ? AND worker = ? AND submitted IS NULL AND lease_until > ?');
   const countLeases = db.prepare('SELECT count(*) AS count FROM narration_job WHERE grant = ? AND submitted IS NULL AND lease_until > ?');
   const reserve = db.prepare(`
@@ -71,23 +76,38 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     if (error.code !== 'ENOENT') console.error('Could not clean narration staging file', error.code);
   });
 
-  function revoke(account) {
+  function withdraw(account) {
     db.prepare('DELETE FROM narration_grant WHERE account = ?').run(account);
     releaseGrant.run(account);
   }
 
+  const revokeBackground = account => db.prepare('DELETE FROM background_grant WHERE account = ?').run(account);
+
+  function revoke(account) {
+    withdraw(account);
+    revokeBackground(account);
+  }
+
   // One code per account; it admits narration and translation workers alike.
   function issue(account) {
-    revoke(account.id);
+    withdraw(account.id);
     const code = `nw_${random(32)}`;
     const expires = Date.now() + 48 * hour;
     db.prepare('INSERT INTO narration_grant VALUES (?, ?, ?)').run(account.id, digest(code), expires);
     return { code, expires };
   }
 
-  function authorize(request) {
+  // An administrator's code for unattended computers. It outlives the ordinary one and admits translation workers only.
+  function issueBackground(account) {
+    const code = `nw_${random(32)}`;
+    const expires = Date.now() + 365 * 24 * hour;
+    db.prepare('INSERT OR REPLACE INTO background_grant VALUES (?, ?, ?)').run(account.id, digest(code), expires);
+    return { code, expires };
+  }
+
+  function authorize(request, background = false) {
     const token = /^Bearer (nw_[a-f0-9]{64})$/.exec(request.headers.authorization || '')?.[1];
-    const grant = token && findGrant.get(digest(token), Date.now());
+    const grant = token && (findGrant.get(digest(token), Date.now()) || (background && findBackground.get(digest(token), Date.now())));
     if (!grant) throw fail(401, 'Get a current worker code from your account');
     return grant;
   }
@@ -362,7 +382,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     return json(response, 200, { ok: true });
   }
 
-  return { handle, revoke, issue, authorize, isAdmin };
+  return { handle, revoke, issue, issueBackground, revokeBackground, authorize, isAdmin };
 }
 
 export async function sha256File(path) {

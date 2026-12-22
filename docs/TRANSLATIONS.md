@@ -10,6 +10,7 @@ Every sermon is translated from a cleaned English edition into the languages in 
 | `languages.mjs` | The languages, their priority (`wave`), and the checks a translation must pass. |
 | `translation-queue.mjs` | Shares out sermons, checks and stores results, and holds new contributors' work for approval. |
 | `colab/translator.py`, `colab/spurgeon-translator.ipynb` | The GPU worker and its notebook. |
+| `colab/translate.ps1`, `translate.sh`, `translate.py` | The one-line commands for Windows and Linux computers without a GPU. The site serves them at `/translate.ps1` and so on. |
 | `colab/launcher.py`, `worker-files.mjs` | Keep the translation and narration workers up to date. |
 | `public/i18n.js`, `public/i18n/source.json` | The interface in other languages. `source.json` lists its English strings; the queue translates them before the sermons in each language, and again when the list changes. |
 | `scripts/export-texts.mjs`, `scripts/publish_texts.py` | Build and upload the S3 collection. |
@@ -28,6 +29,30 @@ python3 launcher.py https://spurgeon.faithcentral.app translation --endpoint htt
 
 Add `--limit 1` for a trial of one sermon.
 
+### Windows and Linux computers without a GPU
+
+**Generate worker code** also shows a command for Windows and one for Linux. Each downloads what it needs into `spurgeon-translation` in the person's home folder, a private Python included if the computer has none, and works until Ctrl+C. Deleting that folder removes everything. The model runs in llama.cpp:
+
+| Free memory | Model | Download |
+| --- | --- | --- |
+| 22 GB | Qwen4-35B-A3B, 4-bit | 32 GB |
+| 8 GB | Gemma 4 12B, 4-bit | 7 GB |
+
+`CPU_MODELS` and `LLAMA_BUILDS` in `colab/translator.py` pin the files with their checksums. The Linux build needs glibc 2.35 (Ubuntu 22.04, Debian 12) or later. A processor works on one sermon at a time, at low priority, and takes far longer than a GPU. Add `-Languages spa,por` or `-Folder D:\` on Windows, `languages=spa,por` or `folder=/mnt/big` on Linux.
+
+### Unattended computers
+
+An administrator of the site can press **Generate background code** on the same page. That code lasts a year, works on any number of computers (up to 96 sermons at once) and only for translations. A new one replaces it.
+
+Run the Windows command as SYSTEM, for example from a remote management tool. It works from `cmd` and PowerShell alike, asks nothing, and exits with status 1 if it fails. It installs the scheduled task **Spurgeon Translation** in `C:\ProgramData\spurgeon-translation`, which starts with the computer, checks every hour that it is still running, and does not run on battery. As root, the Linux command installs the systemd service `spurgeon-translation` in `/var/lib/spurgeon-translation`.
+
+- The worker itself runs as `LOCAL SERVICE` (Linux: its own user), not as SYSTEM, and can write only in its `work` folder. It takes its code from the site, so whoever controls the site controls what it runs.
+- When too little memory is free it tries again every hour. It does not keep the computer awake.
+- The log is `work/worker.log`. Running the command again with a new code updates the installation. `-Remove` (Linux: `remove`) deletes it all.
+- Each computer downloads the model once. Start with one or two before a whole building.
+
+### Colab limits
+
 Google's [Colab FAQ](https://research.google.com/colaboratory/faq.html) lists running distributed computing workers among the activities it restricts on free runtimes, so a free session may be stopped. Paid compute units, Kaggle and your own GPU are the dependable choices.
 
 ## Fixing workers while they run
@@ -40,7 +65,7 @@ Change `colab/translator.py`, `colab/worker.py`, `scripts/narrate.py` or `colab/
 - A file that does not parse is refused. If a new version stops with an error before it completes a sermon, that GPU goes back to the last version that worked and waits for the next one. A worker that keeps failing checks for a fix every two minutes instead of ending.
 - Only the short loop in the notebooks cannot be changed this way. Notebooks saved before the launcher existed start using it the next time they run.
 
-A worker code lasts 48 hours, so a contributor still needs a new one after that. Whoever can deploy the site can run code on contributors' machines; protect that access.
+An ordinary worker code lasts 48 hours, so a contributor still needs a new one after that. Whoever can deploy the site can run code on contributors' machines; protect that access.
 
 ## Approving contributors
 

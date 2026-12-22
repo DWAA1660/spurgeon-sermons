@@ -1,26 +1,32 @@
-"""Translate Spurgeon's sermons on a contributor's GPU.
+"""Translate Spurgeon's sermons on a contributor's GPU or processor.
 
 Claims sermons from the site's translation queue, translates them with a local model through an
 OpenAI-compatible server, checks the result and sends it back. Uses only the standard library.
 
-launcher.py starts it, once per GPU, and keeps it up to date. It runs vLLM on its GPU, or uses a model
-server that is already running (vLLM, Ollama, llama.cpp):
+launcher.py starts it, once per GPU, and keeps it up to date. It runs vLLM on its GPU, llama.cpp on the
+processor with --cpu (translate.py starts that), or uses a model server that is already running:
     python launcher.py https://spurgeon.faithcentral.app translation --endpoint http://127.0.0.1:11434/v1 --model qwen3:14b
 The worker code from the Account page is read from standard input.
 """
 
 import argparse
+import hashlib
+import http.client
 import json
 import os
+import platform
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import unicodedata
 import urllib.error
 import urllib.request
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -233,6 +239,7 @@ class Worker:
     def __init__(self, site, model, languages, jobs, requests, limit):
         self.site, self.model, self.languages, self.jobs = site, model, languages, jobs
         self.pool = ThreadPoolExecutor(requests)
+        self.slow = requests == 1  # A sermon takes long enough to report on its parts.
         self.leases, self.lock = {}, threading.Lock()
         self.stopping = threading.Event()
         self.left = limit
@@ -271,9 +278,13 @@ class Worker:
         futures = [self.pool.submit(translate_chunk, self.model, language, job["title"], chunk, tails[index], cancelled)
                    for index, chunk in enumerate(chunks)]
         parts, failure = {}, None
-        for future in futures:
+        if self.slow:
+            print(f"{language['english']}: {job['title']} · {len(futures)} parts", flush=True)
+        for number, future in enumerate(futures, 1):
             try:
                 parts.update(future.result())
+                if self.slow:
+                    print(f"  part {number} of {len(futures)} · {time.strftime('%H:%M')}", flush=True)
             except Exception as error:  # Let the other requests finish or stop before giving the job back.
                 failure = failure or error
                 cancelled.set()
@@ -399,11 +410,31 @@ def plan(name, memory):
     raise SystemExit(GIVE_UP)
 
 
+def program(pid):
+    """The file of a running Windows program, or nothing."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    process = wintypes.HANDLE(kernel.OpenProcess(0x1000, False, pid))
+    if not process:
+        return ""
+    status, name, size = wintypes.DWORD(), ctypes.create_unicode_buffer(1024), wintypes.DWORD(1024)
+    kernel.GetExitCodeProcess(process, ctypes.byref(status))
+    found = status.value == 259 and kernel.QueryFullProcessImageNameW(process, 0, name, ctypes.byref(size))
+    kernel.CloseHandle(process)
+    return name.value if found else ""
+
+
 def running(pid):
+    """Whether this is a model server that has not ended. The number may belong to another program by now."""
+    if os.name == "nt":
+        return "llama-server" in program(pid)
     try:
-        return "vllm" in Path(f"/proc/{pid}/cmdline").read_text()  # Empty for a process that has ended.
+        command = Path(f"/proc/{pid}/cmdline").read_text()  # Empty for a process that has ended.
     except OSError:
         return False
+    return "vllm" in command or "llama-server" in command
 
 
 FAULT = re.compile(r"^(?:[\w.]*(?:Error|Exception|Interrupt)\b(?::|$)|Fatal Python error|Segmentation fault|Killed\b|terminate called)")
@@ -411,11 +442,11 @@ PREFIX = re.compile(r"^(?:\([^)]*pid=\d+\)\s*)?(?:(?:ERROR|CRITICAL) [\d-]+ [\d:
 
 
 def explain(log):
-    """The part of a vLLM log that says why it failed. Its last lines only repeat that it did."""
+    """The part of a model server's log that says why it failed. vLLM's last lines only repeat that it did."""
     try:
         lines = [PREFIX.sub("", line.rstrip()) for line in Path(log).read_text(errors="replace").splitlines()]
     except OSError:
-        return "vLLM left no log."
+        return "The model server left no log."
     faults = [number for number, line in enumerate(lines) if FAULT.match(line.strip()) and "See root cause above" not in line]
     if not faults:
         return "\n".join(lines[-60:])
@@ -519,10 +550,176 @@ def serve(python, index, outdated=lambda: False):
     raise SystemExit(f"No model started on GPU {index}. The causes are above.")
 
 
+LLAMA = "b13368"  # The llama.cpp build of the stable release v1.2.0, with the checksums from its release page.
+LLAMA_BUILDS = {
+    ("Windows", "x64"): ("win-cpu-x64.zip", 27446602, "6ddc1b22f4d41c191097cb1474e6ccc64d76f006c2b178cb04c61e64cddc103f"),
+    ("Windows", "arm64"): ("win-cpu-arm64.zip", 15285060, "657c75770f99e64ad1be8714244af0889e68fa77cb12fc080867e497286c7598"),
+    ("Linux", "x64"): ("ubuntu-x64.tar.gz", 24501903, "20bc773e5520fd593df1cd7f51d9845f4b7e565296fbda940db739727358ba83"),
+    ("Linux", "arm64"): ("ubuntu-arm64.tar.gz", 19904357, "d8d87879ea308f4f3e6bfcd2ed2b913e39da20d1da890958607be6aa51494580"),
+}
+# The best model first: its name, the free memory it needs in GiB, and its files with their size and SHA-256.
+# Only 3 of Qwen4's 35 billion parameters work on each word, which suits a processor. Its second file is a
+# table that llama.cpp reads from the disk as needed, so it does not count towards the memory.
+CPU_MODELS = [
+    ("unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS", 21.5, "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-IQ4_XS/", [
+        ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20516282464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"),
+        ("Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", 11520258240, "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4")]),
+    ("unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL", 8, "https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF/resolve/980b060c40a8539ac159e0501a3e0f66a6365af3/", [
+        ("gemma-4-12B-it-qat-UD-Q4_K_XL.gguf", 6716356800, "90fd44e29e0d7cffeb0fd00dc73cfdab9ed0b0e95306ecf7821ea634c940c370")]),
+]
+CPU_PORT = 8099
+
+
+def free_memory():
+    """Memory that programs could still use, in GiB."""
+    if os.name == "nt":
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), *((name, ctypes.c_ulonglong) for name in (
+                "total", "free", "total_page", "free_page", "total_virtual", "free_virtual", "free_extended"))]
+        status = Status(length=ctypes.sizeof(Status))
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+        return status.free / 2**30
+    return int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) / 2**20
+
+
+def fetch(url, path, size, digest):
+    """Download a file, going on where an interrupted download stopped, and check it."""
+    if path.exists():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part, failures, shown = path.with_name(path.name + ".part"), 0, time.time()
+    print(f"Downloading {path.name} ({size / 1e9:.1f} GB).", flush=True)
+    while True:
+        have = part.stat().st_size if part.exists() else 0
+        if have == size:
+            print(f"Checking {path.name}.", flush=True)
+            check = hashlib.sha256()
+            with open(part, "rb") as content:
+                while block := content.read(1 << 22):
+                    check.update(block)
+            if check.hexdigest() == digest:
+                part.replace(path)
+                return
+            reason = "it arrived damaged"
+        else:
+            reason = "the connection ended"
+        if have >= size:
+            part.unlink()
+            have = 0
+        began = have
+        if have or reason != "the connection ended":
+            print(f"Downloading {path.name} from {100 * have // size}% on.", flush=True)
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "spurgeon-translator/1", **({"Range": f"bytes={have}-"} if have else {})})
+            with urllib.request.urlopen(request, timeout=60) as response:
+                if have and response.status != 206:
+                    have = 0
+                with open(part, "ab" if have else "wb") as output:
+                    while block := response.read(1 << 20):
+                        output.write(block)
+                        have += len(block)
+                        if time.time() - shown > 30:
+                            shown = time.time()
+                            print(f"  {100 * have // size}% of {size / 1e9:.1f} GB", flush=True)
+        except (OSError, http.client.HTTPException) as error:
+            reason = str(error)
+        if have == size:
+            continue
+        failures = 0 if have > began else failures + 1
+        if failures == 8:
+            raise SystemExit(f"{path.name} could not be downloaded: {reason}")
+        print(f"The download stopped ({reason}). Trying again.", flush=True)
+        time.sleep(min(60, 5 * 2 ** failures))
+
+
+def llama():
+    """The llama.cpp server for this computer, downloaded the first time."""
+    machine = {"amd64": "x64", "x86_64": "x64", "arm64": "arm64", "aarch64": "arm64"}.get(platform.machine().lower())
+    build = LLAMA_BUILDS.get((platform.system(), machine))
+    if not build:
+        print("Translating on the processor needs 64-bit Windows or Linux.", flush=True)
+        raise SystemExit(GIVE_UP)
+    name, size, digest = build
+    folder = Path(f"llama-{LLAMA}").resolve()
+    if not folder.exists():
+        archive, unpacked = Path(f"llama-{LLAMA}-{name}"), Path(f"llama-{LLAMA}.new")
+        fetch(f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA}/llama-{LLAMA}-bin-{name}", archive, size, digest)
+        shutil.rmtree(unpacked, ignore_errors=True)
+        if name.endswith(".zip"):
+            with zipfile.ZipFile(archive) as content:
+                content.extractall(unpacked)
+        else:
+            with tarfile.open(archive) as content:
+                content.extractall(unpacked, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
+        unpacked.rename(folder)
+        archive.unlink()
+    return str(next(path for path in folder.rglob("llama-server*") if path.name in ("llama-server", "llama-server.exe")))
+
+
+def serve_cpu(outdated=lambda: False):
+    """Start llama.cpp on the processor, or use the server an earlier version of this worker left running."""
+    connect = lambda name: (Model(f"http://127.0.0.1:{CPU_PORT}/v1", name, name, True), 1, 1)
+    models = Path("models")
+
+    def command(server, files):
+        # One request at a time: more would share the same memory bandwidth, and Qwen4 has failed with several.
+        return [server, "--model", str(models / files[0][0]), "--host", "127.0.0.1", "--port", str(CPU_PORT), "--ctx-size", "8192", "--parallel", "1",
+                "--lazy-mode", "auto", "--reasoning", "off", "--repeat-penalty", "1.03", "--prio", "-1", "--no-ui", "--offline"]
+    server, record = llama(), Path("server-cpu.json")
+    try:
+        known = json.loads(record.read_text())
+    except (OSError, ValueError):
+        known = {"pid": 0}
+    if running(known["pid"]):
+        name = next((name for name, _, _, files in CPU_MODELS if known.get("command") == command(server, files)), None)
+        if name and ready(CPU_PORT, lambda: running(known["pid"])):
+            print("The model is ready.", flush=True)
+            return connect(name)
+        end(known["pid"])
+    memory = free_memory()
+    space = lambda files: sum(size for file, size, _ in files if not (models / file).exists()) + 2e9
+    fitting = [model for model in CPU_MODELS if model[1] <= memory and space(model[3]) <= shutil.disk_usage(".").free]
+    if not fitting:
+        name, needed, _, files = CPU_MODELS[-1]
+        print(f"The smallest model needs {needed} GB of free memory and {space(files) / 1e9:.0f} GB on the disk. This computer has {memory:.1f} GB "
+              f"and {shutil.disk_usage('.').free / 1e9:.0f} GB free. Close other programs, or set SPURGEON_FOLDER to a folder on another disk, and start again.", flush=True)
+        raise SystemExit(GIVE_UP)
+    if fitting[0] is not CPU_MODELS[0]:
+        print(f"{memory:.0f} GB of memory is free. The better model needs {CPU_MODELS[0][1]:.0f} GB and {space(CPU_MODELS[0][3]) / 1e9:.0f} GB on the disk.", flush=True)
+    clean = {key: value for key, value in os.environ.items() if key not in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")}
+    for turn, (name, _, source, files) in enumerate(fitting):
+        if turn and outdated():
+            print("The site has a newer version of the worker. Changing to it.", flush=True)
+            raise SystemExit(UPDATE)
+        for file, size, digest in files:
+            fetch(source + file, models / file, size, digest)
+        print(f"Loading {name}. This can take a few minutes.", flush=True)
+        log, line = "llama-cpu.log", command(server, files)
+        with open(log, "w") as output:
+            process = subprocess.Popen(line, stdout=output, stderr=subprocess.STDOUT, env=clean)
+        record.write_text(json.dumps({"pid": process.pid, "command": line}))
+        if ready(CPU_PORT, lambda: process.poll() is None):
+            print("The model is ready. The computer may feel slower while it works.", flush=True)
+            return connect(name)
+        status = process.poll()
+        if status is None:
+            process.kill()
+        record.unlink(missing_ok=True)
+        if status == 0xC0000135:  # Windows did not find a DLL.
+            print("Windows is missing the Microsoft Visual C++ Redistributable. Install it from https://aka.ms/vc14/vc_redist.x64.exe and start again.", flush=True)
+            raise SystemExit(GIVE_UP)
+        print(f"\n── {name} did not start ({'no answer for 30 minutes' if status is None else f'exit status {status}'}). The cause: ──\n"
+              f"{explain(log)}\n── Full log: {Path(log).resolve()} ──\n", flush=True)
+    raise SystemExit("No model started on this computer. The causes are above.")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Translate Spurgeon's sermons on this GPU.")
+    parser = argparse.ArgumentParser(description="Translate Spurgeon's sermons on this computer.")
     parser.add_argument("site")
     parser.add_argument("--gpu", type=int, default=0)
+    parser.add_argument("--cpu", action="store_true", help="use the processor instead of a GPU")
     parser.add_argument("--languages", default="", help="ISO 639-3 codes separated by commas; empty means wherever help is needed")
     parser.add_argument("--endpoint", help="an OpenAI-compatible server that is already running")
     parser.add_argument("--model", help="model name on that server")
@@ -538,6 +735,8 @@ def main():
         raise SystemExit(GIVE_UP)
     if options.endpoint:
         model, jobs, requests = Model(options.endpoint, options.model, options.model, options.vllm), options.jobs, options.requests
+    elif options.cpu:
+        model, jobs, requests = serve_cpu(lambda: outdated(options.site, code))
     else:
         model, jobs, requests = serve(options.python, options.gpu, lambda: outdated(options.site, code))
     languages = [value.strip() for value in options.languages.split(",") if value.strip()]
@@ -548,4 +747,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        os._exit(130)  # Without waiting for the requests in progress.

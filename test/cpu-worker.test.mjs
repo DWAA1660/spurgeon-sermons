@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync, spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+
+const python = ['python3', 'python'].find(name => { try { execFileSync(name, ['--version'], { stdio: 'ignore' }); return true; } catch { return false; } });
+const skip = !python && 'Python is not installed';
+const colab = fileURLToPath(new URL('../colab', import.meta.url));
+async function folder(t) {
+  const path = await mkdtemp(join(tmpdir(), 'spurgeon-cpu-test-'));
+  t.after(() => rm(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }));
+  return path;
+}
+
+// Stands in for llama-server. It refuses Qwen4 when the test says so.
+const server = `
+import http.server, os, sys
+if "OMP_NUM_THREADS" in os.environ: sys.exit("the launcher's settings reached llama.cpp")
+if os.environ.get("REFUSE") and "Qwen4" in " ".join(sys.argv):
+    print("error loading model: not enough memory"); sys.exit(1)
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self): self.send_response(200); self.end_headers()
+    def log_message(self, *_): pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), Health).serve_forever()
+`;
+const driver = `
+import json, os, socket, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+import translator
+with socket.socket() as free:
+    free.bind(("127.0.0.1", 0)); translator.CPU_PORT = free.getsockname()[1]
+translator.free_memory = lambda: float(sys.argv[2])
+translator.shutil.disk_usage = lambda path: type("Disk", (), {"free": float(sys.argv[3]) * 1e9})
+fetched = []
+translator.fetch = lambda url, path, size, digest: fetched.append(url)
+translator.llama = lambda: "llama-server"
+translator.time.sleep = (lambda pause: lambda seconds: pause(min(seconds, 0.2)))(time.sleep)
+started, popen = [], subprocess.Popen
+def start(command, **options):
+    started.append(popen([sys.executable, "server.py", *command[1:]], **options))
+    return started[-1]
+translator.subprocess.Popen = start
+translator.running = lambda pid: any(process.pid == pid and process.poll() is None for process in started)
+os.environ["OMP_NUM_THREADS"] = "2"
+try:
+    model, jobs, requests = translator.serve_cpu()
+    again, _, _ = translator.serve_cpu()
+    print("RESULT" + json.dumps({"model": model.label, "same": again.label == model.label, "started": len(started), "jobs": jobs, "requests": requests, "files": len(fetched)}))
+finally:
+    for process in started: process.kill()
+`;
+
+test('a processor gets the best model that fits its memory and disk', { skip }, async t => {
+  const run = async (memory, disk, env = {}) => {
+    const home = await folder(t);
+    await writeFile(join(home, 'server.py'), server);
+    await writeFile(join(home, 'driver.py'), driver);
+    const child = spawn(python, ['-B', 'driver.py', colab, memory, disk], { cwd: home, env: { ...process.env, PYTHONUTF8: '1', ...env } });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
+    const [status] = await once(child, 'close');
+    return { status, output, result: output.includes('RESULT') ? JSON.parse(output.split('RESULT')[1]) : null };
+  };
+  const qwen = 'unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS', gemma = 'unsloth/gemma-4-12B-it-qat-GGUF:UD-Q4_K_XL';
+  const [large, small, full, refused, none] = await Promise.all([run('28', '100'), run('12', '100'), run('28', '20'), run('28', '100', { REFUSE: '1' }), run('5', '100')]);
+  assert.deepEqual(large.result, { model: qwen, same: true, started: 1, jobs: 1, requests: 1, files: 2 }, large.output);
+  assert.equal(small.result?.model, gemma, small.output);
+  assert.equal(full.result?.model, gemma, 'a disk that is too full for the better model');
+  assert.equal(refused.result?.model, gemma, refused.output);
+  assert.match(refused.output, /did not start[\s\S]*not enough memory/);
+  assert.equal(none.status, 77, none.output);
+  assert.match(none.output, /needs 8 GB of free memory/);
+});
+
+test('a model download goes on after a lost connection and is checked', { skip }, async t => {
+  const home = await folder(t), content = randomBytes(3_000_000), ranges = [];
+  const digest = createHash('sha256').update(content).digest('hex');
+  const site = createServer((req, res) => {
+    const start = Number(/bytes=(\d+)-/.exec(req.headers.range || '')?.[1] || 0);
+    ranges.push(start);
+    res.writeHead(start ? 206 : 200, { 'Content-Length': content.length - start });
+    if (ranges.length === 1) { res.write(content.subarray(0, 1_500_000), () => setTimeout(() => res.destroy(), 50)); return; }
+    // The second part arrives damaged, so everything is fetched once more.
+    const rest = Buffer.from(content.subarray(start));
+    if (ranges.length === 2) rest[10] ^= 1;
+    res.end(rest);
+  }).listen(0, '127.0.0.1');
+  await once(site, 'listening');
+  t.after(() => { site.close(); site.closeAllConnections(); });
+  const child = spawn(python, ['-B', '-c', `
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import translator
+translator.time.sleep = lambda seconds: None
+translator.fetch(sys.argv[2], Path("models/model.gguf"), int(sys.argv[3]), sys.argv[4])
+`, colab, `http://127.0.0.1:${site.address().port}/model`, String(content.length), digest], { cwd: home, env: { ...process.env, PYTHONUTF8: '1' } });
+  let output = '';
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
+  assert.equal((await once(child, 'close'))[0], 0, output);
+  assert.deepEqual(await readFile(join(home, 'models', 'model.gguf')), content);
+  assert.equal(ranges.length, 3, output);
+  assert.ok(ranges[0] === 0 && ranges[1] > 0 && ranges[2] === 0, String(ranges));
+});
+
+test('the start scripts parse and refuse a wrong code', async t => {
+  const home = await folder(t);
+  await mkdir(join(home, 'colab'));
+  const read = async name => (await readFile(join(colab, name), 'utf8')).replaceAll('\r', '').replaceAll('__SITE__', 'http://127.0.0.1:9');
+  const [ps1, sh, py] = await Promise.all(['translate.ps1', 'translate.sh', 'translate.py'].map(read));
+  assert.match(ps1, /^[\x00-\x7f]*$/, 'Windows PowerShell reads a download as Latin-1');
+  if (python) {
+    await writeFile(join(home, 'translate.py'), py);
+    const wrong = spawnSync(python, ['-B', join(home, 'translate.py')], { encoding: 'utf8', env: { ...process.env, SPURGEON_CODE: 'nw_wrong' } });
+    assert.equal(wrong.status, 1);
+    assert.match(wrong.stderr, /not a worker code/);
+  }
+  if (process.platform === 'win32') {
+    await writeFile(join(home, 'translate.ps1'), ps1);
+    const run = spawnSync('powershell', ['-NoProfile', '-Command', `& ([scriptblock]::Create((Get-Content -Raw '${join(home, 'translate.ps1')}'))) -Code nw_wrong -Folder '${home}'`], { encoding: 'utf8' });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /not a worker code/);
+  } else {
+    const run = spawnSync('sh', ['-s', '--', 'nw_wrong', `folder=${home}`], { encoding: 'utf8', input: sh });
+    assert.equal(run.status, 1);
+    assert.match(run.stderr, /not a worker code/);
+  }
+});
