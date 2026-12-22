@@ -66,7 +66,7 @@ def run_gpu(site, code, root, index):
         except requests.HTTPError as error:
             if error.response.status_code != 401:
                 raise
-            print("The worker code has expired or was revoked. Get a new one from your account.", flush=True)
+            print("The worker code is no longer valid. Get the current one from the website.", flush=True)
             raise SystemExit(GIVE_UP) from None
         except (requests.ConnectionError, requests.Timeout):
             print(f"GPU {index}: The site cannot be reached. Trying again in a minute.", flush=True)

@@ -19,7 +19,7 @@ Published editions are files: `public/library/texts/<language>/<sermon>.json`. B
 
 ## Contributing a GPU
 
-Signed-in people open **Translations** on the site, download the notebook and generate a worker code. The notebook installs vLLM in its own environment and picks a model by GPU memory: Qwen3-14B-AWQ from 14 GB, Qwen3.8-27B-FP8 from 38 GB. If the model does not start, the worker prints the cause and tries safer settings, then the unquantized or the smaller model. `plan` in `colab/translator.py` lists these in order, and the full logs are `spurgeon-translation/vllm-<gpu>-<attempt>.log`.
+Signed-in people open **Translations** on the site, download the notebook and copy their worker code. The notebook installs vLLM in its own environment and picks a model by GPU memory: Qwen3-14B-AWQ from 14 GB, Qwen3.8-27B-FP8 from 38 GB. If the model does not start, the worker prints the cause and tries safer settings, then the unquantized or the smaller model. `plan` in `colab/translator.py` lists these in order, and the full logs are `spurgeon-translation/vllm-<gpu>-<attempt>.log`.
 
 With your own model server, download `launcher.py` from this repository's `colab` folder into an empty folder and run:
 
@@ -29,11 +29,11 @@ python3 launcher.py https://spurgeon.faithcentral.app translation --endpoint htt
 
 Add `--limit 1` for a trial of one sermon.
 
-A worker code lasts 48 hours. Making another leaves the earlier ones and their workers alone. They share one limit of sermons at a time. **Revoke my codes** ends all of them at once, and so does changing the password, which ends background codes too.
+Each account has one worker code. It does not expire, and **Show my worker code** gives the same commands every time, for any number of computers (up to 96 sermons at once in all). The site stores it readably for that, so treat `data/account.sqlite` and its backups as secret. **Replace my code**, or changing the password, stops every worker of the account and makes a new code. Codes from before December 22, 2026 work until they expire.
 
 ### Windows and Linux computers without a GPU
 
-**Generate worker code** also shows a command for Windows and one for Linux. Each downloads what it needs into `spurgeon-translation` in the person's home folder, a private Python included if the computer has none, and works until Ctrl+C. Deleting that folder removes everything. The model runs in llama.cpp:
+**Show my worker code** also gives a command for Windows and one for Linux. Each downloads what it needs into `spurgeon-translation` in the person's home folder, a private Python included if the computer has none, and works until Ctrl+C. Deleting that folder removes everything. The model runs in llama.cpp:
 
 | Free memory | Model | Download |
 | --- | --- | --- |
@@ -44,7 +44,7 @@ A worker code lasts 48 hours. Making another leaves the earlier ones and their w
 
 ### Unattended computers
 
-An administrator of the site can press **Generate background code** on the same page. That code lasts a year, works on any number of computers (up to 96 sermons at once) and only for translations. **Revoke** ends all your background codes.
+For an administrator of the site, the same page shows the commands under **Background workers**. They contain the administrator's ordinary worker code.
 
 Run the Windows command as SYSTEM, for example from a remote management tool. It works from `cmd` and PowerShell alike, asks nothing, and exits with status 1 if it fails. It installs the scheduled task **Spurgeon Translation** in `C:\ProgramData\spurgeon-translation`, which starts with the computer, checks every hour that it is still running, and does not run on battery. As root, the Linux command installs the systemd service `spurgeon-translation` in `/var/lib/spurgeon-translation`.
 
@@ -69,7 +69,7 @@ The site can translate by itself with Gemma 4 26B through the free tier of the G
 - Google's free servers are often too busy (503). The worker keeps trying, and this never counts against a sermon.
 - `SPURGEON_GEMMA=0` turns it off without removing the key.
 
-Volunteers can do the same on any computer. **Generate worker code** and **Help without an account** both show commands with `-Gemma` (Linux: `gemma`). The person creates their own free key and pastes it when the command asks. It is not stored and goes only to Google; the site never sees it. Setting `GEMINI_API_KEY` on that computer skips the question. It works in an open window until Ctrl+C, beside a processor worker if there is one, and not as a background task.
+Volunteers can do the same on any computer. **Show my worker code** and **Help without an account** both show commands with `-Gemma` (Linux: `gemma`). The person creates their own free key and pastes it when the command asks. It is not stored and goes only to Google; the site never sees it. Setting `GEMINI_API_KEY` on that computer skips the question. It works in an open window until Ctrl+C, beside a processor worker if there is one, and not as a background task.
 
 Each person needs their own key, because Google's limits apply to a project. More people help only as far as Google's free servers have room.
 
@@ -87,7 +87,7 @@ Change `colab/translator.py`, `colab/worker.py`, `scripts/narrate.py` or `colab/
 - A file that does not parse is refused. If a new version stops with an error before it completes a sermon, that GPU goes back to the last version that worked and waits for the next one. A worker that keeps failing checks for a fix every two minutes instead of ending.
 - Only the short loop in the notebooks cannot be changed this way. Notebooks saved before the launcher existed start using it the next time they run.
 
-An ordinary worker code lasts 48 hours, so a contributor still needs a new one after that. Whoever can deploy the site can run code on contributors' machines; protect that access.
+Whoever can deploy the site can run code on contributors' machines; protect that access.
 
 ## Approving contributors
 

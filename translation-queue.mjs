@@ -52,10 +52,8 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       lease = excluded.lease, lease_until = excluded.lease_until, source_hash = excluded.source_hash, changed = excluded.changed`);
   const active = "SELECT count(*) AS count FROM translation_job WHERE state = 'leased' AND lease_until > ?";
   const activeByGrant = db.prepare(`${active} AND grant = ?`);
-  // An account's codes share one limit, and its background codes another.
-  const activeByAccount = db.prepare(`${active} AND owner = ? AND (grant IN (SELECT digest FROM background_grant)) = (? IN (SELECT digest FROM background_grant))
-    AND grant IN (SELECT digest FROM narration_grant UNION ALL SELECT digest FROM background_grant)`);
-  const activeLeases = (grant, now) => (grant.anonymous ? activeByGrant.get(now, grant.digest) : activeByAccount.get(now, grant.account, grant.digest)).count;
+  const activeByAccount = db.prepare(`${active} AND owner = ? AND grant IN (SELECT digest FROM narration_grant UNION ALL SELECT digest FROM background_grant)`);
+  const activeLeases = (grant, now) => (grant.anonymous ? activeByGrant.get(now, grant.digest) : activeByAccount.get(now, grant.account)).count;
   const closedJobs = db.prepare(`SELECT lang, count(*) AS count FROM translation_job
     WHERE (state IN ('published', 'review') OR failures >= ? OR (state = 'leased' AND lease_until > ?)) AND slug != ? GROUP BY lang`);
   const liveGrants = db.prepare('SELECT digest FROM narration_grant WHERE expires > :now UNION ALL SELECT digest FROM background_grant WHERE expires > :now');
@@ -361,20 +359,8 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     }
     if (route === 'code' && request.method === 'POST') {
       if (!account) throw fail(401, 'Sign in to contribute');
-      if ((await body(request))?.revoke) {
-        grants.revokeCodes(account.id);
-        return json(response, 200, { revoked: true });
-      }
-      return json(response, 201, grants.issue(account));
-    }
-    if (route === 'background' && request.method === 'POST') {
-      if (!account) throw fail(401, 'Sign in as an administrator');
-      if (!grants.isAdmin(account)) throw fail(403, 'Administrator access required');
-      if ((await body(request))?.revoke) {
-        grants.revokeBackground(account.id);
-        return json(response, 200, { revoked: true });
-      }
-      return json(response, 201, grants.issueBackground(account));
+      if ((await body(request))?.replace) grants.revoke(account.id);
+      return json(response, 200, grants.issue(account));
     }
     const grant = authorize(request);
     if (await worker.handle(request, response, route)) return;

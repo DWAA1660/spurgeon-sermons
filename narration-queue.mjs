@@ -17,7 +17,6 @@ const slugPattern = /^[a-z0-9-]{1,180}$/;
 const model = 'Qwen/Qwen3-TTS-12Hz-1.7B-Base';
 const license = 'https://creativecommons.org/publicdomain/zero/1.0/';
 const digest = value => createHash('sha256').update(value).digest('hex');
-const maxCodes = 50; // Of each kind, per account.
 const random = size => randomBytes(size).toString('hex');
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const workerRoot = new URL('./colab/', import.meta.url);
@@ -40,7 +39,9 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
       manifest TEXT, submitted INTEGER, published INTEGER
     );
   `);
-  // An account may have several codes. The tables first held one each; its codes are kept.
+  // Each account has one lasting code, in `code`, so that its page can show the same commands every time.
+  // The other rows are codes from before that. They work until they expire, which background_grant's do after a year.
+  // The tables first held one code per account.
   for (const table of ['narration_grant', 'background_grant']) {
     const key = db.prepare(`PRAGMA table_info(${table})`).all().find(column => column.pk)?.name;
     if (key === 'digest') continue;
@@ -54,6 +55,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
       CREATE INDEX ${table}_account ON ${table}(account);
       COMMIT;`);
   }
+  if (!db.prepare('PRAGMA table_info(narration_grant)').all().some(column => column.name === 'code')) db.exec('ALTER TABLE narration_grant ADD COLUMN code TEXT');
   const columns = new Set(db.prepare('PRAGMA table_info(narration_job)').all().map(column => column.name));
   for (const [name, type] of [['heartbeat_at', 'INTEGER'], ['progress_at', 'INTEGER'], ['phase', 'TEXT'], ['segments_done', 'INTEGER'], ['segments_total', 'INTEGER']]) {
     if (!columns.has(name)) db.exec(`ALTER TABLE narration_job ADD COLUMN ${name} ${type}`);
@@ -83,35 +85,20 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     if (error.code !== 'ENOENT') console.error('Could not clean narration staging file', error.code);
   });
 
-  function withdraw(account) {
-    db.prepare('DELETE FROM narration_grant WHERE account = ?').run(account);
+  // Stops every worker of the account. The next code is a new one.
+  function revoke(account) {
+    for (const table of ['narration_grant', 'background_grant']) db.prepare(`DELETE FROM ${table} WHERE account = ?`).run(account);
     releaseGrant.run(account);
   }
 
-  const revokeBackground = account => db.prepare('DELETE FROM background_grant WHERE account = ?').run(account);
-
-  function revoke(account) {
-    withdraw(account);
-    revokeBackground(account);
-  }
-
-  // A new code leaves the earlier ones, and the workers that use them, alone.
-  function add(table, account, lifetime) {
-    const now = Date.now();
-    db.prepare(`DELETE FROM ${table} WHERE expires <= ?`).run(now);
-    if (db.prepare(`SELECT count(*) AS count FROM ${table} WHERE account = ?`).get(account.id).count >= maxCodes) {
-      throw fail(429, `You have ${maxCodes} worker codes in use. Use one of those, or revoke them first.`);
-    }
+  // The account's code: the same one until it is revoked. It admits narration and translation workers alike.
+  function issue(account) {
+    const known = db.prepare('SELECT code FROM narration_grant WHERE account = ? AND code IS NOT NULL').get(account.id);
+    if (known) return { code: known.code };
     const code = `nw_${random(32)}`;
-    db.prepare(`INSERT INTO ${table} (account, digest, expires) VALUES (?, ?, ?)`).run(account.id, digest(code), now + lifetime);
-    return { code, expires: now + lifetime };
+    db.prepare('INSERT INTO narration_grant (account, digest, expires, code) VALUES (?, ?, ?, ?)').run(account.id, digest(code), Number.MAX_SAFE_INTEGER, code);
+    return { code };
   }
-
-  // Admits narration and translation workers alike.
-  const issue = account => add('narration_grant', account, 48 * hour);
-
-  // An administrator's code for unattended computers. It outlives the ordinary one and admits translation workers only.
-  const issueBackground = account => add('background_grant', account, 365 * 24 * hour);
 
   // Translation workers may also come without an account. They make up their own identity, "an_" and 64
   // hexadecimal digits, which only keeps their leases apart. translation-queue.mjs limits what they can do.
@@ -394,7 +381,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     return json(response, 200, { ok: true });
   }
 
-  return { handle, revoke, issue, revokeCodes: withdraw, issueBackground, revokeBackground, authorize, isAdmin };
+  return { handle, revoke, issue, authorize, isAdmin };
 }
 
 export async function sha256File(path) {

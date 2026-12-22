@@ -383,7 +383,7 @@ class Worker:
             except Refused as error:
                 if error.status != 401:
                     continue
-                self.stop(GIVE_UP, "The worker code has expired or was revoked. Get a new one from your account.")
+                self.stop(GIVE_UP, "The worker code is no longer valid. Get the current one from the website.")
                 held = set()
             except OSError:
                 continue

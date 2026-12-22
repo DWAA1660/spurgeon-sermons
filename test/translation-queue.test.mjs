@@ -136,31 +136,35 @@ test('the checks accept every language and catch common model failures', () => {
   assert.equal(new Set(languages.map(language => language.code)).size, languages.length);
 });
 
-test('a new worker code leaves running workers alone, and codes of an account share its limit', async t => {
+test('an account always has the same worker code until it is replaced', async t => {
   const { call, db } = await site(t, Array.from({ length: 130 }, (_, index) => sermon(`s${index}`, 1)));
-  const make = async as => (await call('code', { as, send: {} })).code;
+  assert.equal((await call('code', { send: {} })).status, 401);
+  const show = async as => (await call('code', { as, send: {} })).code;
   const claim = (code, limit) => call('claim', { code, send: { languages: ['spa'], limit } });
-  const first = await make(1);
-  const job = (await claim(first, 2)).jobs.find(entry => entry.slug !== interfaceSlug);
-  const second = await make(1);
-  assert.equal((await call('heartbeat', { code: first, send: { leases: [job.lease] } })).held.length, 1, 'the first worker goes on');
-  assert.equal((await call(`jobs/spa/${job.slug}/complete`, { code: first, send: { lease: job.lease, model: 'test/model', segments: answer(job) } })).state, 'review');
+  const code = await show(1);
+  assert.match(code, /^nw_[a-f0-9]{64}$/);
+  const job = (await claim(code, 2)).jobs.find(entry => entry.slug !== interfaceSlug);
+  assert.equal(await show(1), code);
+  assert.equal((await call('heartbeat', { code, send: { leases: [job.lease] } })).held.length, 1, 'showing it again leaves the worker alone');
+  assert.equal((await call(`jobs/spa/${job.slug}/complete`, { code, send: { lease: job.lease, model: 'test/model', segments: answer(job) } })).state, 'review');
+  // A code from before, which the account may still use somewhere, counts towards the same limit.
+  const earlier = `nw_${'e'.repeat(64)}`;
+  db.prepare('INSERT INTO background_grant VALUES (1, ?, ?)').run(createHash('sha256').update(earlier).digest('hex'), Date.now() + 1e7);
   let held = 1; // The interface.
-  for (let round = 0; round < 20; round++) held += (await claim(round % 2 ? first : second, 5)).jobs?.length ?? 0;
+  for (let round = 0; round < 20; round++) held += (await claim(round % 2 ? code : earlier, 5)).jobs?.length ?? 0;
   assert.ok(held > 80 && held <= 96, `two codes do not double the limit: ${held}`);
-  const other = await make(2);
+  const other = await show(2);
+  assert.notEqual(other, code);
   assert.ok((await claim(other, 1)).jobs.length, 'another account is not held back');
-  assert.equal((await call('code', { as: 1, send: { revoke: true } })).revoked, true);
-  for (const code of [first, second]) assert.equal((await claim(code, 1)).status, 401);
+  const { code: next } = await call('code', { as: 1, send: { replace: true } });
+  assert.notEqual(next, code);
+  assert.equal(await show(1), next);
+  for (const old of [code, earlier]) assert.equal((await claim(old, 1)).status, 401);
   assert.equal((await claim(other, 1)).status, 200);
-  assert.ok((await claim(await make(1), 1)).jobs.length, 'the revoked leases no longer count');
-  for (let count = 1; count < 50; count++) await make(1);
-  assert.equal((await call('code', { as: 1, send: {} })).status, 429);
-  db.prepare('UPDATE narration_grant SET expires = 1 WHERE account = 1').run();
-  assert.equal((await call('code', { as: 1, send: {} })).status, 201, 'expired codes do not count');
+  assert.ok((await claim(next, 1)).jobs.length, 'the leases of the old codes no longer count');
 });
 
-test('codes made before an account could have several still work', async t => {
+test('codes made before an account had one lasting code still work', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   db.exec("PRAGMA foreign_keys=ON; CREATE TABLE account(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO account VALUES(1,'one@example.test'),(2,'two@example.test');");
@@ -173,34 +177,14 @@ test('codes made before an account could have several still work', async t => {
   add('background_grant', background);
   const open = () => createNarrationQueue({ db, root: '.', data: '.', reference: '', origin: '', json() {}, body() {} });
   const as = value => ({ headers: { authorization: `Bearer ${value}` } });
-  open().issue({ id: 1 });
+  const lasting = open().issue({ id: 1 }).code;
   const grants = open(); // A second start changes nothing.
-  assert.equal(grants.authorize(as(code)).account, 1);
+  assert.equal(grants.issue({ id: 1 }).code, lasting);
+  for (const value of [code, lasting]) assert.equal(grants.authorize(as(value)).account, 1);
   assert.equal(grants.authorize(as(background), true).account, 1);
   assert.equal(db.prepare('SELECT count(*) AS count FROM narration_grant').get().count, 2);
   db.prepare('DELETE FROM account WHERE id = 1').run();
   assert.throws(() => grants.authorize(as(code)), { status: 401 });
-});
-
-test('a background code is for administrators, outlives the ordinary code and can be revoked', async t => {
-  const { call } = await site(t, [sermon('one', 2), sermon('two', 2)]);
-  assert.equal((await call('background', { send: {} })).status, 401);
-  assert.equal((await call('background', { as: 1, send: {} })).status, 403);
-  const { code, expires } = await call('background', { as: 2, send: {} });
-  assert.ok(expires > Date.now() + 360 * 86400000);
-  const first = await call('claim', { code, send: { languages: ['spa'] } });
-  assert.equal(first.jobs.length, 1);
-  await call('code', { as: 2, send: {} });
-  const second = await call('claim', { code, send: { languages: ['spa'] } });
-  assert.equal(second.jobs.length, 1, 'a new ordinary code leaves it alone');
-  assert.notEqual(second.jobs[0].slug, first.jobs[0].slug, 'its leases count as live');
-  const { code: another } = await call('background', { as: 2, send: {} });
-  assert.equal((await call('claim', { code, send: {} })).status, 200, 'so does another background code');
-  await call('code', { as: 2, send: { revoke: true } });
-  assert.equal((await call('claim', { code: another, send: {} })).status, 200, 'and revoking the ordinary codes');
-  await call('background', { as: 2, send: { revoke: true } });
-  assert.equal((await call('claim', { code: another, send: {} })).status, 401);
-  assert.equal((await call('claim', { code, send: {} })).status, 401);
 });
 
 test('a worker without an account is limited and its work always waits for review', async t => {

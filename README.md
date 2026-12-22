@@ -44,7 +44,7 @@ Deploy the included Dockerfile, or run `scripts/start.sh`, behind an HTTPS rever
 
 ## Contribute narration with Colab
 
-On the website, sign in and open **Account → Contribute GPU time**. Download the notebook, open it in Colab, select a GPU, and run the code cell. Generate a worker code from your account and paste it into the hidden notebook prompt. The same code can be used in multiple Colab runtimes and expires after 48 hours. Revoke it from your account to release its current jobs. Running workers pick up changes to the worker scripts after their current sermon; see [Fixing workers while they run](docs/TRANSLATIONS.md#fixing-workers-while-they-run).
+On the website, sign in and open **Account → Contribute GPU time**. Download the notebook, open it in Colab, select a GPU, and run the code cell. Copy the worker code from your account and paste it into the hidden notebook prompt. The same code can be used in multiple Colab runtimes and does not expire. Revoke it from your account to release its current jobs. Running workers pick up changes to the worker scripts after their current sermon; see [Fixing workers while they run](docs/TRANSLATIONS.md#fixing-workers-while-they-run).
 
 Each GPU claims one sermon, renews its lease while rendering with Qwen, and sends the recording and paragraph timings for review. An interrupted job becomes available when its lease expires. Contributor recordings are stored outside the public website until reviewed.
 

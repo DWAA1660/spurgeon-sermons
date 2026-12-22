@@ -91,7 +91,7 @@ def main():
     else:
         code = (os.environ.pop("SPURGEON_CODE", "") or ask()).strip()
     if not re.fullmatch(r"(?:nw|an)_[a-f0-9]{64}", code):
-        raise SystemExit("That is not a worker code. Generate one on the Translations page.")
+        raise SystemExit("That is not a worker code. Get yours from the Translations page.")
     if options.gemini:
         key = os.environ.get("GEMINI_API_KEY", "").strip() or ask_key().strip()
         if len(key) < 20 or re.search(r"\s", key):
@@ -113,7 +113,7 @@ def main():
                 fetch(code, folder / "launcher.py")
             except urllib.error.HTTPError as error:
                 if error.code == 401 and not options.background:
-                    raise SystemExit("The worker code has expired or was revoked. Generate a new one on the Translations page.") from None
+                    raise SystemExit("The worker code is no longer valid. Get the current one from the Translations page.") from None
                 print(f"The site did not accept this worker ({error}).", flush=True)
             except OSError as error:
                 if status is None and not options.background:

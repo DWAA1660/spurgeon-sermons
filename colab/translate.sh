@@ -57,9 +57,9 @@ main() {
   fi
 
   if [ -n "$code" ]; then
-    [ "${#code}" = 67 ] || stop 'That is not a worker code. Generate one on the Translations page.'
+    [ "${#code}" = 67 ] || stop 'That is not a worker code. Get yours from the Translations page.'
     curl -fsS -o /dev/null -H "Authorization: Bearer $code" "$site/api/translation/worker" ||
-      stop 'The site did not accept the worker code. It may have expired or been revoked.'
+      stop 'The site did not accept the worker code. Get the current one from the Translations page.'
   elif [ "$mode" = background ]; then
     stop 'Give the worker code after the command.'
   fi

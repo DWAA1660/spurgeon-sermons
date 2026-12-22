@@ -60,7 +60,7 @@ class Release:
                 return response.read()
         except urllib.error.HTTPError as error:
             if error.code == 401:
-                raise Refused("The worker code has expired or was revoked. Get a new one from your account.") from None
+                raise Refused("The worker code is no longer valid. Get the current one from the website.") from None
             raise
 
     def refresh(self):

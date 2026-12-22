@@ -87,9 +87,9 @@ if ($Anonymous) {
 }
 $Code = $Code.Trim()
 if (-not $Code -and -not $Background) { $Code = (Read-Host 'Paste your worker code and press Enter').Trim() }
-if ($Code -notmatch '^(nw|an)_[a-f0-9]{64}$') { throw 'That is not a worker code. Generate one on the Translations page.' }
+if ($Code -notmatch '^(nw|an)_[a-f0-9]{64}$') { throw 'That is not a worker code. Get yours from the Translations page.' }
 try { Invoke-RestMethod -Uri "$site/api/translation/worker" -Headers @{ Authorization = "Bearer $Code" } | Out-Null }
-catch { throw "The site did not accept the worker code. It may have expired or been revoked. ($($_.Exception.Message))" }
+catch { throw "The site did not accept the worker code. Get the current one from the Translations page. ($($_.Exception.Message))" }
 
 if (-not $Background) {
   New-Item -ItemType Directory -Force $base | Out-Null
