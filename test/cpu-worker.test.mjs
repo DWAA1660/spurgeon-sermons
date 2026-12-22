@@ -109,6 +109,46 @@ translator.fetch(sys.argv[2], Path("models/model.gguf"), int(sys.argv[3]), sys.a
   assert.ok(ranges[0] === 0 && ranges[1] > 0 && ranges[2] === 0, String(ranges));
 });
 
+test('a model that repeats itself is stopped early and asked again', { skip }, async t => {
+  const home = await folder(t), asked = [];
+  let stopped = 0;
+  const english = ['The Lord is our refuge and he shall never put to shame those who trust in him.', 'Let us therefore come boldly, and find mercy and grace in every time of need.'];
+  const spanish = ['El Señor es nuestro refugio y nunca avergonzará a los que confían en él.', 'Acerquémonos, pues, con confianza, y hallemos misericordia y gracia en todo tiempo de necesidad.'];
+  const model = createServer(async (req, res) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const { stream, messages } = JSON.parse(raw);
+    assert.equal(stream, true);
+    asked.push([...messages[1].content.matchAll(/<<(p\d)>>/g)].map(match => match[1]).join());
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    const send = content => res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
+    if (asked.length > 1) { send(`<<p2>>\n${spanish[1]}\n`); return res.end('data: [DONE]\n\n'); }
+    send(`<<p1>>\n${spanish[0]}\n<<p2>>\n`);
+    // Without end, as the real one did.
+    const timer = setInterval(() => send('y hallemos misericordia y gracia, '), 2);
+    res.on('close', () => { stopped++; clearInterval(timer); });
+  }).listen(0, '127.0.0.1');
+  await once(model, 'listening');
+  t.after(() => { model.close(); model.closeAllConnections(); });
+  const child = spawn(python, ['-B', '-c', `
+import json, sys, threading
+sys.path.insert(0, sys.argv[1])
+import translator
+model = translator.Model(sys.argv[2], "m", "m", True, watch=True)
+language = {"english": "Spanish", "name": "Español", "native": "Español", "script": "Latin", "code": "spa", "note": "", "notes": "", "style": ""}
+translator.SYSTEM = "Translate."
+print("RESULT" + json.dumps(translator.translate_chunk(model, language, "Refuge", list(zip(["p1", "p2"], json.loads(sys.argv[3]))), "", threading.Event())))
+assert not translator.runaway("Holy, holy, holy, Lord God Almighty. " * 4 + "He shall reign for ever and ever, and of his kingdom there shall be no end. " * 3, 10000)
+`, colab, `http://127.0.0.1:${model.address().port}/v1`, JSON.stringify(english)], { cwd: home, env: { ...process.env, PYTHONUTF8: '1' } });
+  let output = '';
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
+  assert.equal((await once(child, 'close'))[0], 0, output);
+  assert.deepEqual(JSON.parse(output.split('RESULT')[1]), { p1: spanish[0], p2: spanish[1] }, output);
+  assert.deepEqual(asked, ['p1,p2', 'p2'], 'the finished part is kept');
+  assert.equal(stopped, 1);
+  assert.match(output, /got stuck after \d{3} characters/);
+});
+
 test('the start scripts parse and refuse a wrong code', async t => {
   const home = await folder(t);
   await mkdir(join(home, 'colab'));

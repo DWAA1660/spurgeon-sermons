@@ -103,6 +103,11 @@ def problem(language, english, translated):
     return None
 
 
+def runaway(text, most):
+    """Whether a model that is still writing has got stuck: it repeats itself, or wrote more than the checks accept."""
+    return len(text) > most or (len(text) > 300 and text.count(text[-60:]) >= 5)
+
+
 def split_long(text):
     pieces, current = [], ""
     for sentence in re.split(r"(?<=[.!?;][”’)\]])\s+|(?<=[.!?;])\s+", text):
@@ -175,21 +180,43 @@ class Refused(Exception):
 
 
 class Model:
-    def __init__(self, endpoint, name, label, vllm):
+    def __init__(self, endpoint, name, label, vllm, watch=False):
         self.endpoint, self.name, self.label, self.vllm = endpoint.rstrip("/"), name, label, vllm
+        self.watch = watch  # Read along, and stop a model that is stuck. On a processor that saves many minutes.
 
-    def ask(self, system, user, temperature, limit):
+    def ask(self, system, user, temperature, limit, most=0):
         payload = {"model": self.name, "temperature": temperature, "top_p": 0.8, "max_tokens": limit,
                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
         if self.vllm:
             payload.update(top_k=20, repetition_penalty=1.03, chat_template_kwargs={"enable_thinking": False})
         else:
             payload["reasoning_effort"] = "none"
+        if self.watch:
+            payload["stream"] = True
         request = urllib.request.Request(f"{self.endpoint}/chat/completions", data=json.dumps(payload).encode(),
                                          headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=1800) as response:
-            choice = json.load(response)["choices"][0]
-        return re.sub(r"^.*?</think>", "", choice["message"]["content"] or "", flags=re.S)
+            output = self.follow(response, most) if self.watch else json.load(response)["choices"][0]["message"]["content"] or ""
+        return re.sub(r"^.*?</think>", "", output, flags=re.S)
+
+    def follow(self, response, most):
+        output = ""
+        for line in response:
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                return output
+            event = json.loads(data)
+            if "error" in event:
+                raise ConnectionError(f"The model server failed: {event['error']}")
+            for choice in event.get("choices", []):
+                output += choice.get("delta", {}).get("content") or ""
+            if runaway(output, most):
+                print(f"  The model got stuck after {len(output)} characters. Trying that text again.", flush=True)
+                # Closing the connection stops the model. The segments before the one it was stuck in are kept.
+                return output[:max(output.rfind("<<"), 0)]
+        raise ConnectionError("The model server closed the connection")
 
 
 def parse(output, wanted):
@@ -219,7 +246,9 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
             if before and not interface:
                 intro += f"The preceding English, for context only (do not translate it): …{before[-300:]}\n"
             user = f"{intro}\nTranslate into {language['english']}:\n\n{text}"
-            output = model.ask(system, user, 0.2 + 0.15 * attempt, min(6000, 200 + 24 * len(group) + size * 2))
+            # The most that problem() accepts, with room for the markers.
+            most = 200 + sum(30 + max(3 * len(english), 6 * min(len(english), 200) + 60) for _, english in group)
+            output = model.ask(system, user, 0.2 + 0.15 * attempt, min(6000, 200 + 24 * len(group) + size * 2), most)
             answers = parse(output, {name for name, _ in group})
             if len(group) == 1 and not answers and "<<" not in output:
                 answers = {group[0][0]: output.strip()}  # The model dropped the only marker.
@@ -660,7 +689,7 @@ def llama():
 
 def serve_cpu(outdated=lambda: False):
     """Start llama.cpp on the processor, or use the server an earlier version of this worker left running."""
-    connect = lambda name: (Model(f"http://127.0.0.1:{CPU_PORT}/v1", name, name, True), 1, 1)
+    connect = lambda name: (Model(f"http://127.0.0.1:{CPU_PORT}/v1", name, name, True, watch=True), 1, 1)
     models = Path("models")
 
     def command(server, files):
