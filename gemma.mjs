@@ -11,7 +11,7 @@ const update = 75; // The launcher replaced itself and wants to be started again
 const giveUp = 77; // Trying again cannot help, for example because Google refused the key.
 const launcher = new URL('./colab/launcher.py', import.meta.url);
 
-export function startGemma({ site, data, key, python = process.platform === 'win32' ? 'python' : 'python3', options = [], retry = 30 * 60 * 1000, log = console.log }) {
+export function startGemma({ site, data, key, python = process.platform === 'win32' ? 'python' : 'python3', options = [], identify = () => {}, retry = 30 * 60 * 1000, log = console.log }) {
   const folder = join(data, 'gemma');
   let child, timer, stopped = false;
   const say = text => log(`Gemma: ${text}`);
@@ -41,7 +41,9 @@ export function startGemma({ site, data, key, python = process.platform === 'win
     }
     child.stdin.on('error', () => {}); // It ended at once; its status says why.
     // A new identity each time, so sermons left behind by a restart do not count against this one.
-    child.stdin.end(`an_${randomBytes(32).toString('hex')}\n`);
+    const identity = `an_${randomBytes(32).toString('hex')}`;
+    identify(identity);
+    child.stdin.end(`${identity}\n`);
     let missing = false;
     child.on('error', error => { missing = true; say(`the worker cannot run here (${error.code === 'ENOENT' ? 'Python is not installed' : error.message}).`); });
     child.on('close', status => {

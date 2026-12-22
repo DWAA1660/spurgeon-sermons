@@ -4,7 +4,7 @@
 // narration workers, lease a few jobs, and return the text keyed by paragraph id. Published editions
 // are plain files, library/texts/<language>/<sermon>.json, with the same block ids as the English, so
 // notes, reading positions and (later) audio timings carry over.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { cleanSermon, segmentsHash, segmentsOf } from './text-clean.mjs';
@@ -59,8 +59,25 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
   const anonymousJobs = db.prepare("SELECT coalesce(sum(state = 'leased' AND lease_until > ?), 0) AS leases, coalesce(sum(state = 'review'), 0) AS review FROM translation_job WHERE grant LIKE 'anon:%'");
   // Sermons that anonymous workers failed at. They are left to the others, and not set aside for everyone.
   const anonymousFailures = new Map();
-  // The jobs of one contributor. Account 0 stands for everyone without an account.
-  const from = account => account === 0 ? { where: "grant LIKE 'anon:%'", values: [] } : { where: 'owner = ?', values: [account] };
+  // The site's own worker (gemma.mjs) is one without an account too, but has its own line for review.
+  const own = new Set();
+  const ownPrefix = 'anon:gemma:';
+  const ownModel = 'google/gemma-4-26b-a4b-it';
+  // Its first sermons came before it had a line.
+  if (!db.prepare('SELECT 1 FROM translation_job WHERE grant LIKE ? LIMIT 1').get(`${ownPrefix}%`)) {
+    db.prepare("UPDATE translation_job SET grant = ? || substr(grant, 6) WHERE grant LIKE 'anon:%' AND model = ?").run(ownPrefix, ownModel);
+  }
+  // Contributors that are not accounts, by the number the Translations page knows them by.
+  const groups = new Map([
+    [0, { email: 'Computers without an account', where: `grant LIKE 'anon:%' AND grant NOT LIKE '${ownPrefix}%'` }],
+    [-1, { email: 'Gemma on this site', where: `grant LIKE '${ownPrefix}%'` }],
+  ]);
+  // The jobs of one contributor.
+  const from = account => groups.has(account) ? { where: groups.get(account).where, values: [] } : { where: 'owner = ?', values: [account] };
+  function authorize(request) {
+    const grant = grants.authorize(request, true);
+    return own.has(grant.digest) ? { ...grant, digest: grant.digest.replace('anon:', ownPrefix) } : grant;
+  }
 
   let catalogCache = null;
   async function catalog() {
@@ -262,9 +279,11 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
           sum(state = 'review') AS review, sum(state = 'published') AS published, sum(state = 'leased' AND lease_until > ?) AS active, max(changed) AS changed
         FROM translation_job JOIN account ON account.id = owner LEFT JOIN translation_trust ON translation_trust.account = account.id
         GROUP BY account.id ORDER BY review DESC, changed DESC`).all(Date.now()).map(row => ({ ...row, trusted: Boolean(row.trusted) || grants.isAdmin({ id: row.id }) }));
-      const anonymous = db.prepare(`SELECT count(*) AS jobs, sum(state = 'review') AS review, sum(state = 'published') AS published, sum(state = 'leased' AND lease_until > ?) AS active, max(changed) AS changed
-        FROM translation_job WHERE grant LIKE 'anon:%'`).get(Date.now());
-      if (anonymous.jobs) contributors.unshift({ ...anonymous, id: 0, email: 'Computers without an account', trusted: false });
+      for (const [id, { email, where }] of groups) {
+        const { jobs, ...totals } = db.prepare(`SELECT count(*) AS jobs, sum(state = 'review') AS review, sum(state = 'published') AS published, sum(state = 'leased' AND lease_until > ?) AS active, max(changed) AS changed
+          FROM translation_job WHERE ${where}`).get(Date.now());
+        if (jobs) contributors.unshift({ ...totals, id, email, trusted: false });
+      }
       return json(response, 200, {
         checkedAt: Date.now(), total, contributors,
         languages: list.slice(1).map(language => ({ ...language, ...byLanguage.get(language.code) })),
@@ -282,7 +301,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     const input = await body(request);
     if (route === 'trust') {
       // Nobody can vouch for what comes later without an account, so this publishes only what is waiting.
-      if (input?.account === 0) return json(response, 200, { trusted: false, published: await publishReviewed(0) });
+      if (groups.has(input?.account)) return json(response, 200, { trusted: false, published: await publishReviewed(input.account) });
       if (!db.prepare('SELECT 1 FROM account WHERE id = ?').get(Number(input?.account))) throw fail(404, 'Unknown contributor');
       if (input.trusted === false) {
         db.prepare('DELETE FROM translation_trust WHERE account = ?').run(input.account);
@@ -349,7 +368,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       }
       return json(response, 201, grants.issueBackground(account));
     }
-    const grant = grants.authorize(request, true);
+    const grant = authorize(request);
     if (await worker.handle(request, response, route)) return;
     if (request.method !== 'POST') throw fail(405, 'Method unavailable');
     if (route === 'claim') {
@@ -377,5 +396,8 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     return json(response, 200, { ok: true });
   }
 
-  return { handle, english, adopt, titles };
+  // Recognises the identity that the site's own worker is about to use.
+  const adoptWorker = code => { own.add(`anon:${createHash('sha256').update(code).digest('hex')}`); };
+
+  return { handle, english, adopt, adoptWorker, titles };
 }

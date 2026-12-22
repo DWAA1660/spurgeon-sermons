@@ -61,7 +61,7 @@ Run the Windows command as SYSTEM, for example from a remote management tool. It
 
 ### Gemma on Google's free servers
 
-The site can translate by itself with Gemma 4 26B through the free tier of the Gemini API. Create a key at https://aistudio.google.com/apikey in a project without billing, add `GEMINI_API_KEY=...` to the site's `.env` and restart the site. Python 3 must be installed on the server. `gemma.mjs` runs the same worker as everyone else, as a computer without an account, so its work waits under **Computers without an account**. Its messages start with `Gemma:` in the site's log.
+The site can translate by itself with Gemma 4 26B through the free tier of the Gemini API. Create a key at https://aistudio.google.com/apikey in a project without billing, add `GEMINI_API_KEY=...` to the site's `.env` and restart the site. Python 3 must be installed on the server. `gemma.mjs` runs the same worker as everyone else, as a computer without an account, so its work waits for review, under **Gemma on this site** on the Translations page. Its messages start with `Gemma:` in the site's log.
 
 - It stays under the reported limits (30 requests and 16,000 tokens a minute), and waits when Google asks it to or the day's allowance is used up.
 - Google's free servers are often too busy (503). The worker keeps trying, and this never counts against a sermon.

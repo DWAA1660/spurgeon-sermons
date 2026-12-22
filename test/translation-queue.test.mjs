@@ -232,8 +232,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")`, fileURLToPath(new URL('../col
   assert.equal(db.prepare('SELECT max(failures) AS failures FROM translation_job').get().failures, 0);
 });
 
-test('the site runs Gemma itself, and its work waits for review', { skip: !python && 'Python is not installed' }, async t => {
-  const { data, db, origin } = await site(t, [sermon('one')]);
+test('the site runs Gemma itself, and its work waits for review on its own line', { skip: !python && 'Python is not installed' }, async t => {
+  const { call, data, db, origin, queue, root } = await site(t, [sermon('one'), sermon('two')]);
   const google = createServer(async (req, res) => {
     let raw = '';
     for await (const chunk of req) raw += chunk;
@@ -252,7 +252,7 @@ test('the site runs Gemma itself, and its work waits for review', { skip: !pytho
     let stop;
     await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(output)), 30000);
-      stop = startGemma({ site: origin, data, key, python: name, options: ['--languages', 'spa', '--limit', '1', '--endpoint', `http://127.0.0.1:${google.address().port}/v1beta`],
+      stop = startGemma({ site: origin, data, key, python: name, identify: queue.adoptWorker, options: ['--languages', 'spa', '--limit', '1', '--endpoint', `http://127.0.0.1:${google.address().port}/v1beta`],
         log: line => { output += `${line}\n`; if (last.test(line)) { clearTimeout(timer); resolve(); } } });
     });
     stop();
@@ -267,6 +267,17 @@ test('the site runs Gemma itself, and its work waits for review', { skip: !pytho
   assert.doesNotMatch(output, /test-key|an_[a-f0-9]{8}/);
   assert.deepEqual({ ...db.prepare("SELECT state, owner, model FROM translation_job WHERE slug = 'one'").get() }, { state: 'review', owner: null, model: 'google/gemma-4-26b-a4b-it' });
   await access(join(data, 'gemma', 'launcher.py'));
+  // Another computer without an account has a line of its own, even if it names the same model.
+  const code = 'an_' + 'c'.repeat(64);
+  const [job] = (await call('claim', { code, send: { languages: ['spa'] } })).jobs;
+  await call(`jobs/spa/${job.slug}/complete`, { code, send: { lease: job.lease, model: 'google/gemma-4-26b-a4b-it', segments: answer(job) } });
+  const lines = async () => Object.fromEntries((await call('admin/status', { as: 2 })).contributors.map(line => [line.id, [line.email, line.review, line.published]]));
+  assert.deepEqual(await lines(), { 0: ['Computers without an account', 1, 0], '-1': ['Gemma on this site', 1, 0] });
+  assert.equal((await call('admin/sample?account=-1', { as: 2 })).slug, 'one');
+  assert.equal((await call('admin/trust', { as: 2, send: { account: -1 } })).published, 1);
+  assert.deepEqual(await lines(), { 0: ['Computers without an account', 1, 0], '-1': ['Gemma on this site', 0, 1] });
+  await access(join(root, 'library', 'texts', 'spa', 'one.json'));
+  assert.equal((await call('admin/reject', { as: 2, send: { account: 0 } })).rejected, 1);
 });
 
 test('the GPU worker translates a sermon end to end', { skip: !python && 'Python is not installed' }, async t => {

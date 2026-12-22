@@ -411,5 +411,5 @@ server.listen(port, host, () => {
   console.log(`Spurgeon's Sermons at http://${host}:${server.address().port}`);
   // Only on the public site, so a copy on a developer's computer does not translate.
   const key = process.env.GEMINI_API_KEY?.trim();
-  if (secure && key && process.env.SPURGEON_GEMMA !== '0') startGemma({ site: `http://127.0.0.1:${server.address().port}`, data, key });
+  if (secure && key && process.env.SPURGEON_GEMMA !== '0') startGemma({ site: `http://127.0.0.1:${server.address().port}`, data, key, identify: translation.adoptWorker });
 });
