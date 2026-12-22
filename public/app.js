@@ -1361,6 +1361,11 @@ function wireAuthForm() {
 
 const windowsCommand = options => `powershell -NoProfile -Command "& ([scriptblock]::Create((irm ${location.origin}/translate.ps1))) ${options}"`;
 const linuxCommand = (options, shell = 'sh') => `curl -fsSL ${location.origin}/translate.sh | ${shell} -s -- ${options}`;
+// Google's servers do the work here, so any computer will do. The person's own key is asked for in the window.
+const gemmaFields = (windows, linux) => `<h3>With Google’s free Gemma service</h3>
+    <p class="muted small">Works on any computer. First create your own free key at <a class="link" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>, in a project without billing. The command asks for it. The key stays on your computer and goes only to Google, never to this site. Keep the window open; Ctrl+C stops it.</p>
+    ${copyField('Windows, with Gemma: paste into PowerShell', windowsCommand(`-Gemma ${windows}`))}
+    ${copyField('Linux, with Gemma: paste into a terminal', linuxCommand(`${linux} gemma`))}`;
 const copyField = (label, value) => `<div class="field copy-field"><span>${label}</span><textarea readonly rows="${value.length > 80 ? 3 : 2}" spellcheck="false" autocomplete="off" aria-label="${label}">${escape(value)}</textarea><button type="button" class="btn ghost sm" data-copy-field>Copy</button></div>`;
 
 function codeSheet(content) {
@@ -1384,13 +1389,15 @@ async function workerCode(kind) {
   codeSheet(`<h2 id="sheet-title">Worker code</h2>
     <p class="muted">The code gives access to the work queue until ${escape(new Date(expires).toLocaleString())}. You can use it on several computers.</p>
     ${copyField('For the Colab notebook', code)}
-    ${kind === 'translation' ? `${copyField('For a Windows computer: paste into PowerShell', windowsCommand(`-Code ${code}`))}${copyField('For a Linux computer: paste into a terminal', linuxCommand(code))}
+    ${kind === 'translation' ? `<div data-verbatim>${gemmaFields(`-Code ${code}`, code)}<h3>With this computer’s processor</h3></div>${copyField('For a Windows computer: paste into PowerShell', windowsCommand(`-Code ${code}`))}${copyField('For a Linux computer: paste into a terminal', linuxCommand(code))}
     <p class="muted small">These two use the processor. They need 8 GB of free memory and download 7 GB, or 32 GB for the better model when 22 GB of memory is free. Press Ctrl+C to stop.</p>` : ''}`);
 }
 
 function anonymousWorker() {
   codeSheet(`<div data-verbatim><h2 id="sheet-title">Help without an account</h2>
     <p class="muted">Your computer’s translations are checked before they appear on the site.</p>
+    ${gemmaFields('-Anonymous', 'anonymous')}
+    <h3>With this computer’s processor</h3>
     ${copyField('Windows: paste into PowerShell', windowsCommand('-Anonymous'))}
     ${copyField('Linux: paste into a terminal', linuxCommand('anonymous'))}
     <p class="muted small">Works on the processor until you press Ctrl+C. Needs 8 GB of free memory and downloads 7 GB, or 32 GB when 22 GB of memory is free. Run as SYSTEM or root, it installs a background worker.</p></div>`);

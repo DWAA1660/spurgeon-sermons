@@ -172,3 +172,33 @@ test('the start scripts parse and refuse a wrong code', async t => {
     assert.match(run.stderr, /not a worker code/);
   }
 });
+
+test('the start script passes a Google key to the worker only, and never shows it', { skip }, async t => {
+  const home = await folder(t);
+  const key = 'test-key-' + 'k'.repeat(30);
+  const seen = [];
+  const web = createServer((req, res) => {
+    seen.push(req.url + JSON.stringify(req.headers));
+    // Stands in for launcher.py.
+    res.end(`import os, sys
+print("OPTIONS", " ".join(sys.argv[2:]), "KEY", os.environ.get("GEMINI_API_KEY") == "${key}", "CODE", "SPURGEON_CODE" in os.environ, sys.stdin.readline()[:3], os.path.basename(os.getcwd()))`);
+  }).listen(0, '127.0.0.1');
+  await once(web, 'listening');
+  t.after(() => web.close());
+  await writeFile(join(home, 'translate.py'), (await readFile(join(colab, 'translate.py'), 'utf8'))
+    .replaceAll('__SITE__', `http://127.0.0.1:${web.address().port}`)
+    .replace('8097', '0')); // Any free port, in case a real worker is running on this computer.
+  const run = async (options, env) => {
+    const child = spawn(python, ['-B', join(home, 'translate.py'), ...options], { env: { ...process.env, SPURGEON_CODE: `an_${'a'.repeat(64)}`, PYTHONUTF8: '1', ...env } });
+    let output = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { output += chunk; });
+    child.stdin.end();
+    return { status: (await once(child, 'close'))[0], output };
+  };
+  const good = await run(['--gemini', '--languages=spa'], { GEMINI_API_KEY: ` ${key} ` });
+  assert.equal(good.status, 0, good.output);
+  assert.match(good.output, /OPTIONS translation --gemini --languages spa KEY True CODE False an_ gemma/);
+  assert.doesNotMatch(good.output + seen.join(), /test-key/);
+  assert.match((await run(['--gemini'], { GEMINI_API_KEY: 'short' })).output, /not a Google key/);
+  assert.match((await run(['--gemini', '--background'], { GEMINI_API_KEY: key })).output, /does not run in the background/);
+});

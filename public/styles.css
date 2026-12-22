@@ -246,6 +246,7 @@ main.enter { animation: enter .28s var(--ease); }
 .field input:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 textarea { resize: vertical; line-height: 1.5; }
 .copy-field { margin-top: 14px; justify-items: start; }
+.sheet h3 { margin: 22px 0 6px; }
 .copy-field textarea { font: .8rem/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; resize: none; field-sizing: content; }
 .check { display: flex; align-items: center; gap: 10px; font-size: .92rem; }
 .check input { width: 18px; height: 18px; accent-color: var(--accent); }

@@ -67,7 +67,9 @@ The site can translate by itself with Gemma 4 26B through the free tier of the G
 - Google's free servers are often too busy (503). The worker keeps trying, and this never counts against a sermon.
 - `SPURGEON_GEMMA=0` turns it off without removing the key.
 
-To run it on another computer, set `GEMINI_API_KEY` there and start `launcher.py` with `--gemini`.
+Volunteers can do the same on any computer. **Generate worker code** and **Help without an account** both show commands with `-Gemma` (Linux: `gemma`). The person creates their own free key and pastes it when the command asks. It is not stored and goes only to Google; the site never sees it. Setting `GEMINI_API_KEY` on that computer skips the question. It works in an open window until Ctrl+C, beside a processor worker if there is one, and not as a background task.
+
+Each person needs their own key, because Google's limits apply to a project. More people help only as far as Google's free servers have room.
 
 ### Colab limits
 

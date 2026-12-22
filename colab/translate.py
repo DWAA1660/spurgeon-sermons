@@ -1,4 +1,4 @@
-"""Translate Spurgeon's sermons on this computer's processor.
+"""Translate Spurgeon's sermons on this computer's processor, or with Google's free Gemma service.
 
 translate.ps1 (Windows) and translate.sh (Linux) download this file and start it. It fetches
 launcher.py, which downloads the model and keeps the worker up to date, and starts it again when it
@@ -6,6 +6,9 @@ ends. The site serves all three with its own address in place of the marker belo
 
 With --background it runs without a window or questions, as the task or service the scripts install.
 It then reads the worker code from code.txt beside this file and writes to work/worker.log.
+
+With --gemini Google's servers do the work. The person's own Google key comes from GEMINI_API_KEY or a
+question. It is not stored, and goes only to Google.
 """
 
 import argparse
@@ -31,6 +34,12 @@ def ask():
     return getpass("Paste your worker code and press Enter (it stays hidden): ")
 
 
+def ask_key():
+    from getpass import getpass
+    print("Get a free key at https://aistudio.google.com/apikey, in a project without billing. It stays on this computer and goes only to Google.", flush=True)
+    return getpass("Paste your Google key and press Enter (it stays hidden): ")
+
+
 def stay_awake():
     """Keep Windows from going to sleep while this runs. The screen may still turn off."""
     if os.name == "nt":
@@ -45,9 +54,9 @@ def fetch(code, path):
         path.write_bytes(response.read())
 
 
-def work(code, folder, languages, output):
+def work(code, folder, languages, output, kind):
     """Run the launcher once and return its status."""
-    command = [sys.executable, "-u", str(folder / "launcher.py"), SITE, "translation", "--cpu", "--languages", languages]
+    command = [sys.executable, "-u", str(folder / "launcher.py"), SITE, "translation", kind, "--languages", languages]
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT if output else None,
                                text=True, cwd=folder, env={**os.environ, "PYTHONUTF8": "1"})
     try:
@@ -66,8 +75,11 @@ def main():
     parser = argparse.ArgumentParser(description="Translate Spurgeon's sermons on this computer's processor.")
     parser.add_argument("--background", action="store_true", help="run as an installed task or service")
     parser.add_argument("--languages", default="", help="ISO 639-3 codes separated by commas; empty means wherever help is needed")
+    parser.add_argument("--gemini", action="store_true", help="use Google's free Gemma service instead of the processor")
     options = parser.parse_args()
-    folder, output = HERE / "work", None
+    if options.gemini and options.background:
+        raise SystemExit("The Gemma worker does not run in the background, because it does not store the Google key.")
+    folder, output = HERE / ("gemma" if options.gemini else "work"), None
     folder.mkdir(exist_ok=True)
     if options.background:
         log = folder / "worker.log"
@@ -80,9 +92,15 @@ def main():
         code = (os.environ.pop("SPURGEON_CODE", "") or ask()).strip()
     if not re.fullmatch(r"(?:nw|an)_[a-f0-9]{64}", code):
         raise SystemExit("That is not a worker code. Generate one on the Translations page.")
+    if options.gemini:
+        key = os.environ.get("GEMINI_API_KEY", "").strip() or ask_key().strip()
+        if len(key) < 20 or re.search(r"\s", key):
+            raise SystemExit("That is not a Google key. Copy the whole key from https://aistudio.google.com/apikey and run the command again.")
+        os.environ["GEMINI_API_KEY"] = key
     alone = socket.socket()
     try:
-        alone.bind(("127.0.0.1", 8098))  # Held while this runs, so that two workers never share one processor.
+        # Held while this runs, so that two workers never share one processor or one Google key.
+        alone.bind(("127.0.0.1", 8097 if options.gemini else 8098))
     except OSError:
         raise SystemExit("A translation worker is already running on this computer.") from None
     if not options.background:
@@ -101,7 +119,7 @@ def main():
                 if status is None and not options.background:
                     raise SystemExit(f"The site cannot be reached: {error}") from None
                 print(f"The site cannot be reached ({error}).", flush=True)
-        status = work(code, folder, options.languages, output) if (folder / "launcher.py").exists() else 1
+        status = work(code, folder, options.languages, output, "--gemini" if options.gemini else "--cpu") if (folder / "launcher.py").exists() else 1
         if status == UPDATE:
             continue
         if not options.background and status in (0, GIVE_UP):

@@ -1,4 +1,4 @@
-# Translate Spurgeon's sermons on this computer's processor.
+# Translate Spurgeon's sermons on this computer's processor, or with Google's free Gemma service.
 #
 #   powershell -NoProfile -Command "& ([scriptblock]::Create((irm __SITE__/translate.ps1))) -Code nw_..."
 #
@@ -7,12 +7,13 @@
 # The task runs as LOCAL SERVICE, an account with few rights, because the worker updates itself from the site.
 #
 #   -Anonymous           without a worker code; an administrator of the site reviews the translations
+#   -Gemma               let Google's free servers do the work, with your own key from https://aistudio.google.com/apikey
 #   -Languages spa,por   only these languages
 #   -Folder D:\          keep the model on another disk
 #   -Remove              stop and delete the background worker and its files
 #
 # Plain ASCII, and nothing newer than Windows PowerShell 5.1.
-param([string]$Code = '', [string]$Languages = '', [string]$Folder = '', [switch]$Anonymous, [switch]$Background, [switch]$Remove)
+param([string]$Code = '', [string]$Languages = '', [string]$Folder = '', [switch]$Anonymous, [switch]$Gemma, [switch]$Background, [switch]$Remove)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -21,6 +22,7 @@ $task = 'Spurgeon Translation'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $admin = ([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($identity.IsSystem) { $Background = $true }
+if ($Gemma -and $Background) { throw 'The Gemma worker runs in an open window only, because it does not store the Google key. Run this as a signed-in person.' }
 if (($Background -or $Remove) -and -not $admin) { throw 'Open PowerShell as an administrator for this.' }
 if ($Languages -notmatch '^[a-z,]*$') { throw 'Languages are codes such as spa,por.' }
 if (-not $Folder) { $Folder = if ($Background -or $Remove) { $env:ProgramData } else { $HOME } }
@@ -94,8 +96,22 @@ if (-not $Background) {
   $python = Find-Python
   if (-not $python) { $python = Install-Python }
   Invoke-WebRequest -UseBasicParsing -Uri "$site/translate.py" -OutFile "$base\translate.py"
+  $options = @("--languages=$Languages")
+  $asked = $false
+  if ($Gemma) {
+    $options += '--gemini'
+    if ($env:GEMINI_API_KEY) { Write-Host 'Using the Google key in GEMINI_API_KEY.' } else {
+      Write-Host 'Get a free key at https://aistudio.google.com/apikey, in a project without billing. It stays on this computer and goes only to Google.'
+      $secret = Read-Host 'Paste your Google key and press Enter (it stays hidden)' -AsSecureString
+      $env:GEMINI_API_KEY = (New-Object Net.NetworkCredential('', $secret)).Password.Trim()
+      $asked = $true
+    }
+  }
   $env:SPURGEON_CODE = $Code
-  try { & $python "$base\translate.py" "--languages=$Languages" } finally { Remove-Item Env:SPURGEON_CODE -ErrorAction SilentlyContinue }
+  try { & $python "$base\translate.py" $options } finally {
+    Remove-Item Env:SPURGEON_CODE -ErrorAction SilentlyContinue
+    if ($asked) { Remove-Item Env:GEMINI_API_KEY -ErrorAction SilentlyContinue }
+  }
   return
 }
 
