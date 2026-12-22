@@ -151,6 +151,17 @@ class Site:
             time.sleep(min(60, 4 * 2 ** attempt))
 
 
+def outdated(origin, code):
+    """Whether the site has a newer version of this worker than the one that is running."""
+    request = urllib.request.Request(f"{origin.rstrip('/')}/api/translation/worker", headers={
+        "Authorization": f"Bearer {code}", "User-Agent": "spurgeon-translator/1"})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return bool(VERSION) and json.load(response)["version"] != VERSION
+    except (OSError, ValueError, KeyError):
+        return False
+
+
 class Refused(Exception):
     def __init__(self, status, message):
         super().__init__(f"{message} ({status})")
@@ -356,21 +367,26 @@ def gpus():
 
 
 SAFE = {"VLLM_USE_DEEP_GEMM": "0"}  # DeepGEMM has failed on some GPUs with FP8 models.
+# vLLM 0.35 has no FlashAttention built for the Blackwell cards with SM 12 (https://github.com/vllm-project/vllm/issues/67177).
+# The driver has to compile it, and drivers older than CUDA 13.2, such as Colab's, refuse. Triton does without it.
+TRITON = ["--attention-backend", "TRITON_ATTN"]
+BLACKWELL = re.compile(r"Blackwell|RTX 50\d\d|GB10", re.I)
 
 
-def plan(memory):
-    """Sermons at once, requests at once and the ways to start a model on a GPU with this many GiB.
+def plan(name, memory):
+    """Sermons at once, requests at once and the ways to start a model on this GPU with this many GiB.
 
     Each way is a model, its vLLM options and extra environment. The next one is tried when one fails.
     """
+    usual = TRITON if BLACKWELL.search(name) else []
     # The T4 has no bfloat16.
-    small = [("Qwen/Qwen3-14B-AWQ", ["--dtype", "half", "--enable-prefix-caching", "--gpu-memory-utilization", "0.92"], {}),
-             ("Qwen/Qwen3-14B-AWQ", ["--dtype", "half", "--enforce-eager", "--gpu-memory-utilization", "0.85"], SAFE)]
+    small = [("Qwen/Qwen3-14B-AWQ", ["--dtype", "half", "--enable-prefix-caching", "--gpu-memory-utilization", "0.92", *usual], {}),
+             ("Qwen/Qwen3-14B-AWQ", ["--dtype", "half", "--enforce-eager", "--gpu-memory-utilization", "0.85", *TRITON], SAFE)]
     if memory >= 38:
         # As in https://recipes.vllm.ai/Qwen/Qwen3.8-27B. Prefix caching would not help: this model
         # caches in blocks longer than the instructions that the requests share.
-        text = ["--language-model-only", "--gpu-memory-utilization", "0.90"]
-        careful = ["--language-model-only", "--gpu-memory-utilization", "0.85", "--enforce-eager", "--no-enable-prefix-caching"]
+        text = ["--language-model-only", "--gpu-memory-utilization", "0.90", *usual]
+        careful = ["--language-model-only", "--gpu-memory-utilization", "0.85", "--enforce-eager", "--no-enable-prefix-caching", *TRITON]
         ways = [("Qwen/Qwen3.8-27B-FP8", text, {}), ("Qwen/Qwen3.8-27B-FP8", careful, SAFE)]
         if memory >= 80:
             ways.append(("Qwen/Qwen3.8-27B", careful, SAFE))  # The same model without FP8.
@@ -448,10 +464,13 @@ def ready(port, alive):
     return False
 
 
-def serve(python, index):
-    """Start vLLM, or use the server an earlier version of this worker left running."""
+def serve(python, index, outdated=lambda: False):
+    """Start vLLM, or use the server an earlier version of this worker left running.
+
+    outdated tells whether the site has a newer worker, which is worth more than another attempt.
+    """
     name, memory = next((name, memory) for number, name, memory in gpus() if number == index)
-    jobs, requests, ways = plan(memory)
+    jobs, requests, ways = plan(name, memory)
     port = 8100 + index
     commands = [[python, "-m", "vllm.entrypoints.openai.api_server", "--model", model, "--host", "127.0.0.1", "--port", str(port),
                  "--max-model-len", "8192", "--max-num-seqs", str(requests), *options] for model, options, _ in ways]
@@ -473,6 +492,9 @@ def serve(python, index):
     clean = {key: value for key, value in os.environ.items() if key not in ("PYTHONPATH", "PYTHONHOME", "MPLBACKEND", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")}
     before = used(index)
     for turn, way in enumerate(order):
+        if turn and outdated():
+            print("The site has a newer version of the worker. Changing to it.", flush=True)
+            raise SystemExit(UPDATE)
         model, _, extra = ways[way]
         log = f"vllm-{index}-{way + 1}.log"
         print(f"GPU {index} ({name}, {memory:.0f} GB): loading {model}{f', attempt {turn + 1} of {len(order)}' if turn else ''}. "
@@ -517,7 +539,7 @@ def main():
     if options.endpoint:
         model, jobs, requests = Model(options.endpoint, options.model, options.model, options.vllm), options.jobs, options.requests
     else:
-        model, jobs, requests = serve(options.python, options.gpu)
+        model, jobs, requests = serve(options.python, options.gpu, lambda: outdated(options.site, code))
     languages = [value.strip() for value in options.languages.split(",") if value.strip()]
     worker = Worker(Site(options.site, code), model, languages, jobs, requests, options.limit)
     status = worker.run()

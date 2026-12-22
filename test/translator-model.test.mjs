@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,13 +13,13 @@ const vllm = `
 import http.server, os, sys
 if "PYTHONPATH" in os.environ or "OMP_NUM_THREADS" in os.environ:
     sys.exit("the notebook's settings reached vLLM")
-if "--enforce-eager" not in sys.argv or os.environ.get("VLLM_USE_DEEP_GEMM") != "0":
+if "TRITON_ATTN" not in sys.argv:
     engine = "(EngineCore pid=4242) ERROR 12-21 17:20:01 [core.py:1808] "
     print("INFO 12-21 17:19:00 [launcher.py:1] starting")
     print(engine + "EngineCore failed to start.")
     print(engine + "Traceback (most recent call last):")
     print(engine + '  File "kernel.py", line 7, in load')
-    print(engine + "RuntimeError: the kernel does not support this GPU")
+    print(engine + "RuntimeError: CUDA error: the provided PTX was compiled with an unsupported toolchain.")
     print("\\n".join(f'(APIServer pid=4000)   File "entry.py", line {n}, in run' for n in range(80)))
     print("(APIServer pid=4000) RuntimeError: Engine core initialization failed. See root cause above. Failed core proc(s): {}")
     sys.exit(1)
@@ -36,7 +36,7 @@ const driver = `
 import json, os, signal, subprocess, sys, time
 sys.path.insert(0, sys.argv[1])
 import translator
-translator.gpus = lambda: [(0, "Test GPU", float(sys.argv[2]))]
+translator.gpus = lambda: [(0, sys.argv[3], float(sys.argv[2]))]
 translator.used = lambda index: 0
 pause = time.sleep
 translator.time.sleep = lambda seconds: pause(min(seconds, 0.2))
@@ -49,6 +49,8 @@ def record(*args, **options):
 translator.subprocess.Popen = record
 os.environ.update(PYTHONPATH="/env/python", OMP_NUM_THREADS="2")
 try:
+    if sys.argv[4] == "outdated":
+        translator.serve(sys.executable, 0, lambda: True)
     model, jobs, requests = translator.serve(sys.executable, 0)
     first = len(started)
     started[-1].kill()
@@ -67,10 +69,17 @@ test('a model that does not start is explained and replaced by a safer way to ru
   await mkdir(server, { recursive: true });
   await writeFile(join(server, 'api_server.py'), vllm);
   await writeFile(join(folder, 'driver.py'), driver);
-  const output = execFileSync(python, ['-B', 'driver.py', fileURLToPath(new URL('../colab', import.meta.url)), '95.6'], { cwd: folder, encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1' }, timeout: 60000 });
-  assert.match(output, /RuntimeError: the kernel does not support this GPU/);
+  const run = (gpu, version) => spawnSync(python, ['-B', 'driver.py', fileURLToPath(new URL('../colab', import.meta.url)), '95.6', gpu, version], { cwd: folder, encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1' }, timeout: 60000 });
+  const outdated = run('Test GPU', 'outdated');
+  assert.equal(outdated.status, 75, 'a newer worker is worth more than another attempt');
+  assert.doesNotMatch(outdated.stdout, /attempt 2/);
+  const output = run('Test GPU', 'current').stdout;
+  assert.match(output, /unsupported toolchain/);
   assert.doesNotMatch(output, /See root cause above/);
   assert.match(output, /attempt 2 of 5/);
   const result = JSON.parse(output.split('RESULT')[1]);
   assert.deepEqual(result, { model: 'Qwen/Qwen3.8-27B-FP8', again: 'Qwen/Qwen3.8-27B-FP8', first: 2, second: 1, jobs: 6 });
+  await rm(join(folder, 'server-0.json'), { force: true });
+  const blackwell = run('NVIDIA RTX PRO 6000 Blackwell Server Edition', 'current').stdout;
+  assert.equal(JSON.parse(blackwell.split('RESULT')[1]).first, 1, 'a Blackwell card starts at the first attempt');
 });
