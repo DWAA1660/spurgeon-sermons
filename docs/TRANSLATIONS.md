@@ -29,7 +29,7 @@ python3 launcher.py https://spurgeon.faithcentral.app translation --endpoint htt
 
 Add `--limit 1` for a trial of one sermon.
 
-Each account has one worker code. It does not expire, and **Show my worker code** gives the same commands every time, for any number of computers (up to 96 sermons at once in all). The site stores it readably for that, so treat `data/account.sqlite` and its backups as secret. **Replace my code**, or changing the password, stops every worker of the account and makes a new code. Codes from before December 22, 2026 work until they expire.
+Each account has one worker code. It does not expire, and **Show my worker code** gives the same commands every time, for any number of computers (up to 500 sermons at once in all; above that a worker waits for its turn). The site stores it readably for that, so treat `data/account.sqlite` and its backups as secret. **Replace my code**, or changing the password, stops every worker of the account and makes a new code. Codes from before December 22, 2026 work until they expire.
 
 ### Windows and Linux computers without a GPU
 

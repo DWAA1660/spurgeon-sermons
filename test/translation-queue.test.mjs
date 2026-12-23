@@ -193,7 +193,7 @@ print(json.dumps(out))`;
 });
 
 test('an account always has the same worker code until it is replaced', async t => {
-  const { call, db } = await site(t, Array.from({ length: 130 }, (_, index) => sermon(`s${index}`, 1)));
+  const { call, db } = await site(t, Array.from({ length: 40 }, (_, index) => sermon(`s${index}`, 1)));
   assert.equal((await call('code', { send: {} })).status, 401);
   const show = async as => (await call('code', { as, send: {} })).code;
   const claim = (code, limit) => call('claim', { code, send: { languages: ['spa'], limit } });
@@ -206,9 +206,13 @@ test('an account always has the same worker code until it is replaced', async t 
   // A code from before, which the account may still use somewhere, counts towards the same limit.
   const earlier = `nw_${'e'.repeat(64)}`;
   db.prepare('INSERT INTO background_grant VALUES (1, ?, ?)').run(createHash('sha256').update(earlier).digest('hex'), Date.now() + 1e7);
-  let held = 1; // The interface.
-  for (let round = 0; round < 20; round++) held += (await claim(round % 2 ? code : earlier, 5)).jobs?.length ?? 0;
-  assert.ok(held > 80 && held <= 96, `two codes do not double the limit: ${held}`);
+  // Its other computers are busy with most of what one account may hold.
+  const busy = db.prepare("INSERT INTO translation_job (lang, slug, state, owner, grant, lease, lease_until) VALUES ('fra', ?, 'leased', 1, ?, ?, ?)");
+  for (let index = 0; index < 487; index++) busy.run(`busy-${index}`, createHash('sha256').update(earlier).digest('hex'), `busy-${index}`, Date.now() + 1e6);
+  const replies = [];
+  for (let round = 0; round < 4; round++) replies.push(await claim(round % 2 ? code : earlier, 5));
+  assert.deepEqual(replies.map(reply => [reply.status, reply.jobs.length]), [[200, 5], [200, 5], [200, 2], [200, 0]], 'two codes share one limit, and a worker at the limit waits');
+  assert.ok(replies.at(-1).remaining > 0, 'it is not told that everything is finished');
   const other = await show(2);
   assert.notEqual(other, code);
   assert.ok((await claim(other, 1)).jobs.length, 'another account is not held back');

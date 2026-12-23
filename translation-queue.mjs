@@ -13,7 +13,7 @@ import { workerFiles } from './worker-files.mjs';
 
 const leaseTime = 20 * 60 * 1000;
 const maxFailures = 3;
-const maxLeases = 96;
+const maxLeases = 500; // For one account, on all its computers together.
 // Together, workers without an account can hold and submit this much. More waits until an administrator has reviewed it.
 const maxAnonymous = { leases: 40, review: 1000, failures: 2 };
 export const interfaceSlug = 'site-interface';
@@ -202,18 +202,20 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
   async function claimNow(grant, input) {
     const wanted = input?.languages;
     if (wanted !== undefined && (!Array.isArray(wanted) || wanted.length > languages.length || !wanted.every(code => languageByCode.has(code)))) throw fail(400, 'Unknown language');
-    const limit = grant.anonymous ? 1 : Math.min(12, Math.max(1, Number(input?.limit) || 1));
+    let limit = grant.anonymous ? 1 : Math.min(12, Math.max(1, Number(input?.limit) || 1));
     const items = await catalog();
     const strings = await interfaceSegments();
     const stringsHash = segmentsHash(strings);
     const now = Date.now();
-    if (activeLeases(grant, now) + limit > maxLeases) throw fail(429, 'This account already holds the maximum number of jobs');
     const live = new Set(liveGrants.all({ now }).map(row => row.digest));
     const closed = new Map(closedJobs.all(maxFailures, now, interfaceSlug).map(row => [row.lang, row.count]));
     const candidates = languages.filter(language => !wanted?.length || wanted.includes(language.code))
       .map(language => ({ language, closed: closed.get(language.code) || 0 }))
       .sort((x, y) => x.language.wave - y.language.wave || x.closed - y.closed);
     const remaining = candidates.reduce((sum, entry) => sum + Math.max(0, items.length - entry.closed), 0);
+    // An empty answer makes a worker ask again soon. An error would stop it.
+    limit = Math.min(limit, maxLeases - activeLeases(grant, now));
+    if (limit < 1) return { jobs: [], remaining, language: null };
     if (grant.anonymous) {
       const held = anonymousJobs.get(now);
       if (held.leases >= maxAnonymous.leases || held.review >= maxAnonymous.review || activeLeases(grant, now) >= 2) return { jobs: [], remaining, language: null };
