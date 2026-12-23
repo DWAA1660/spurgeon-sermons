@@ -38,6 +38,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     CREATE TABLE IF NOT EXISTS translation_trust (
       account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE
     );`);
+  if (!db.prepare('PRAGMA table_info(translation_job)').all().some(column => column.name === 'rejected')) db.exec('ALTER TABLE translation_job ADD COLUMN rejected TEXT');
   const library = join(root, 'library');
   const texts = join(library, 'texts');
   const staging = join(data, 'translation-staging');
@@ -292,7 +293,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     await save(file(publish ? texts : staging, lang, slug), edition);
     // The lease may have lapsed while the file was being written.
     heldJob(grant, lang, slug, input.lease);
-    db.prepare(`UPDATE translation_job SET state = ?, lease = NULL, lease_until = 0, model = ?, title = ?, subtitle = ?, scripture = ?, reason = NULL, changed = ?
+    db.prepare(`UPDATE translation_job SET state = ?, lease = NULL, lease_until = 0, model = ?, title = ?, subtitle = ?, scripture = ?, reason = NULL, rejected = NULL, changed = ?
       WHERE lang = ? AND slug = ?`).run(publish ? 'published' : 'review', input.model, edition.title, edition.subtitle ?? null, edition.scripture ?? null, Date.now(), lang, slug);
     revisions.delete(lang);
     return { state: publish ? 'published' : 'review' };
@@ -328,7 +329,8 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       return json(response, 200, {
         checkedAt: Date.now(), total, contributors,
         languages: list.slice(1).map(language => ({ ...language, ...byLanguage.get(language.code) })),
-        failed: db.prepare('SELECT lang, slug, reason FROM translation_job WHERE failures >= ? ORDER BY changed DESC LIMIT 100').all(maxFailures),
+        failed: db.prepare('SELECT lang, slug, reason, rejected FROM translation_job WHERE failures >= ? ORDER BY changed DESC LIMIT 100').all(maxFailures)
+          .map(row => ({ ...row, rejected: row.rejected && JSON.parse(row.rejected) })),
       });
     }
     if (route === 'sample' && request.method === 'GET') {
@@ -423,8 +425,11 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     heldJob(grant, lang, slug, input?.lease);
     if (grant.anonymous && input.reason) anonymousFailures.set(`${lang}/${slug}`, (anonymousFailures.get(`${lang}/${slug}`) || 0) + 1);
     // A job that keeps failing is set aside for an administrator. Handing one back unfinished is not a failure.
-    db.prepare("UPDATE translation_job SET state = 'open', lease = NULL, lease_until = 0, failures = failures + ?, reason = ?, changed = ? WHERE lang = ? AND slug = ?")
-      .run(input.reason && !grant.anonymous ? 1 : 0, input.reason ? String(input.reason).slice(0, 300) : null, Date.now(), lang, slug);
+    // The refused text is kept with it, to show whether the model or the check was wrong.
+    const { id, text } = input.rejected || {};
+    const rejected = input.reason && typeof id === 'string' && typeof text === 'string' ? JSON.stringify({ id: id.slice(0, 40), text: text.slice(0, 4000) }) : null;
+    db.prepare("UPDATE translation_job SET state = 'open', lease = NULL, lease_until = 0, failures = failures + ?, reason = ?, rejected = ?, changed = ? WHERE lang = ? AND slug = ?")
+      .run(input.reason && !grant.anonymous ? 1 : 0, input.reason ? String(input.reason).slice(0, 300) : null, rejected, Date.now(), lang, slug);
     return json(response, 200, { ok: true });
   }
 

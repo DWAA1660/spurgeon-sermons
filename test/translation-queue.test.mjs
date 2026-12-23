@@ -90,7 +90,7 @@ test('translations are leased once, checked, reviewed and published', async t =>
   for (let round = 0; round < 3; round++) {
     const { jobs: [again] } = await call('claim', { code, send: { languages: ['spa'] } });
     assert.equal(again.slug, 'second');
-    assert.equal((await call('jobs/spa/second/release', { code, send: { lease: again.lease, reason: 'p1: length' } })).status, 200);
+    assert.equal((await call('jobs/spa/second/release', { code, send: { lease: again.lease, reason: 'p1: length', rejected: { id: 'p1', text: 'Corto' } } })).status, 200);
   }
   assert.equal((await call('claim', { code, send: { languages: ['spa'] } })).jobs.length, 0);
 
@@ -99,6 +99,7 @@ test('translations are leased once, checked, reviewed and published', async t =>
   const status = await call('admin/status', { as: 2 });
   assert.equal(status.contributors[0].review, 1);
   assert.equal(status.failed[0].slug, 'second');
+  assert.deepEqual(status.failed[0].rejected, { id: 'p1', text: 'Corto' });
   assert.equal((await call('admin/sample?account=1', { as: 2 })).blocks[0].text, good.p0);
   assert.equal((await call('admin/trust', { as: 1, send: { account: 1 } })).status, 403);
   assert.equal((await call('admin/trust', { as: 2, send: { account: 1 } })).published, 1);
@@ -135,6 +136,60 @@ test('the checks accept every language and catch common model failures', () => {
   assert.equal(segmentProblem(languageByCode.get('rus'), long, spanish.repeat(3)), 'script');
   for (const { script } of languages) assert.doesNotThrow(() => scriptPattern(script));
   assert.equal(new Set(languages.map(language => language.code)).size, languages.length);
+});
+
+// The site and the worker must agree, or a worker sends what the site refuses.
+const checked = [
+  ['ind', 'Never! Never! Never! Never! Never!', 'Tidak pernah! '.repeat(5), null],
+  ['fra', 'They seemed to ring: “Sell Him! Sell Him! Sell Him! Sell Him! Sell Him!”', `Ils semblaient sonner : « ${'Vendez-Le ! '.repeat(5)}»`, null],
+  ['por', 'This must be done to a turn, and so on, and so on, and so on, and so on.', `Isto deve ficar no ponto${', e assim por diante'.repeat(4)}.`, null],
+  ['spa', 'No heart! No heart! No heart! No heart!', '¡Sin corazón! '.repeat(12), 'repetition'],
+  ['spa', 'He had no heart at all.', '¡Sin corazón! '.repeat(5), 'repetition'],
+  ['cmn', 'Published by PASSMORE & ALABASTER, Paternoster Row, and may be had of all Booksellers.', '由 PASSMORE & ALABASTER 出版，地址：Paternoster Row，各书店均有售。', null],
+  ['cmn', 'BY C. H. SPURGEON, AT THE METROPOLITAN TABERNACLE, NEWINGTON.', 'C. H. SPURGEON 于纽因顿大都会会幕教堂。', null],
+  ['cmn', 'BY C. H. SPURGEON, AT THE METROPOLITAN TABERNACLE, NEWINGTON.', 'BY C. H. SPURGEON, AT THE METROPOLITAN TABERNACLE, NEWINGTON.', 'script'],
+  ['cmn', sentence, `耶和华是我们的避难所。${sentence}`, 'script'],
+  ['deu', 'III. And now WHAT IS, WHAT SHOULD BE, THE INFLUENCE OF THIS DOCTRINE UPON MEN?', 'III. Und nun: WAS IST und WAS SOLLTE DER EINFLUSS DIESER LEHRE AUF DIE MENSCHEN SEIN?', null],
+  ['deu', sentence, sentence, 'untranslated'],
+];
+
+test('refrains, names and German words are not mistaken for failures', () => {
+  for (const [code, english, translated, expected] of checked) assert.equal(segmentProblem(languageByCode.get(code), english, translated), expected, `${code}: ${translated}`);
+});
+
+test('the worker makes the same checks, and translates a scrap with its sentence', { skip: !python }, () => {
+  const script = `
+import json, sys, threading
+sys.path.insert(0, sys.argv[1])
+import translator as t
+data = json.load(sys.stdin)
+class Model:
+    chunk = 2200
+    seen = []
+    def ask(self, system, user, *rest):
+        self.seen.append(user)
+        return data["reply"]
+def run(reply, code, segments):
+    data["reply"] = reply
+    worker = t.Worker(None, Model(), [], 1, 2, 1)
+    return worker.translate({"title": "T", "segments": segments}, {**data["languages"][code]}, threading.Event())
+segments = [{"id": "p1", "text": "We have had so little of"}, {"id": "p2", "text": "it!"}, {"id": "p3", "text": "Amen."}]
+out = {"checks": [t.problem(data["languages"][c], e, x) for c, e, x, _ in data["cases"]],
+       "fra": run("<<p1>>\\nNous en avons eu si peu !\\n<<p3>>\\nAmen.", "fra", segments),
+       "cmn": run("<<p1>>\\n我们所得的实在太少了！\\n<<p3>>\\n阿们。", "cmn", segments),
+       "asked": "it!" in Model.seen[0] and "<<p2>>" not in Model.seen[0],
+       "whole": t.join_scraps([{"id": "p1", "text": "Is it here?”"}, {"id": "p2", "text": "and the answer is—"}])[1]}
+try: run("<<p1>>\\n", "fra", segments[:1])
+except ValueError as error: out["rejected"] = error.rejected["id"]
+print(json.dumps(out))`;
+  const input = JSON.stringify({ cases: checked, languages: Object.fromEntries(languages.map(language => [language.code, language])) });
+  const out = JSON.parse(execFileSync(python, ['-c', script, fileURLToPath(new URL('../colab', import.meta.url))], { input, encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' } }));
+  assert.deepEqual(out.checks, checked.map(entry => entry[3]));
+  assert.deepEqual(out.fra, { p1: 'Nous en avons eu si', p2: 'peu !', p3: 'Amen.' });
+  assert.deepEqual(out.cmn, { p1: '我们所得的实在太', p2: '少了！', p3: '阿们。' });
+  assert.equal(out.asked, true);
+  assert.deepEqual(out.whole, {});
+  assert.equal(out.rejected, 'p1');
 });
 
 test('an account always has the same worker code until it is replaced', async t => {

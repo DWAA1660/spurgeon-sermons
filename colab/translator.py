@@ -69,9 +69,28 @@ SCRIPTS = {
 DENSE = {"Han", "Japanese", "Hangul"}
 UNSPACED = {"cmn", "jpn", "tha", "lao", "khm", "mya"}
 ENGLISH = re.compile(r"\b(?:the|and|that|which|with|this|you|are|was|have|his|from)\b", re.I)
+OWN_WORDS = {"deu": "was", "nld": "was", "afr": "was", "ron": "are", "dan": "have", "nob": "have"}  # Also words of that language.
 MARKUP = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\ufffd]|<<|>>|</?[a-z][^>]*>|```", re.I)
 REPEAT = re.compile(r"(.{12,90}?)\1{3,}", re.S)
 MARKER = re.compile(r"<<\s*([a-z]+[0-9]*(?:~[0-9]+)?)\s*>>")
+
+
+def refrain(english):
+    """How often the English says the same thing in a row, whatever the punctuation."""
+    words = re.sub(r"[\W_]+", " ", english.lower()).strip()
+    return max([1, *((len(run[0]) + 1) / (len(run[1]) + 1) for run in re.finditer(r"\b(\w[\w ]{0,60}?)(?: \1){2,}\b", words))])
+
+
+def stuck(english, translated):
+    runs = [len(run[0]) / len(run[1]) for run in REPEAT.finditer(translated)]
+    return bool(runs) and not REPEAT.search(english) and max(runs) > 2 * refrain(english)
+
+
+def without_names(english, translated):
+    """Leaves out words that the English writes with a capital, because names may stay in Latin letters."""
+    names = {word.lower() for word in re.findall(r"[A-Za-z]+", english) if word != word.lower()}
+    text = re.sub(r"\b(?:https?://|www\.)[A-Za-z0-9_./-]+", "", translated, flags=re.I)
+    return re.sub(r"[A-Za-z]+", lambda word: "" if word[0].lower() in names else word[0], text)
 
 
 def problem(language, english, translated):
@@ -89,17 +108,17 @@ def problem(language, english, translated):
             return "length"
     elif len(translated) > 6 * size + 60:
         return "length"
-    if REPEAT.search(translated) and not REPEAT.search(english):
+    if stuck(english, translated):
         return "repetition"
     if size > 60:
-        letters = [char for char in translated if char.isalpha()]
         if script != "Latin":
-            native = sum(unicodedata.name(char, "").startswith(SCRIPTS[script]) for char in letters)
-            if native < 0.65 * len(letters):
+            native = sum(char.isalpha() and unicodedata.name(char, "").startswith(SCRIPTS[script]) for char in translated)
+            if native < 0.65 * sum(char.isalpha() for char in without_names(english, translated)) or native < 0.11 * size:
                 return "script"
         else:
             words = re.findall(r"[^\W\d_]+", translated)
-            if len(words) > 8 and len(ENGLISH.findall(translated)) / len(words) > 0.11:
+            foreign = [word for word in ENGLISH.findall(translated) if word.lower() != OWN_WORDS.get(language.get("code"))]
+            if len(words) > 8 and len(foreign) / len(words) > 0.11:
                 return "untranslated"
     return None
 
@@ -118,6 +137,32 @@ def split_long(text):
         else:
             current = f"{current} {sentence}".strip()
     return [*pieces, current] if current else pieces
+
+
+def join_scraps(segments):
+    """Puts a scrap that the scan cut off its sentence ("…so little of" / "it!") back for translating.
+
+    Alone it means nothing, and models write the whole sentence again. Returns the segments and {scrap: the one it went to}."""
+    joined, scraps = [], {}
+    for segment in segments:
+        text = segment["text"]
+        if (joined and len(text) <= 40 and re.match(r"[a-z]", text) and re.match(r"p\d+$", joined[-1]["id"])
+                and re.search(r"[\w,’-]$", joined[-1]["text"])):
+            scraps[segment["id"]] = joined[-1]["id"]
+            before = joined[-1]["text"]
+            joined[-1] = {**joined[-1], "text": before + ("" if before.endswith("-") else " ") + text}
+        else:
+            joined.append(segment)
+    return joined, scraps
+
+
+def cut_scrap(text, english, spaced):
+    """Divides a translation again, so that its end stands in the paragraph of the scrap."""
+    words = [match.start() for match in re.finditer(r"\S+" if spaced else r"\w", text) if re.search(r"\w", match[0])]
+    count = min(len(english.split()) * (1 if spaced else 2), len(words) - 1)
+    if count < 1:
+        raise ValueError("a sentence could not be divided")
+    return text[:words[-count]].rstrip(), text[words[-count]:]
 
 
 def make_chunks(segments, most=CHUNK):
@@ -321,7 +366,7 @@ def parse(output, wanted):
 def translate_chunk(model, language, title, chunk, before, cancelled):
     interface = chunk[0][0].startswith("s") and chunk[0][0][1:].isdigit()
     system = (INTERFACE if interface else SYSTEM).format(**language)
-    result, last = {}, "no output"
+    result, last, rejected = {}, "no output", None
     for attempt in range(5):
         if cancelled.is_set():
             raise RuntimeError("cancelled")
@@ -346,11 +391,14 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
                 reason = problem(language, english, answers.get(name))
                 if reason:
                     last = f"{name}: {reason}"
+                    rejected = {"id": name, "text": (answers.get(name) or output)[:4000]}
                 else:
                     result[name] = answers[name]
     missing = [name for name, _ in chunk if name not in result]
     if missing:
-        raise ValueError(f"{len(missing)} segments failed the checks; last {last}")
+        error = ValueError(f"{len(missing)} segments failed the checks; last {last}")
+        error.rejected = rejected
+        raise error
     return result
 
 
@@ -392,7 +440,8 @@ class Worker:
                     cancelled.set()
 
     def translate(self, job, language, cancelled):
-        chunks = make_chunks(job["segments"], self.model.chunk)
+        segments, scraps = join_scraps(job["segments"])
+        chunks = make_chunks(segments, self.model.chunk)
         tails = [""] + [chunk[-1][1] for chunk in chunks]
         futures = [self.pool.submit(translate_chunk, self.model, language, job["title"], chunk, tails[index], cancelled)
                    for index, chunk in enumerate(chunks)]
@@ -413,7 +462,11 @@ class Worker:
         result = {}
         for name, text in parts.items():
             result.setdefault(name.split("~")[0], []).append((int(name.partition("~")[2] or 0), text))
-        return {name: joiner.join(text for _, text in sorted(pieces)) for name, pieces in result.items()}
+        result = {name: joiner.join(text for _, text in sorted(pieces)) for name, pieces in result.items()}
+        english = {segment["id"]: segment["text"] for segment in job["segments"]}
+        for scrap, home in reversed(scraps.items()):
+            result[home], result[scrap] = cut_scrap(result[home], english[scrap], bool(joiner))
+        return result
 
     def loop(self):
         while not self.stopping.is_set():
@@ -468,7 +521,7 @@ class Worker:
                     failures = self.failures
                 # A model failure counts against the sermon. A lost connection or a stopped worker does not.
                 try:
-                    self.site.post(f"{path}/release", {"lease": job["lease"], **({"reason": str(error)} if isinstance(error, (ValueError, Refused)) else {})})
+                    self.site.post(f"{path}/release", {"lease": job["lease"], **({"reason": str(error), "rejected": getattr(error, "rejected", None)} if isinstance(error, (ValueError, Refused)) else {})})
                 except (Refused, OSError):
                     pass
                 if failures >= 6:

@@ -86,8 +86,27 @@ export const scriptPattern = script => scripts[script] || new RegExp(`\\p{Script
 // Characters per English character, used to notice dropped or runaway text.
 const dense = new Set(['Han', 'Japanese', 'Hangul']);
 const englishWords = /\b(?:the|and|that|which|with|this|you|are|was|have|his|from)\b/gi;
+// Some of those are also everyday words elsewhere: German "was" is "what", Romanian "are" is "has".
+const ownWords = { deu: 'was', nld: 'was', afr: 'was', ron: 'are', dan: 'have', nob: 'have' };
 const count = (text, pattern) => (text.match(pattern) || []).length;
 const holes = text => (text.match(/\{[a-z]+\}/g) || []).sort().join();
+
+// How often the English says the same thing in a row ("No heart! No heart! No heart!"), whatever the punctuation.
+function refrain(english) {
+  const words = english.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  return Math.max(1, ...[...words.matchAll(/\b(\w[\w ]{0,60}?)(?: \1){2,}\b/g)].map(([run, unit]) => (run.length + 1) / (unit.length + 1)));
+}
+// Whether a model got stuck. A refrain may be repeated up to twice as often as in the English, since languages differ in length.
+function stuck(english, translated) {
+  const repeat = /(.{12,90}?)\1{3,}/gsu;
+  const runs = [...translated.matchAll(repeat)].map(([run, unit]) => run.length / unit.length);
+  return runs.length > 0 && english.search(repeat) < 0 && Math.max(...runs) > 2 * refrain(english);
+}
+// Names may stay in Latin letters, so the script check passes over words that the English writes with a capital.
+function withoutNames(english, translated) {
+  const names = new Set((english.match(/[A-Za-z]+/g) || []).filter(word => /[A-Z]/.test(word)).map(word => word.toLowerCase()));
+  return translated.replace(/\b(?:https?:\/\/|www\.)[\w./-]+/gi, '').replace(/[A-Za-z]+/g, word => names.has(word.toLowerCase()) ? '' : word);
+}
 
 // Returns a reason when a translated segment is not acceptable, or null. colab/translator.py makes the
 // same checks before submitting, so a rejection here means a broken or altered worker.
@@ -98,12 +117,15 @@ export function segmentProblem(language, english, translated) {
   const length = english.length;
   const ratio = translated.length / length;
   if (length > 200 ? ratio < (dense.has(language.script) ? 0.15 : 0.45) || ratio > 3 : translated.length > 6 * length + 60) return 'length';
-  if (/(.{12,90}?)\1{3,}/su.test(translated) && !/(.{12,90}?)\1{3,}/su.test(english)) return 'repetition';
+  if (stuck(english, translated)) return 'repetition';
   if (length > 60) {
-    const letters = count(translated, /\p{L}/gu);
-    if (language.script !== latin && count(translated, scriptPattern(language.script)) < letters * 0.6) return 'script';
+    if (language.script !== latin) {
+      const native = count(translated, scriptPattern(language.script));
+      // The second condition refuses a line in capitals that was simply copied.
+      if (native < count(withoutNames(english, translated), /\p{L}/gu) * 0.6 || native < length * 0.1) return 'script';
+    }
     const words = count(translated, /\p{L}+/gu);
-    if (language.script === latin && words > 8 && count(translated, englishWords) / words > 0.12) return 'untranslated';
+    if (language.script === latin && words > 8 && (translated.match(englishWords) || []).filter(word => word.toLowerCase() !== ownWords[language.code]).length / words > 0.12) return 'untranslated';
   }
   return null;
 }

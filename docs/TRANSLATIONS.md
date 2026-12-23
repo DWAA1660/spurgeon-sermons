@@ -89,6 +89,12 @@ Change `colab/translator.py`, `colab/worker.py`, `scripts/narrate.py` or `colab/
 
 Whoever can deploy the site can run code on contributors' machines; protect that access.
 
+## Sermons that were set aside
+
+After three failures a sermon is set aside in that language. `/api/translation/admin/status` lists these under `failed`, with the reason and, in `rejected`, the paragraph and the text that was refused, which shows whether the model or the check was wrong. The checks are written twice, in `languages.mjs` and `colab/translator.py`; change both. After a fix is deployed, press **Try them again** on the Translations page.
+
+The scan cut some sentences in two ("…so little of" / "it!"). The worker translates such a scrap with its sentence and divides the result again, so paragraph ids stay the same.
+
 ## Approving contributors
 
 Anyone with an account can send translations, so work from a new contributor waits. An administrator opens **Translations**, reads samples beside the English, and approves or discards. Approval publishes what is waiting and everything that person sends later. Administrators are the accounts in the `narration_admin` table.
