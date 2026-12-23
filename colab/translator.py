@@ -275,7 +275,7 @@ class Gemma:
     def __init__(self, key, name="gemma-4-26b-a4b-it", endpoint="https://generativelanguage.googleapis.com/v1beta"):
         self.key, self.url, self.label = key, f"{endpoint.rstrip('/')}/models/{name}", f"google/{name}"
         self.recent, self.until, self.lock = [], 0, threading.Lock()
-        self.answered = self.busy = 0
+        self.answered = self.busy = self.told = 0
 
     def call(self, suffix="", payload=None, timeout=240):
         request = urllib.request.Request(self.url + suffix, data=json.dumps(payload).encode() if payload else None,
@@ -347,6 +347,9 @@ class Gemma:
                 raise ConnectionError(f"Google did not answer for an hour: {message}")
             with self.lock:
                 self.busy += 1
+                if time.time() - self.told >= 300:  # Many requests wait at once, and one message is enough for all.
+                    self.told = time.time()
+                    print(f"Waiting for Google, not for the site: {message}. Trying again. So far {self.answered} requests were answered and {self.busy} had to be repeated.", flush=True)
             time.sleep(min(60, 4 * 1.5 ** failures) * random.uniform(0.6, 1.2))
         with self.lock:
             self.answered += 1
@@ -412,6 +415,14 @@ class Worker:
         self.left = limit
         self.done = self.failures = self.status = 0
         self.started = time.time()
+        self.reason, self.told = None, 0
+
+    def waiting(self, reason):
+        """Says why the site has no sermon for this worker: once, and again every ten minutes while it lasts."""
+        with self.lock:
+            if reason != self.reason or time.time() - self.told >= 600:
+                self.reason, self.told = reason, time.time()
+                print(f"Waiting for the site: {reason} Asking again every 30 seconds.", flush=True)
 
     def stop(self, status, message):
         with self.lock:
@@ -495,12 +506,14 @@ class Worker:
                 if not reply["remaining"]:
                     print("Nothing is left to translate. Thank you!", flush=True)
                     return
+                self.waiting(reply.get("reason") or "It has no sermon for this worker now.")
                 self.stopping.wait(30)
                 continue
             job, language = reply["jobs"][0], reply["language"]
             cancelled = threading.Event()
             with self.lock:
                 self.leases[job["lease"]] = cancelled
+                self.reason = None
             path = f"jobs/{job['lang']}/{job['slug']}"
             began = time.time()
             try:
@@ -887,6 +900,13 @@ def serve_cpu(outdated=lambda: False):
     raise SystemExit("No model started on this computer. The causes are above.")
 
 
+def positive(value):
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return number
+
+
 def main():
     parser = argparse.ArgumentParser(description="Translate Spurgeon's sermons on this computer.")
     parser.add_argument("site")
@@ -897,8 +917,8 @@ def main():
     parser.add_argument("--endpoint", help="an OpenAI-compatible server that is already running")
     parser.add_argument("--model", help="model name on that server, or another hosted Gemma with --gemini")
     parser.add_argument("--vllm", action="store_true", help="the server at --endpoint is vLLM")
-    parser.add_argument("--jobs", type=int, default=1, help="sermons at once with --endpoint")
-    parser.add_argument("--requests", type=int, default=2, help="requests at once with --endpoint")
+    parser.add_argument("--jobs", type=positive, help="sermons at once with --endpoint (1) or --gemini (3)")
+    parser.add_argument("--requests", type=positive, help="requests at once with --endpoint (2) or --gemini (12)")
     parser.add_argument("--limit", type=int, default=-1, help="stop after this many sermons")
     parser.add_argument("--python", default=sys.executable, help="Python that has vLLM installed")
     options = parser.parse_args()
@@ -913,10 +933,10 @@ def main():
         if reason:
             print(f"Gemma cannot be used: {reason}. A free key comes from https://aistudio.google.com/apikey", flush=True)
             raise SystemExit(GIVE_UP)
-        jobs, requests = 3, 12  # An answer takes a while, so several are needed to use the allowance.
-        print(f"Translating with {model.label} on Google's free servers.", flush=True)
+        jobs, requests = options.jobs or 3, options.requests or 12  # An answer takes a while, so several are needed to use the allowance.
+        print(f"Translating with {model.label} on Google's free servers: {jobs} sermons and {requests} requests at once.", flush=True)
     elif options.endpoint:
-        model, jobs, requests = Model(options.endpoint, options.model, options.model, options.vllm), options.jobs, options.requests
+        model, jobs, requests = Model(options.endpoint, options.model, options.model, options.vllm), options.jobs or 1, options.requests or 2
     elif options.cpu:
         model, jobs, requests = serve_cpu(lambda: outdated(options.site, code))
     else:

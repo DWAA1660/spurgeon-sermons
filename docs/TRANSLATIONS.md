@@ -66,7 +66,9 @@ Run the Windows command as SYSTEM, for example from a remote management tool. It
 The site can translate by itself with Gemma 4 26B through the free tier of the Gemini API. Create a key at https://aistudio.google.com/apikey in a project without billing, add `GEMINI_API_KEY=...` to the site's `.env` and restart the site. Python 3 must be installed on the server. `gemma.mjs` runs the same worker as everyone else, as a computer without an account, so its work waits for review, under **Gemma on this site** on the Translations page. Its messages start with `Gemma:` in the site's log.
 
 - It stays under the reported limits (30 requests and 16,000 tokens a minute), and waits when Google asks it to or the day's allowance is used up.
-- Google's free servers are often too busy (503). The worker keeps trying, and this never counts against a sermon.
+- Google's free servers are often too busy (503). The worker says so at most every five minutes and keeps trying, and this never counts against a sermon.
+- It works on 3 sermons with 12 requests at once. `--jobs 1` and `--requests 8`, for example, change that when `launcher.py` or `translator.py` is started directly. One sermon is about eight requests, so fewer sermons at once hold fewer of the account's 500 places.
+- When the site has no sermon for a worker, the worker shows the site's reason, such as the account's limit or no free sermon in the chosen languages.
 - `SPURGEON_GEMMA=0` turns it off without removing the key.
 
 Volunteers can do the same on any computer. **Show my worker code** and **Help without an account** both show commands with `-Gemma` (Linux: `gemma`). The person creates their own free key and pastes it when the command asks. It is not stored and goes only to Google; the site never sees it. Setting `GEMINI_API_KEY` on that computer skips the question. It works in an open window until Ctrl+C, beside a processor worker if there is one, and not as a background task.

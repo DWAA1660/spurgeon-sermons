@@ -213,6 +213,7 @@ test('an account always has the same worker code until it is replaced', async t 
   for (let round = 0; round < 4; round++) replies.push(await claim(round % 2 ? code : earlier, 5));
   assert.deepEqual(replies.map(reply => [reply.status, reply.jobs.length]), [[200, 5], [200, 5], [200, 2], [200, 0]], 'two codes share one limit, and a worker at the limit waits');
   assert.ok(replies.at(-1).remaining > 0, 'it is not told that everything is finished');
+  assert.match(replies.at(-1).reason, /already holds 500 sermons/);
   const other = await show(2);
   assert.notEqual(other, code);
   assert.ok((await claim(other, 1)).jobs.length, 'another account is not held back');
@@ -301,14 +302,14 @@ test('the Gemma API worker keeps to the free limits and does not blame a sermon 
   await once(google, 'listening');
   t.after(() => { google.close(); google.closeAllConnections(); });
   const { code } = await call('code', { as: 2, send: {} });
-  const run = async key => {
+  const run = async (key, ...more) => {
     const worker = spawn(python, ['-B', '-u', '-c', `
 import runpy, sys, time
 sleep = time.sleep
 time.sleep = lambda seconds: sleep(min(seconds, 0.6))
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name="__main__")`, fileURLToPath(new URL('../colab/translator.py', import.meta.url)), origin, '--gemini', '--languages', 'spa',
-      '--endpoint', `http://127.0.0.1:${google.address().port}/v1beta`, '--limit', '2'], { env: { ...process.env, PYTHONUTF8: '1', GEMINI_API_KEY: key } });
+      '--endpoint', `http://127.0.0.1:${google.address().port}/v1beta`, '--limit', '2', ...more], { env: { ...process.env, PYTHONUTF8: '1', GEMINI_API_KEY: key } });
     let output = '';
     for (const stream of [worker.stdout, worker.stderr]) stream.on('data', chunk => { output += chunk; });
     worker.stdin.end(`${code}\n`);
@@ -319,8 +320,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")`, fileURLToPath(new URL('../col
   assert.equal(wrong.status, 77, wrong.output);
   assert.match(wrong.output, /API key not valid/);
   assert.doesNotMatch(wrong.output, /wrong-key/);
-  const { output } = await run('test-key');
+  assert.match((await run('test-key', '--jobs', '0')).output, /--jobs: must be 1 or more/);
+  const { output } = await run('test-key', '--jobs', '1', '--requests', '5');
+  assert.match(output, /1 sermons and 5 requests at once/, output);
   assert.match(output, /Google asked to slow down/, output);
+  assert.match(output, /Waiting for Google, not for the site: Overloaded \(503\)/, output);
   assert.match(output, /Finished 2 sermons/, output);
   const edition = JSON.parse(await readFile(join(root, 'library', 'texts', 'spa', 'long.json'), 'utf8'));
   assert.equal(edition.model, 'google/gemma-4-26b-a4b-it');

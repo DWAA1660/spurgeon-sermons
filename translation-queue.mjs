@@ -213,12 +213,15 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       .map(language => ({ language, closed: closed.get(language.code) || 0 }))
       .sort((x, y) => x.language.wave - y.language.wave || x.closed - y.closed);
     const remaining = candidates.reduce((sum, entry) => sum + Math.max(0, items.length - entry.closed), 0);
-    // An empty answer makes a worker ask again soon. An error would stop it.
+    // An empty answer makes a worker ask again soon, and it shows the reason. An error would stop it.
+    const none = reason => ({ jobs: [], remaining, language: null, reason });
     limit = Math.min(limit, maxLeases - activeLeases(grant, now));
-    if (limit < 1) return { jobs: [], remaining, language: null };
+    if (limit < 1) return none(`This account already holds ${maxLeases} sermons on all its computers together, the most at once.`);
     if (grant.anonymous) {
       const held = anonymousJobs.get(now);
-      if (held.leases >= maxAnonymous.leases || held.review >= maxAnonymous.review || activeLeases(grant, now) >= 2) return { jobs: [], remaining, language: null };
+      if (held.leases >= maxAnonymous.leases) return none(`Computers without an account already hold ${maxAnonymous.leases} sermons together, the most at once.`);
+      if (held.review >= maxAnonymous.review) return none(`${maxAnonymous.review} translations from computers without an account wait for review, the most allowed.`);
+      if (activeLeases(grant, now) >= 2) return none('A computer without an account can hold 2 sermons at once.');
     }
     const blocked = row => row && (['published', 'review'].includes(row.state) || row.failures >= maxFailures ||
       (row.state === 'leased' && row.lease_until > now && (live.has(row.grant) || row.grant?.startsWith('anon:'))));
@@ -243,7 +246,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       }
       if (jobs.length) return { jobs, remaining, language };
     }
-    return { jobs: [], remaining, language: null };
+    return none(`No sermon is free in ${wanted?.length ? 'the chosen languages' : 'any language'} now.`);
   }
 
   // One claim at a time, so two workers never receive the same sermon.
