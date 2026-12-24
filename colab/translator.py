@@ -66,10 +66,20 @@ SCRIPTS = {
     "Kannada": ("KANNADA",), "Thai": ("THAI",), "Myanmar": ("MYANMAR",), "Greek": ("GREEK",), "Hebrew": ("HEBREW",),
     "Sinhala": ("SINHALA",), "Khmer": ("KHMER",), "Lao": ("LAO",), "Georgian": ("GEORGIAN",), "Armenian": ("ARMENIAN",),
 }
+FOREIGN = {script: tuple({name for other in SCRIPTS.values() for name in other} - set(SCRIPTS.get(script, ()))) for script in ("Latin", *SCRIPTS)}
 DENSE = {"Han", "Japanese", "Hangul"}
 UNSPACED = {"cmn", "jpn", "tha", "lao", "khm", "mya"}
 ENGLISH = re.compile(r"\b(?:the|and|that|which|with|this|you|are|was|have|his|from)\b", re.I)
 OWN_WORDS = {"deu": "was", "nld": "was", "afr": "was", "ron": "are", "dan": "have", "nob": "have"}  # Also words of that language.
+# What to tell the model about its last answer, by the reason that problem() gave.
+HINTS = {
+    "script": "it was not written in {english} throughout. Write every word in {english} and in its own alphabet; do not leave English sentences or letters of other languages in it",
+    "untranslated": "English was left in it. Translate every sentence into {english}; do not copy the English",
+    "length": "it did not match the text after the marker. Translate exactly that text, all of it, and nothing that comes before or after it",
+    "repetition": "it repeated itself without end. Say everything once, as in the English",
+    "markup": "it contained markers or tags inside the translation",
+    "placeholder": "a placeholder in braces was missing or changed",
+}
 MARKUP = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\ufffd]|<<|>>|</?[a-z][^>]*>|```", re.I)
 REPEAT = re.compile(r"(.{12,90}?)\1{3,}", re.S)
 MARKER = re.compile(r"<<\s*([a-z]+[0-9]*(?:~[0-9]+)?)\s*>>")
@@ -93,6 +103,15 @@ def without_names(english, translated):
     return re.sub(r"[A-Za-z]+", lambda word: "" if word[0].lower() in names else word[0], text)
 
 
+def strays(script, english, translated):
+    """Whether letters of another alphabet slipped in. Latin letters are looked at separately, because names use them."""
+    if script == "Hangul":  # Korean explains words with Chinese characters in brackets.
+        translated = re.sub(r"[(（\[][\u3400-\u9fff\uf900-\ufaff]+[)）\]]", "", translated)
+    if re.search(r"\b(?:Greek|Hebrew)\b", english):  # Spurgeon explains words of the Bible.
+        translated = re.sub(r"[\u0370-\u03ff\u1f00-\u1fff\u0590-\u05ff]{2,}", "", translated)
+    return any(char.isalpha() and unicodedata.name(char, "").startswith(FOREIGN[script]) for char in set(translated) - set(english) if char > "\u024f")
+
+
 def problem(language, english, translated):
     """The same checks as segmentProblem in languages.mjs."""
     if not translated or not translated.strip():
@@ -102,11 +121,13 @@ def problem(language, english, translated):
     if sorted(re.findall(r"\{[a-z]+\}", english)) != sorted(re.findall(r"\{[a-z]+\}", translated)):
         return "placeholder"
     size, script = len(english), language["script"]
+    if strays(script, english, translated):
+        return "script"
     if size > 200:
         ratio = len(translated) / size
         if ratio < (0.15 if script in DENSE else 0.45) or ratio > 3:
             return "length"
-    elif len(translated) > 6 * size + 60:
+    elif len(translated) > 6 * size + 60 or size > 60 and len(translated) < (0.12 if script in DENSE else 0.4) * size:
         return "length"
     if stuck(english, translated):
         return "repetition"
@@ -146,8 +167,10 @@ def join_scraps(segments):
     joined, scraps = [], {}
     for segment in segments:
         text = segment["text"]
-        if (joined and len(text) <= 40 and re.match(r"[a-z]", text) and re.match(r"p\d+$", joined[-1]["id"])
-                and re.search(r"[\w,’-]$", joined[-1]["text"])):
+        # A capital may also begin a line of a hymn, so then only a word or three that end the sentence count ("…trust in" / "Him.”").
+        if (joined and len(text) <= 40 and re.match(r"p\d+$", joined[-1]["id"])
+                and (re.match(r"[a-z]", text) and re.search(r"[\w,’-]$", joined[-1]["text"])
+                     or re.fullmatch(r"[A-Z][\w’-]*(?: [\w’-]+){0,2}[”’]*[.!?][”’]*", text) and re.search(r"[A-Za-z]$", joined[-1]["text"]))):
             scraps[segment["id"]] = joined[-1]["id"]
             before = joined[-1]["text"]
             joined[-1] = {**joined[-1], "text": before + ("" if before.endswith("-") else " ") + text}
@@ -369,7 +392,7 @@ def parse(output, wanted):
 def translate_chunk(model, language, title, chunk, before, cancelled):
     interface = chunk[0][0].startswith("s") and chunk[0][0][1:].isdigit()
     system = (INTERFACE if interface else SYSTEM).format(**language)
-    result, last, rejected = {}, "no output", None
+    result, last, rejected, refused = {}, "no output", None, {}
     for attempt in range(5):
         if cancelled.is_set():
             raise RuntimeError("cancelled")
@@ -384,6 +407,9 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
             if before and not interface and attempt < 3:  # Some models translate this instead, so the last tries go without.
                 intro += f"The preceding English, for context only (do not translate it): …{before[-300:]}\n"
             user = f"{intro}\nTranslate into {language['english']}:\n\n{text}"
+            hints = dict.fromkeys(HINTS[refused[name]] for name, _ in group if refused.get(name) in HINTS)
+            if hints:
+                user += "\n\n" + "\n".join(f"Your last translation was refused because {hint}." for hint in hints).format(**language)
             # The most that problem() accepts, with room for the markers.
             most = 200 + sum(30 + max(3 * len(english), 6 * min(len(english), 200) + 60) for _, english in group)
             output = model.ask(system, user, 0.2 + 0.15 * attempt, min(6000, 200 + 24 * len(group) + size * 2), most)
@@ -391,7 +417,7 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
             if len(group) == 1 and not answers and "<<" not in output:
                 answers = {group[0][0]: output.strip()}  # The model dropped the only marker.
             for name, english in group:
-                reason = problem(language, english, answers.get(name))
+                reason = refused[name] = problem(language, english, answers.get(name))
                 if reason:
                     last = f"{name}: {reason}"
                     rejected = {"id": name, "text": (answers.get(name) or output)[:4000]}

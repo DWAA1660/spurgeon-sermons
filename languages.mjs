@@ -108,15 +108,35 @@ function withoutNames(english, translated) {
   return translated.replace(/\b(?:https?:\/\/|www\.)[\w./-]+/gi, '').replace(/[A-Za-z]+/g, word => names.has(word.toLowerCase()) ? '' : word);
 }
 
+const letters = {
+  Han: ['Han'], Japanese: ['Han', 'Hiragana', 'Katakana'],
+};
+const everyScript = [...new Set(languages.flatMap(({ script }) => letters[script] || [script]))].filter(script => script !== latin);
+const foreign = new Map([...new Set(languages.map(language => language.script))].map(script => {
+  const others = everyScript.filter(other => !(letters[script] || [script]).includes(other));
+  return [script, new RegExp(`(?=\\p{L})[${others.map(other => `\\p{Script=${other}}`).join('')}]`, 'gu')];
+}));
+// Whether letters of another alphabet slipped in, as in "vocês这样". Latin letters are looked at separately, because names use them.
+function strays(language, english, translated) {
+  // Korean explains words with Chinese characters in brackets: 무(無).
+  let text = language.script === 'Hangul' ? translated.replace(/[(（[]\p{Script=Han}+[)）\]]/gu, '') : translated;
+  // Spurgeon explains words of the Bible, and a translation may show them as they are written.
+  if (/\b(?:Greek|Hebrew)\b/.test(english)) text = text.replace(/[\p{Script=Greek}\p{Script=Hebrew}]{2,}/gu, '');
+  return (text.match(foreign.get(language.script)) || []).some(letter => !english.includes(letter));
+}
+
 // Returns a reason when a translated segment is not acceptable, or null. colab/translator.py makes the
 // same checks before submitting, so a rejection here means a broken or altered worker.
 export function segmentProblem(language, english, translated) {
   if (typeof translated !== 'string' || !translated.trim()) return 'empty';
   if (/[\u0000-\u0008\u000b-\u001f\u007f\ufffd]|<<|>>|<\/?[a-z][^>]*>|```/i.test(translated)) return 'markup';
   if (holes(english) !== holes(translated)) return 'placeholder';
+  if (strays(language, english, translated)) return 'script';
   const length = english.length;
   const ratio = translated.length / length;
   if (length > 200 ? ratio < (dense.has(language.script) ? 0.15 : 0.45) || ratio > 3 : translated.length > 6 * length + 60) return 'length';
+  // A shorter paragraph varies more, but this little is a lost text or the neighbouring line of a hymn.
+  if (length > 60 && ratio < (dense.has(language.script) ? 0.12 : 0.4)) return 'length';
   if (stuck(english, translated)) return 'repetition';
   if (length > 60) {
     if (language.script !== latin) {

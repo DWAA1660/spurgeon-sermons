@@ -151,6 +151,16 @@ const checked = [
   ['cmn', sentence, `耶和华是我们的避难所。${sentence}`, 'script'],
   ['deu', 'III. And now WHAT IS, WHAT SHOULD BE, THE INFLUENCE OF THIS DOCTRINE UPON MEN?', 'III. Und nun: WAS IST und WAS SOLLTE DER EINFLUSS DIESER LEHRE AUF DIE MENSCHEN SEIN?', null],
   ['deu', sentence, sentence, 'untranslated'],
+  ['por', 'Do you see it?', '你们看见了吗？', 'script'],
+  ['rus', 'He is in Christ.', 'Он в المسيх.', 'script'],
+  ['kor', 'He is less than nothing.', '그분은 무(無)보다 못합니다.', null],
+  ['kor', 'These people despised religion.', '这些人들은 종교를 경멸하였습니다.', 'script'],
+  ['jpn', 'The Lord is my light.', '主はわたしの光です。', null],
+  ['ell', 'God is love.', 'Ο Θεός είναι αγάπη.', null],
+  ['cmn', 'The Greek word pneuma is translated breath.', '“πνεῦμα”这个希腊词被翻译为“气息”。', null],
+  ['cmn', sentence, '。', 'length'],
+  ['spa', sentence, 'El Señor es fiel.', 'length'],
+  ['spa', 'The Greek word is λόγος.', 'La palabra griega es λόγος.', null],
 ];
 
 test('refrains, names and German words are not mistaken for failures', () => {
@@ -178,11 +188,18 @@ out = {"checks": [t.problem(data["languages"][c], e, x) for c, e, x, _ in data["
        "fra": run("<<p1>>\\nNous en avons eu si peu !\\n<<p3>>\\nAmen.", "fra", segments),
        "cmn": run("<<p1>>\\n我们所得的实在太少了！\\n<<p3>>\\n阿们。", "cmn", segments),
        "asked": "it!" in Model.seen[0] and "<<p2>>" not in Model.seen[0],
-       "whole": t.join_scraps([{"id": "p1", "text": "Is it here?”"}, {"id": "p2", "text": "and the answer is—"}])[1]}
+       "whole": t.join_scraps([{"id": "p1", "text": "Is it here?”"}, {"id": "p2", "text": "and the answer is—"}])[1],
+       "capitals": [t.join_scraps([{"id": "p1", "text": a}, {"id": "p2", "text": b}])[1] == {"p2": "p1"} for a, b in data["pairs"]]}
+Model.seen.clear()
 try: run("<<p1>>\\n", "fra", segments[:1])
 except ValueError as error: out["rejected"] = error.rejected["id"]
+Model.seen.clear()
+try: run("<<p3>>\\n阿们。", "fra", segments[2:])
+except ValueError: pass
+out["hints"] = [text.count("refused because it was not written in French") for text in Model.seen]
 print(json.dumps(out))`;
-  const input = JSON.stringify({ cases: checked, languages: Object.fromEntries(languages.map(language => [language.code, language])) });
+  const pairs = [['will I trust in', 'Him.”'], ['it is the very', 'Word of God.'], ['the communion of the blood of', 'Christ?”'], ['Then it is,', '“Give me Christ or else I die;'], ['since the precept came', 'With a convincing power and light,'], ['It is finished.', 'Amen.']];
+  const input = JSON.stringify({ cases: checked, pairs, languages: Object.fromEntries(languages.map(language => [language.code, language])) });
   const out = JSON.parse(execFileSync(python, ['-c', script, fileURLToPath(new URL('../colab', import.meta.url))], { input, encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' } }));
   assert.deepEqual(out.checks, checked.map(entry => entry[3]));
   assert.deepEqual(out.fra, { p1: 'Nous en avons eu si', p2: 'peu !', p3: 'Amen.' });
@@ -190,6 +207,8 @@ print(json.dumps(out))`;
   assert.equal(out.asked, true);
   assert.deepEqual(out.whole, {});
   assert.equal(out.rejected, 'p1');
+  assert.deepEqual(out.capitals, [true, true, true, false, false, false]);
+  assert.deepEqual(out.hints, [0, 1, 1, 1, 1], 'the model is told why its answer was refused');
 });
 
 test('an account always has the same worker code until it is replaced', async t => {
@@ -288,10 +307,12 @@ test('codes made before an account had one lasting code still work', async t => 
   for (const table of ['narration_grant', 'background_grant']) db.exec(`CREATE TABLE ${table} (
     account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE, digest TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL)`);
   const code = `nw_${'c'.repeat(64)}`;
+  const lapsed = `nw_${'f'.repeat(64)}`;
   const background = `nw_${'d'.repeat(64)}`;
-  const add = (table, value) => db.prepare(`INSERT INTO ${table} VALUES (1, ?, ?)`).run(createHash('sha256').update(value).digest('hex'), Date.now() + 1e6);
+  const add = (table, value, account = 1, time = 1e6) => db.prepare(`INSERT INTO ${table} VALUES (?, ?, ?)`).run(account, createHash('sha256').update(value).digest('hex'), Date.now() + time);
   add('narration_grant', code);
   add('background_grant', background);
+  add('narration_grant', lapsed, 2, -1e6);
   const open = () => createNarrationQueue({ db, root: '.', data: '.', reference: '', origin: '', json() {}, body() {} });
   const as = value => ({ headers: { authorization: `Bearer ${value}` } });
   const lasting = open().issue({ id: 1 }).code;
@@ -299,6 +320,11 @@ test('codes made before an account had one lasting code still work', async t => 
   assert.equal(grants.issue({ id: 1 }).code, lasting);
   for (const value of [code, lasting]) assert.equal(grants.authorize(as(value)).account, 1);
   assert.equal(grants.authorize(as(background), true).account, 1);
+  assert.equal(grants.authorize(as(lapsed)).account, 2, 'its 48 hours no longer matter');
+  for (const table of ['narration_grant', 'background_grant']) assert.equal(db.prepare(`SELECT min(expires) AS first FROM ${table}`).get().first, Number.MAX_SAFE_INTEGER);
+  grants.revoke(2);
+  open();
+  assert.throws(() => grants.authorize(as(lapsed)), { status: 401 }, 'a replaced code stays dead');
   assert.equal(db.prepare('SELECT count(*) AS count FROM narration_grant').get().count, 2);
   db.prepare('DELETE FROM account WHERE id = 1').run();
   assert.throws(() => grants.authorize(as(code)), { status: 401 });

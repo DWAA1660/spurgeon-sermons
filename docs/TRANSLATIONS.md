@@ -29,7 +29,7 @@ python3 launcher.py https://spurgeon.faithcentral.app translation --endpoint htt
 
 Add `--limit 1` for a trial of one sermon.
 
-Each account has one worker code. It does not expire, and **Show my worker code** gives the same commands every time, for any number of computers (up to 500 sermons at once in all; above that a worker waits for its turn). The site stores it readably for that, so treat `data/account.sqlite` and its backups as secret. **Replace my code**, or changing the password, stops every worker of the account and makes a new code. Codes from before December 22, 2026 work until they expire.
+Each account has one worker code. It does not expire, and **Show my worker code** gives the same commands every time, for any number of computers (up to 500 sermons at once in all; above that a worker waits for its turn). The site stores it readably for that, so treat `data/account.sqlite` and its backups as secret. **Replace my code**, or changing the password, stops every worker of the account and makes a new code. Codes from before December 22, 2026 no longer expire either.
 
 ### Windows and Linux computers without a GPU
 
@@ -92,6 +92,8 @@ Change `colab/translator.py`, `colab/worker.py`, `scripts/narrate.py` or `colab/
 Whoever can deploy the site can run code on contributors' machines; protect that access.
 
 ## Sermons that were set aside
+
+A model gets five tries at a paragraph, and is told why the last one was refused. Letters of another alphabet are always refused, except Chinese characters in brackets in Korean and what the English contains itself.
 
 After three failures a sermon is set aside in that language. A sermon that failed before is handed out after the others in its language, also after **Try them again**. A worker stops after six sermons in a row in which nothing passed the checks, or 24 in which only some paragraphs failed. `/api/translation/admin/status` lists these under `failed`, with the reason and, in `rejected`, the paragraph and the text that was refused, which shows whether the model or the check was wrong. The checks are written twice, in `languages.mjs` and `colab/translator.py`; change both. After a fix is deployed, press **Try them again** on the Translations page.
 

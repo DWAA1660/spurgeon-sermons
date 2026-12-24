@@ -40,7 +40,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     );
   `);
   // Each account has one lasting code, in `code`, so that its page can show the same commands every time.
-  // The other rows are codes from before that. They work until they expire, which background_grant's do after a year.
+  // The other rows are codes from before that. No code expires: it works until the account replaces it or changes its password.
   // The tables first held one code per account.
   for (const table of ['narration_grant', 'background_grant']) {
     const key = db.prepare(`PRAGMA table_info(${table})`).all().find(column => column.pk)?.name;
@@ -56,6 +56,8 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
       COMMIT;`);
   }
   if (!db.prepare('PRAGMA table_info(narration_grant)').all().some(column => column.name === 'code')) db.exec('ALTER TABLE narration_grant ADD COLUMN code TEXT');
+  // Earlier codes were made for 48 hours or a year. Codes that were replaced are no longer in these tables.
+  for (const table of ['narration_grant', 'background_grant']) db.prepare(`UPDATE ${table} SET expires = ? WHERE expires < ?`).run(Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
   const columns = new Set(db.prepare('PRAGMA table_info(narration_job)').all().map(column => column.name));
   for (const [name, type] of [['heartbeat_at', 'INTEGER'], ['progress_at', 'INTEGER'], ['phase', 'TEXT'], ['segments_done', 'INTEGER'], ['segments_total', 'INTEGER']]) {
     if (!columns.has(name)) db.exec(`ALTER TABLE narration_job ADD COLUMN ${name} ${type}`);
@@ -143,7 +145,7 @@ export function createNarrationQueue({ db, root, data, reference, origin, json, 
     const oldUploads = [];
     db.exec('BEGIN IMMEDIATE');
     try {
-      if (!findGrant.get(grant.digest, now)) throw fail(401, 'Worker code expired');
+      if (!findGrant.get(grant.digest, now)) throw fail(401, 'The worker code was replaced');
       const existing = activeForWorker.get(grant.digest, worker, now);
       if (existing) {
         db.exec('COMMIT');
