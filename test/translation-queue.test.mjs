@@ -140,6 +140,8 @@ test('the checks accept every language and catch common model failures', () => {
 
 // The site and the worker must agree, or a worker sends what the site refuses.
 const checked = [
+  ['deu', 'God. [See Sermon #3068, Volume 53—UNTOLD DEPTHS AND HEIGHTS.] You', 'Gott. [Siehe Predigt #3068, Band 53 — UNTOLD DEPTHS AND HEIGHTS.] Sie', null],
+  ['deu', 'WHAT IS THE CHIEF END OF MAN AND THE GLORY THAT WAS HIS FROM THE FIRST DAY?', 'WHAT IS THE CHIEF END OF MAN AND THE GLORY THAT WAS HIS FROM THE FIRST DAY?', 'untranslated'],
   ['ind', 'Never! Never! Never! Never! Never!', 'Tidak pernah! '.repeat(5), null],
   ['fra', 'They seemed to ring: “Sell Him! Sell Him! Sell Him! Sell Him! Sell Him!”', `Ils semblaient sonner : « ${'Vendez-Le ! '.repeat(5)}»`, null],
   ['por', 'This must be done to a turn, and so on, and so on, and so on, and so on.', `Isto deve ficar no ponto${', e assim por diante'.repeat(4)}.`, null],
@@ -176,7 +178,7 @@ data = json.load(sys.stdin)
 class Model:
     chunk = 2200
     seen = []
-    def ask(self, system, user, *rest):
+    def ask(self, system, user, *rest, **more):
         self.seen.append(user)
         return data["reply"]
 def run(reply, code, segments):
@@ -283,7 +285,7 @@ class Site:
 class Model:
     chunk, label = 1000, "test"
     def __init__(self, reply): self.reply, self.seen = reply, []
-    def ask(self, system, user, *rest):
+    def ask(self, system, user, *rest, **more):
         self.seen.append("for context only" in user)
         return self.reply
 def claims(reply):
@@ -298,6 +300,50 @@ except ValueError: pass
 print("\\n" + json.dumps([claims("<<p1>>\\nAmen."), claims("<<p1>>\\n"), model.seen]))`;
   const out = execFileSync(python, ['-c', script, fileURLToPath(new URL('../colab', import.meta.url))], { input: JSON.stringify(languageByCode.get('fra')), encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' } });
   assert.deepEqual(JSON.parse(out.trim().split('\n').at(-1)), [[1, 24], [1, 6], [true, true, true, false, false]]);
+});
+
+test('a long paragraph with a stray word is finished a few sentences at a time', { skip: !python && 'Python is not installed' }, () => {
+  const script = `
+import http.server, json, sys, threading
+sys.path.insert(0, sys.argv[1])
+import translator as t
+language = json.load(sys.stdin)
+sentence = "He will freely forgive you every sin and every wrong that you have done, number %d. "
+english = "".join(sentence % n for n in range(12)).strip()
+seen, strict = [], [False]
+class Server(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *rest): pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/tokenize":
+            return self.reply(200, {"tokens": [ord(char) for char in body["prompt"]]})
+        user, bias = body["messages"][1]["content"], body.get("logit_bias")
+        if bias and strict[0]: return self.reply(400, {"error": "unknown setting"})
+        text = user.split("<<p1>>\\n")[1].split("\\n\\n")[0]
+        seen.append([len(text), sorted(bias or {}), body["repetition_penalty"], "每一个" in user])
+        # Slips in long texts, and in the sentences with 5 unless the word is blocked.
+        slip = len(text) > 600 or "number 5" in text and not bias and not strict[0]
+        self.reply(200, {"choices": [{"message": {"content": "<<p1>>\\n" + ("Er vergibt euch eure每一个 Sünde. " if slip else "") + text.replace("He will freely forgive you every sin and every wrong that you have done, number", "Er wird euch jede Schuld und alles Unrecht gerne und ganz vergeben, Nummer")}}]})
+    def reply(self, status, value):
+        data = json.dumps(value).encode()
+        self.send_response(status); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+model = t.Model(f"http://127.0.0.1:{server.server_port}/v1", "m", "m", True)
+def run():
+    seen.clear()
+    return t.translate_chunk(model, language, "T", [("p1", english)], "", threading.Event())["p1"]
+first = run(); calls = list(seen)
+strict[0] = True
+print(json.dumps({"numbers": [n for n in range(12) if f"Nummer {n}." in first], "clean": "每" not in first, "calls": calls, "strict": "每" not in run()}))`;
+  const out = JSON.parse(execFileSync(python, ['-c', script, fileURLToPath(new URL('../colab', import.meta.url))], { input: JSON.stringify(languageByCode.get('deu')), encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' } }));
+  assert.deepEqual(out.numbers, Array.from({ length: 12 }, (_, index) => index), 'nothing is lost or repeated');
+  assert.equal(out.clean, true);
+  assert.deepEqual(out.calls[0].slice(1), [[], 1.03, false]);
+  const blocked = [...'每一个'].map(char => String(char.codePointAt(0))).sort();
+  assert.deepEqual(out.calls[1].slice(1), [blocked, 1, true], 'the stray word is named and blocked');
+  assert.ok(out.calls.length > 3 && out.calls.slice(2).every(([length]) => length <= 400));
+  assert.equal(out.strict, true, 'a server without the setting still works');
 });
 
 test('codes made before an account had one lasting code still work', async t => {

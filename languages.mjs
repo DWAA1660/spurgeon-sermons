@@ -88,6 +88,11 @@ const dense = new Set(['Han', 'Japanese', 'Hangul']);
 const englishWords = /\b(?:the|and|that|which|with|this|you|are|was|have|his|from)\b/gi;
 // Some of those are also everyday words elsewhere: German "was" is "what", Romanian "are" is "has".
 const ownWords = { deu: 'was', nld: 'was', afr: 'was', ron: 'are', dan: 'have', nob: 'have' };
+// The English words left in a translation. A title in capitals inside a sentence may stay as it is.
+function copiedWords(language, english, translated) {
+  const title = /[a-z]/.test(english);
+  return (translated.match(englishWords) || []).filter(word => word.toLowerCase() !== ownWords[language.code] && !(title && word === word.toUpperCase() && english.includes(word)));
+}
 const count = (text, pattern) => (text.match(pattern) || []).length;
 const holes = text => (text.match(/\{[a-z]+\}/g) || []).sort().join();
 
@@ -145,7 +150,7 @@ export function segmentProblem(language, english, translated) {
       if (native < count(withoutNames(english, translated), /\p{L}/gu) * 0.6 || native < length * 0.1) return 'script';
     }
     const words = count(translated, /\p{L}+/gu);
-    if (language.script === latin && words > 8 && (translated.match(englishWords) || []).filter(word => word.toLowerCase() !== ownWords[language.code]).length / words > 0.12) return 'untranslated';
+    if (language.script === latin && words > 8 && copiedWords(language, english, translated).length / words > 0.12) return 'untranslated';
   }
   return null;
 }

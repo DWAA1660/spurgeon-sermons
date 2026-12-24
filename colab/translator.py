@@ -104,12 +104,19 @@ def without_names(english, translated):
 
 
 def strays(script, english, translated):
-    """Whether letters of another alphabet slipped in. Latin letters are looked at separately, because names use them."""
+    """The words of another alphabet that slipped in. Latin letters are looked at separately, because names use them."""
     if script == "Hangul":  # Korean explains words with Chinese characters in brackets.
         translated = re.sub(r"[(（\[][\u3400-\u9fff\uf900-\ufaff]+[)）\]]", "", translated)
     if re.search(r"\b(?:Greek|Hebrew)\b", english):  # Spurgeon explains words of the Bible.
         translated = re.sub(r"[\u0370-\u03ff\u1f00-\u1fff\u0590-\u05ff]{2,}", "", translated)
-    return any(char.isalpha() and unicodedata.name(char, "").startswith(FOREIGN[script]) for char in set(translated) - set(english) if char > "\u024f")
+    letters = {char for char in set(translated) - set(english) if char > "\u024f" and char.isalpha() and unicodedata.name(char, "").startswith(FOREIGN[script])}
+    return re.findall(f"[{''.join(sorted(letters))}]+", translated) if letters else []
+
+
+def copied_words(code, english, translated):
+    """The English words left in a translation. A title in capitals inside a sentence may stay as it is."""
+    title = bool(re.search(r"[a-z]", english))
+    return [word for word in ENGLISH.findall(translated) if word.lower() != OWN_WORDS.get(code) and not (title and word.isupper() and word in english)]
 
 
 def problem(language, english, translated):
@@ -138,8 +145,7 @@ def problem(language, english, translated):
                 return "script"
         else:
             words = re.findall(r"[^\W\d_]+", translated)
-            foreign = [word for word in ENGLISH.findall(translated) if word.lower() != OWN_WORDS.get(language.get("code"))]
-            if len(words) > 8 and len(foreign) / len(words) > 0.11:
+            if len(words) > 8 and len(copied_words(language.get("code"), english, translated)) / len(words) > 0.11:
                 return "untranslated"
     return None
 
@@ -149,10 +155,10 @@ def runaway(text, most):
     return len(text) > most or (len(text) > 300 and text.count(text[-60:]) >= 5)
 
 
-def split_long(text):
+def split_long(text, most=PIECE):
     pieces, current = [], ""
     for sentence in re.split(r"(?<=[.!?;][”’)\]])\s+|(?<=[.!?;])\s+", text):
-        if current and len(current) + len(sentence) > PIECE:
+        if current and len(current) + len(sentence) > most:
             pieces.append(current)
             current = sentence
         else:
@@ -255,13 +261,38 @@ class Model:
         self.endpoint, self.name, self.label, self.vllm = endpoint.rstrip("/"), name, label, vllm
         self.watch = watch  # Read along, and stop a model that is stuck. On a processor that saves many minutes.
 
-    def ask(self, system, user, temperature, limit, most=0):
+    def tokens(self, words):
+        """The numbers that vLLM gives to these words, or none when it does not say."""
+        found = set()
+        for word in words:
+            request = urllib.request.Request(f"{self.endpoint.removesuffix('/v1')}/tokenize", headers={"Content-Type": "application/json"},
+                                             data=json.dumps({"model": self.name, "prompt": word, "add_special_tokens": False}).encode())
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    found.update(json.load(response)["tokens"])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        return sorted(found)
+
+    def ask(self, system, user, temperature, limit, most=0, banned=()):
+        """`banned` are words of another alphabet that the model wrote before and must not write again."""
+        if banned and self.vllm and (tokens := self.tokens(banned)):
+            try:
+                # The penalty on repeated words is left out, because it pushes the model toward words of other languages.
+                return self.send(system, user, temperature, limit, most, {"logit_bias": {str(token): -100 for token in tokens}, "repetition_penalty": 1.0})
+            except urllib.error.HTTPError as error:
+                if error.code >= 500:
+                    raise  # Otherwise this server does not know the setting.
+        return self.send(system, user, temperature, limit, most, {})
+
+    def send(self, system, user, temperature, limit, most, extra):
         payload = {"model": self.name, "temperature": temperature, "top_p": 0.8, "max_tokens": limit,
                    "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
         if self.vllm:
             payload.update(top_k=20, repetition_penalty=1.03, chat_template_kwargs={"enable_thinking": False})
         else:
             payload["reasoning_effort"] = "none"
+        payload.update(extra)
         if self.watch:
             payload["stream"] = True
         request = urllib.request.Request(f"{self.endpoint}/chat/completions", data=json.dumps(payload).encode(),
@@ -341,7 +372,7 @@ class Gemma:
                 pause = max(self.until - now, 0 if room else self.recent[0][0] + 60 - now, 0.05)
             time.sleep(min(pause, 30))
 
-    def ask(self, system, user, temperature, limit, most=0):
+    def ask(self, system, user, temperature, limit, most=0, banned=()):
         payload = {"systemInstruction": {"parts": [{"text": system}]}, "contents": [{"role": "user", "parts": [{"text": user}]}],
                    "generationConfig": {"temperature": temperature, "topP": 0.8, "maxOutputTokens": limit, "thinkingConfig": {"thinkingLevel": "minimal"}}}
         failures, until = 0, 0
@@ -392,37 +423,71 @@ def parse(output, wanted):
 def translate_chunk(model, language, title, chunk, before, cancelled):
     interface = chunk[0][0].startswith("s") and chunk[0][0][1:].isdigit()
     system = (INTERFACE if interface else SYSTEM).format(**language)
-    result, last, rejected, refused = {}, "no output", None, {}
+    joiner = "" if language.get("code") in UNSPACED else " "
+    result, last, rejected = {}, "no output", None
+    refused, banned = {}, {}  # By segment: why its last answer was refused, and words of another alphabet in its answers.
+
+    def ask(group, context, attempt):
+        """Asks for these segments and returns the answers that pass the checks."""
+        nonlocal last, rejected
+        text = "\n".join(f"<<{name}>>\n{english}" for name, english in group)
+        size = sum(len(english) for _, english in group)
+        intro = "" if interface else f"Sermon: {title}\n"
+        if context and not interface and attempt < 3:  # Some models translate this instead, so the last tries go without.
+            intro += f"The preceding English, for context only (do not translate it): …{context[-300:]}\n"
+        user = f"{intro}\nTranslate into {language['english']}:\n\n{text}"
+        hints = [f"Your last translation was refused because {hint}." for hint in dict.fromkeys(HINTS[refused[name]] for name, _ in group if refused.get(name) in HINTS)]
+        words = list(dict.fromkeys(word for name, _ in group for word in banned.get(name, [])))[:12]
+        if words:
+            hints.append(f"Words that are not {{english}} slipped into an earlier translation: {', '.join(words)}. Say what they mean in {{english}}.")
+        if hints:
+            user += "\n\n" + "\n".join(hints).format(**language)
+        # The most that problem() accepts, with room for the markers.
+        most = 200 + sum(30 + max(3 * len(english), 6 * min(len(english), 200) + 60) for _, english in group)
+        output = model.ask(system, user, 0.2 + 0.15 * attempt, min(6000, 200 + 24 * len(group) + size * 2), most, **({"banned": words} if words else {}))
+        answers = parse(output, {name for name, _ in group})
+        if len(group) == 1 and not answers and "<<" not in output:
+            answers = {group[0][0]: output.strip()}  # The model dropped the only marker.
+        good = {}
+        for name, english in group:
+            answer = answers.get(name)
+            reason = refused[name] = problem(language, english, answer)
+            if reason:
+                last = f"{name}: {reason}"
+                rejected = {"id": name, "text": (answer or output)[:4000]}
+                if reason == "script":  # A whole answer in another language is no list of words to avoid.
+                    banned.setdefault(name, []).extend(word for word in strays(language["script"], english, answer) if len(word) <= 12)
+            else:
+                good[name] = answer
+        return good
+
+    pieces = {}  # By segment: its sentences in small groups, and the translations of those that passed.
     for attempt in range(5):
         if cancelled.is_set():
             raise RuntimeError("cancelled")
         waiting = [(name, text) for name, text in chunk if name not in result]
         if not waiting:
             break
-        # After two tries, whatever is left goes one segment at a time.
-        for group in ([waiting] if attempt < 2 else [[part] for part in waiting]):
-            text = "\n".join(f"<<{name}>>\n{english}" for name, english in group)
-            size = sum(len(english) for _, english in group)
-            intro = "" if interface else f"Sermon: {title}\n"
-            if before and not interface and attempt < 3:  # Some models translate this instead, so the last tries go without.
-                intro += f"The preceding English, for context only (do not translate it): …{before[-300:]}\n"
-            user = f"{intro}\nTranslate into {language['english']}:\n\n{text}"
-            hints = dict.fromkeys(HINTS[refused[name]] for name, _ in group if refused.get(name) in HINTS)
-            if hints:
-                user += "\n\n" + "\n".join(f"Your last translation was refused because {hint}." for hint in hints).format(**language)
-            # The most that problem() accepts, with room for the markers.
-            most = 200 + sum(30 + max(3 * len(english), 6 * min(len(english), 200) + 60) for _, english in group)
-            output = model.ask(system, user, 0.2 + 0.15 * attempt, min(6000, 200 + 24 * len(group) + size * 2), most)
-            answers = parse(output, {name for name, _ in group})
-            if len(group) == 1 and not answers and "<<" not in output:
-                answers = {group[0][0]: output.strip()}  # The model dropped the only marker.
-            for name, english in group:
-                reason = refused[name] = problem(language, english, answers.get(name))
+        if attempt < 2:
+            result.update(ask(waiting, before, attempt))
+            continue
+        # After two tries, whatever is left goes one segment at a time, and a long one a few sentences at a time.
+        # A model slips at the same place of a long paragraph again and again, and what passed is kept.
+        for name, english in waiting:
+            parts, done = pieces.setdefault(name, ([english] if interface else split_long(english, 400), {}))
+            for index, part in enumerate(parts):
+                if index not in done:
+                    good = ask([(name, part)], " ".join(parts[:index]) or before, attempt)
+                    if good:
+                        done[index] = good[name]
+            if len(done) == len(parts):
+                whole = joiner.join(done[index] for index in range(len(parts)))
+                reason = problem(language, english, whole)
                 if reason:
-                    last = f"{name}: {reason}"
-                    rejected = {"id": name, "text": (answers.get(name) or output)[:4000]}
+                    last, rejected = f"{name}: {reason}", {"id": name, "text": whole[:4000]}
+                    done.clear()
                 else:
-                    result[name] = answers[name]
+                    result[name] = whole
     missing = [name for name, _ in chunk if name not in result]
     if missing:
         error = ValueError(f"{len(missing)} segments failed the checks; last {last}")
