@@ -93,7 +93,7 @@ Whoever can deploy the site can run code on contributors' machines; protect that
 
 ## Sermons that were set aside
 
-After three failures a sermon is set aside in that language. `/api/translation/admin/status` lists these under `failed`, with the reason and, in `rejected`, the paragraph and the text that was refused, which shows whether the model or the check was wrong. The checks are written twice, in `languages.mjs` and `colab/translator.py`; change both. After a fix is deployed, press **Try them again** on the Translations page.
+After three failures a sermon is set aside in that language. A sermon that failed before is handed out after the others in its language, also after **Try them again**. A worker stops after six sermons in a row in which nothing passed the checks, or 24 in which only some paragraphs failed. `/api/translation/admin/status` lists these under `failed`, with the reason and, in `rejected`, the paragraph and the text that was refused, which shows whether the model or the check was wrong. The checks are written twice, in `languages.mjs` and `colab/translator.py`; change both. After a fix is deployed, press **Try them again** on the Translations page.
 
 The scan cut some sentences in two ("…so little of" / "it!"). The worker translates such a scrap with its sentence and divides the result again, so paragraph ids stay the same.
 

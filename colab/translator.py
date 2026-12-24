@@ -381,7 +381,7 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
             text = "\n".join(f"<<{name}>>\n{english}" for name, english in group)
             size = sum(len(english) for _, english in group)
             intro = "" if interface else f"Sermon: {title}\n"
-            if before and not interface:
+            if before and not interface and attempt < 3:  # Some models translate this instead, so the last tries go without.
                 intro += f"The preceding English, for context only (do not translate it): …{before[-300:]}\n"
             user = f"{intro}\nTranslate into {language['english']}:\n\n{text}"
             # The most that problem() accepts, with room for the markers.
@@ -400,7 +400,7 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
     missing = [name for name, _ in chunk if name not in result]
     if missing:
         error = ValueError(f"{len(missing)} segments failed the checks; last {last}")
-        error.rejected = rejected
+        error.rejected, error.partly = rejected, bool(result)
         raise error
     return result
 
@@ -468,6 +468,7 @@ class Worker:
                 failure = failure or error
                 cancelled.set()
         if failure:
+            failure.partly = bool(parts) or getattr(failure, "partly", False)
             raise failure
         joiner = "" if language["code"] in UNSPACED else " "
         result = {}
@@ -530,7 +531,8 @@ class Worker:
             except Exception as error:
                 print(f"✗ {language['english']}: {job['title']}: {error}", flush=True)
                 with self.lock:
-                    self.failures += 1
+                    # A model that translates most of a sermon works. A few difficult sermons in a row must not stop it.
+                    self.failures += 0.25 if isinstance(error, ValueError) and getattr(error, "partly", False) else 1
                     failures = self.failures
                 # A model failure counts against the sermon. A lost connection or a stopped worker does not.
                 try:
@@ -538,7 +540,7 @@ class Worker:
                 except (Refused, OSError):
                     pass
                 if failures >= 6:
-                    self.stop(1, "Stopping after six unsuccessful sermons in a row. Check the messages above.")
+                    self.stop(1, "Stopping after too many unsuccessful sermons in a row. Check the messages above.")
                 self.stopping.wait(10)
             finally:
                 with self.lock:

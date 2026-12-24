@@ -225,6 +225,62 @@ test('an account always has the same worker code until it is replaced', async t 
   assert.ok((await claim(next, 1)).jobs.length, 'the leases of the old codes no longer count');
 });
 
+test('sermons that failed come after the others, also when they are tried again', async t => {
+  const { call } = await site(t, ['one', 'two', 'three'].map(name => sermon(name, 1)));
+  const { code } = await call('code', { as: 1, send: {} });
+  const next = async () => (await call('claim', { code, send: { languages: ['spa'] } })).jobs[0];
+  const release = (job, reason) => call(`jobs/spa/${job.slug}/release`, { code, send: { lease: job.lease, reason } });
+  const first = await next();
+  assert.equal(first.slug, interfaceSlug);
+  const one = await next();
+  assert.equal(one.slug, 'one');
+  await release(one, 'bad');
+  const others = [await next(), await next()];
+  assert.deepEqual(others.map(job => job.slug), ['two', 'three']);
+  for (let round = 0; round < 2; round++) {
+    const again = await next();
+    assert.equal(again.slug, 'one');
+    await release(again, 'bad');
+  }
+  assert.equal(await next(), undefined, 'set aside');
+  assert.equal((await call('admin/retry', { as: 2, send: {} })).retried, 1);
+  await release(others[1]);
+  assert.deepEqual([(await next()).slug, (await next()).slug], ['three', 'one']);
+});
+
+test('difficult sermons do not stop a worker, but a broken model does', { skip: !python && 'Python is not installed' }, () => {
+  const script = `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import translator as t
+language = json.load(sys.stdin)
+class Site:
+    def __init__(self): self.claims = 0
+    def post(self, path, payload):
+        if path != "claim": return {}
+        self.claims += 1
+        return {"remaining": 1, "language": language, "jobs": [{"lang": "fra", "slug": "s", "title": "T", "lease": str(self.claims),
+            "segments": [{"id": "p1", "text": "Amen."}, {"id": "p2", "text": "Hallelujah."}]}]}
+class Model:
+    chunk, label = 1000, "test"
+    def __init__(self, reply): self.reply, self.seen = reply, []
+    def ask(self, system, user, *rest):
+        self.seen.append("for context only" in user)
+        return self.reply
+def claims(reply):
+    site = Site()
+    worker = t.Worker(site, Model(reply), [], 1, 1, 40)
+    wait = worker.stopping.wait
+    worker.stopping.wait = lambda seconds=None: wait(0 if seconds == 10 else seconds)
+    return [worker.run(), site.claims]
+model = Model("<<p2>>\\n")
+try: t.translate_chunk(model, language, "T", [("p2", "Hallelujah.")], "Amen.", t.threading.Event())
+except ValueError: pass
+print("\\n" + json.dumps([claims("<<p1>>\\nAmen."), claims("<<p1>>\\n"), model.seen]))`;
+  const out = execFileSync(python, ['-c', script, fileURLToPath(new URL('../colab', import.meta.url))], { input: JSON.stringify(languageByCode.get('fra')), encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' } });
+  assert.deepEqual(JSON.parse(out.trim().split('\n').at(-1)), [[1, 24], [1, 6], [true, true, true, false, false]]);
+});
+
 test('codes made before an account had one lasting code still work', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
@@ -262,8 +318,11 @@ test('a worker without an account is limited and its work always waits for revie
   // Failing keeps the sermon away from anonymous workers only.
   const fail = (code, job) => call(`jobs/spa/${job.slug}/release`, { code, send: { lease: job.lease, reason: 'bad' } });
   await fail(second, b.jobs[0]);
-  await fail(second, (await claim(second)).jobs[0]);
-  assert.equal((await claim(second)).jobs[0].slug, 'three');
+  assert.equal((await claim(second)).jobs[0].slug, 'three', 'the others come first');
+  const again = (await claim(second)).jobs[0];
+  assert.equal(again.slug, 'two');
+  await fail(second, again);
+  assert.deepEqual((await claim(second)).jobs, []);
   assert.equal(db.prepare("SELECT failures FROM translation_job WHERE slug = 'two'").get().failures, 0);
   const { code } = await call('code', { as: 1, send: {} });
   assert.ok((await claim(code)).jobs.some(job => job.slug === 'two'));

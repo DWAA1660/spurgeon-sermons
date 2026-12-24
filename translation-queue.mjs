@@ -44,7 +44,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
   const staging = join(data, 'translation-staging');
   const file = (base, lang, slug) => join(base, lang, `${slug}.json`);
   const getJob = db.prepare('SELECT * FROM translation_job WHERE lang = ? AND slug = ?');
-  const listJobs = db.prepare('SELECT slug, state, lease_until, grant, failures, source_hash FROM translation_job WHERE lang = ?');
+  const listJobs = db.prepare('SELECT slug, state, lease_until, grant, failures, reason, source_hash FROM translation_job WHERE lang = ?');
   const counts = db.prepare('SELECT lang, state, count(*) AS count FROM translation_job WHERE slug != ? GROUP BY lang, state');
   const reserve = db.prepare(`
     INSERT INTO translation_job (lang, slug, state, owner, grant, lease, lease_until, source_hash, changed)
@@ -229,13 +229,17 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       const rows = new Map(listJobs.all(language.code).map(row => [row.slug, row]));
       const site = rows.get(interfaceSlug);
       const open = [];
+      const difficult = [];
       // The interface comes first, and again when its English wording changes.
       if (!grant.anonymous && (!blocked(site) || (site.state === 'published' && site.source_hash !== stringsHash))) open.push(interfaceSlug);
       for (const { id } of items) {
         if (open.length >= limit) break;
         if (grant.anonymous && anonymousFailures.get(`${language.code}/${id}`) >= maxAnonymous.failures) continue;
-        if (!blocked(rows.get(id))) open.push(id);
+        const row = rows.get(id);
+        if (!blocked(row)) (row?.reason ? difficult : open).push(id);
       }
+      // Sermons that failed before come last, so a worker does not get the same one again at once, or many in a row.
+      open.push(...difficult.slice(0, Math.max(0, limit - open.length)));
       const jobs = [];
       for (const slug of open) {
         const work = await sourceFor(slug);
@@ -375,7 +379,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       revisions.delete(lang);
       return json(response, 200, { removed: true });
     }
-    if (route === 'retry') return json(response, 200, { retried: db.prepare('DELETE FROM translation_job WHERE failures >= ? AND state NOT IN (\'published\', \'review\')').run(maxFailures).changes });
+    if (route === 'retry') return json(response, 200, { retried: db.prepare("UPDATE translation_job SET failures = 0 WHERE failures >= ? AND state NOT IN ('published', 'review')").run(maxFailures).changes });
     throw fail(404, 'Not found');
   }
 
