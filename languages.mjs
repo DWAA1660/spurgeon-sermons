@@ -86,6 +86,8 @@ export const scriptPattern = script => scripts[script] || new RegExp(`\\p{Script
 // Characters per English character, used to notice dropped or runaway text.
 const dense = new Set(['Han', 'Japanese', 'Hangul']);
 const englishWords = /\b(?:the|and|that|which|with|this|you|are|was|have|his|from)\b/gi;
+// Words that no other language here has. One of them, left as in the English, is enough ("eure every Sünde").
+const leftWords = /\b(?:every|because|would|could|should|they|which|their|these|those|very)\b/g;
 // Some of those are also everyday words elsewhere: German "was" is "what", Romanian "are" is "has".
 const ownWords = { deu: 'was', nld: 'was', afr: 'was', ron: 'are', dan: 'have', nob: 'have' };
 // The English words left in a translation. A title in capitals inside a sentence may stay as it is.
@@ -136,6 +138,7 @@ export function segmentProblem(language, english, translated) {
   if (typeof translated !== 'string' || !translated.trim()) return 'empty';
   if (/[\u0000-\u0008\u000b-\u001f\u007f\ufffd]|<<|>>|<\/?[a-z][^>]*>|```/i.test(translated)) return 'markup';
   if (holes(english) !== holes(translated)) return 'placeholder';
+  if (translated.includes('=') && !english.includes('=')) return 'notes'; // "every = jeder"
   if (strays(language, english, translated)) return 'script';
   const length = english.length;
   const ratio = translated.length / length;
@@ -151,6 +154,7 @@ export function segmentProblem(language, english, translated) {
     }
     const words = count(translated, /\p{L}+/gu);
     if (language.script === latin && words > 8 && copiedWords(language, english, translated).length / words > 0.12) return 'untranslated';
+    if (language.script === latin && (translated.match(leftWords) || []).some(word => new RegExp(`\\b${word}\\b`).test(english))) return 'untranslated';
   }
   return null;
 }

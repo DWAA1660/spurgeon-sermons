@@ -70,6 +70,7 @@ FOREIGN = {script: tuple({name for other in SCRIPTS.values() for name in other} 
 DENSE = {"Han", "Japanese", "Hangul"}
 UNSPACED = {"cmn", "jpn", "tha", "lao", "khm", "mya"}
 ENGLISH = re.compile(r"\b(?:the|and|that|which|with|this|you|are|was|have|his|from)\b", re.I)
+LEFT = re.compile(r"\b(?:every|because|would|could|should|they|which|their|these|those|very)\b")  # In no other language here: one is enough.
 OWN_WORDS = {"deu": "was", "nld": "was", "afr": "was", "ron": "are", "dan": "have", "nob": "have"}  # Also words of that language.
 # What to tell the model about its last answer, by the reason that problem() gave.
 HINTS = {
@@ -77,6 +78,7 @@ HINTS = {
     "untranslated": "English was left in it. Translate every sentence into {english}; do not copy the English",
     "length": "it did not match the text after the marker. Translate exactly that text, all of it, and nothing that comes before or after it",
     "repetition": "it repeated itself without end. Say everything once, as in the English",
+    "notes": "it contained an explanation. Write only the translation itself, without notes about words",
     "markup": "it contained markers or tags inside the translation",
     "placeholder": "a placeholder in braces was missing or changed",
 }
@@ -127,6 +129,8 @@ def problem(language, english, translated):
         return "markup"
     if sorted(re.findall(r"\{[a-z]+\}", english)) != sorted(re.findall(r"\{[a-z]+\}", translated)):
         return "placeholder"
+    if "=" in translated and "=" not in english:
+        return "notes"
     size, script = len(english), language["script"]
     if strays(script, english, translated):
         return "script"
@@ -146,6 +150,8 @@ def problem(language, english, translated):
         else:
             words = re.findall(r"[^\W\d_]+", translated)
             if len(words) > 8 and len(copied_words(language.get("code"), english, translated)) / len(words) > 0.11:
+                return "untranslated"
+            if any(re.search(rf"\b{word}\b", english) for word in LEFT.findall(translated)):
                 return "untranslated"
     return None
 
@@ -264,7 +270,8 @@ class Model:
     def tokens(self, words):
         """The numbers that vLLM gives to these words, or none when it does not say."""
         found = set()
-        for word in words:
+        # Inside a sentence a Latin word has another number, with its space.
+        for word in [form for word in words for form in ([word, f" {word}"] if word.isascii() else [word])]:
             request = urllib.request.Request(f"{self.endpoint.removesuffix('/v1')}/tokenize", headers={"Content-Type": "application/json"},
                                              data=json.dumps({"model": self.name, "prompt": word, "add_special_tokens": False}).encode())
             try:
@@ -275,7 +282,7 @@ class Model:
         return sorted(found)
 
     def ask(self, system, user, temperature, limit, most=0, banned=()):
-        """`banned` are words of another alphabet that the model wrote before and must not write again."""
+        """`banned` are words of another language that the model wrote before and must not write again."""
         if banned and self.vllm and (tokens := self.tokens(banned)):
             try:
                 # The penalty on repeated words is left out, because it pushes the model toward words of other languages.
@@ -425,7 +432,7 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
     system = (INTERFACE if interface else SYSTEM).format(**language)
     joiner = "" if language.get("code") in UNSPACED else " "
     result, last, rejected = {}, "no output", None
-    refused, banned = {}, {}  # By segment: why its last answer was refused, and words of another alphabet in its answers.
+    refused, banned = {}, {}  # By segment: why its last answer was refused, and words of another language in its answers.
 
     def ask(group, context, attempt):
         """Asks for these segments and returns the answers that pass the checks."""
@@ -439,7 +446,7 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
         hints = [f"Your last translation was refused because {hint}." for hint in dict.fromkeys(HINTS[refused[name]] for name, _ in group if refused.get(name) in HINTS)]
         words = list(dict.fromkeys(word for name, _ in group for word in banned.get(name, [])))[:12]
         if words:
-            hints.append(f"Words that are not {{english}} slipped into an earlier translation: {', '.join(words)}. Say what they mean in {{english}}.")
+            hints.append(f"Words that are not {{english}} slipped into an earlier translation: {', '.join(words)}. Use {{english}} words there, and write only the translation, without notes.")
         if hints:
             user += "\n\n" + "\n".join(hints).format(**language)
         # The most that problem() accepts, with room for the markers.
@@ -457,6 +464,8 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
                 rejected = {"id": name, "text": (answer or output)[:4000]}
                 if reason == "script":  # A whole answer in another language is no list of words to avoid.
                     banned.setdefault(name, []).extend(word for word in strays(language["script"], english, answer) if len(word) <= 12)
+                elif reason == "untranslated":
+                    banned.setdefault(name, []).extend(LEFT.findall(answer))
             else:
                 good[name] = answer
         return good

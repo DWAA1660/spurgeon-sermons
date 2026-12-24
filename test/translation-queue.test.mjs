@@ -140,6 +140,8 @@ test('the checks accept every language and catch common model failures', () => {
 
 // The site and the worker must agree, or a worker sends what the site refuses.
 const checked = [
+  ['deu', 'The blood which you have despised till now will wash away your every sin. Only cast yourselves on Him.', 'Das Blut, das ihr bislang verachtet habt, wird eure every Sünde wegspülen. Nur werft euch auf ihn.', 'untranslated'],
+  ['deu', 'It will wash away your every sin.', 'Es wird jede eurer Sünden wegspülen.\n\nevery = jeder', 'notes'],
   ['deu', 'God. [See Sermon #3068, Volume 53—UNTOLD DEPTHS AND HEIGHTS.] You', 'Gott. [Siehe Predigt #3068, Band 53 — UNTOLD DEPTHS AND HEIGHTS.] Sie', null],
   ['deu', 'WHAT IS THE CHIEF END OF MAN AND THE GLORY THAT WAS HIS FROM THE FIRST DAY?', 'WHAT IS THE CHIEF END OF MAN AND THE GLORY THAT WAS HIS FROM THE FIRST DAY?', 'untranslated'],
   ['ind', 'Never! Never! Never! Never! Never!', 'Tidak pernah! '.repeat(5), null],
@@ -334,8 +336,14 @@ def run():
     seen.clear()
     return t.translate_chunk(model, language, "T", [("p1", english)], "", threading.Event())["p1"]
 first = run(); calls = list(seen)
+class Leaves:
+    banned = []
+    def ask(self, system, user, *rest, banned=()):
+        self.banned.append(list(banned))
+        return "<<p1>>\\nDas Blut wird jede eurer Sünden ganz und gar wegspülen, werft euch nur auf ihn." if banned else "<<p1>>\\nDas Blut wird eure every Sünde ganz und gar wegspülen, werft euch nur auf ihn."
+t.translate_chunk(Leaves(), language, "T", [("p1", "The blood will wash away your every sin. Only cast yourselves on Him.")], "", threading.Event())
 strict[0] = True
-print(json.dumps({"numbers": [n for n in range(12) if f"Nummer {n}." in first], "clean": "每" not in first, "calls": calls, "strict": "每" not in run()}))`;
+print(json.dumps({"numbers": [n for n in range(12) if f"Nummer {n}." in first], "clean": "每" not in first, "calls": calls, "strict": "每" not in run(), "left": Leaves.banned, "forms": model.tokens(["a"])}))`;
   const out = JSON.parse(execFileSync(python, ['-c', script, fileURLToPath(new URL('../colab', import.meta.url))], { input: JSON.stringify(languageByCode.get('deu')), encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' } }));
   assert.deepEqual(out.numbers, Array.from({ length: 12 }, (_, index) => index), 'nothing is lost or repeated');
   assert.equal(out.clean, true);
@@ -343,6 +351,8 @@ print(json.dumps({"numbers": [n for n in range(12) if f"Nummer {n}." in first], 
   const blocked = [...'每一个'].map(char => String(char.codePointAt(0))).sort();
   assert.deepEqual(out.calls[1].slice(1), [blocked, 1, true], 'the stray word is named and blocked');
   assert.ok(out.calls.length > 3 && out.calls.slice(2).every(([length]) => length <= 400));
+  assert.deepEqual(out.left, [[], ['every']], 'an English word is blocked as well');
+  assert.deepEqual(out.forms, [32, 97]);
   assert.equal(out.strict, true, 'a server without the setting still works');
 });
 
