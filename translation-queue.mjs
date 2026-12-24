@@ -7,11 +7,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { cleanSermon, passages, segmentsHash, segmentsOf } from './text-clean.mjs';
 import { languageByCode, languages, segmentProblem, source } from './languages.mjs';
 import { workerFiles } from './worker-files.mjs';
 
 const leaseTime = 20 * 60 * 1000;
+const repairPause = 10 * 60 * 1000; // Before a repair that failed is handed out again.
 const maxFailures = 3;
 const maxLeases = 500; // For one account, on all its computers together.
 // Together, workers without an account can hold and submit this much. More waits until an administrator has reviewed it.
@@ -21,6 +23,7 @@ const slugPattern = /^[a-z0-9-]{1,180}$/;
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const translationFiles = { 'launcher.py': new URL('./colab/launcher.py', import.meta.url), 'translator.py': new URL('./colab/translator.py', import.meta.url) };
 const notebookFile = new URL('./colab/spurgeon-translator.ipynb', import.meta.url);
+const checksFile = new URL('./languages.mjs', import.meta.url);
 const interfaceFile = new URL('./public/i18n/source.json', import.meta.url);
 
 export function createTranslationQueue({ db, root, data, origin, json, body, grants, files = translationFiles }) {
@@ -37,8 +40,17 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     CREATE INDEX IF NOT EXISTS translation_state ON translation_job(state, lang);
     CREATE TABLE IF NOT EXISTS translation_trust (
       account INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE
-    );`);
+    );
+    -- Paragraphs of published translations that the checks refuse now. The sermon stays online while they are done again.
+    CREATE TABLE IF NOT EXISTS translation_repair (
+      lang TEXT NOT NULL, slug TEXT NOT NULL, ids TEXT NOT NULL,
+      grant TEXT, lease TEXT UNIQUE, lease_until INTEGER NOT NULL DEFAULT 0,
+      failures INTEGER NOT NULL DEFAULT 0, reason TEXT, rejected TEXT, changed INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (lang, slug)
+    ) WITHOUT ROWID;`);
   if (!db.prepare('PRAGMA table_info(translation_job)').all().some(column => column.name === 'rejected')) db.exec('ALTER TABLE translation_job ADD COLUMN rejected TEXT');
+  // The version of the checks that a published translation was last compared with.
+  if (!db.prepare('PRAGMA table_info(translation_job)').all().some(column => column.name === 'checked')) db.exec('ALTER TABLE translation_job ADD COLUMN checked TEXT');
   const library = join(root, 'library');
   const texts = join(library, 'texts');
   const staging = join(data, 'translation-staging');
@@ -167,6 +179,115 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     }
   }
 
+  const segmentIn = (edition, id) => ['title', 'subtitle', 'scripture'].includes(id) ? edition[id] : edition.blocks?.find(block => block.id === id)?.text;
+
+  // Finds paragraphs of published translations that the checks refuse, for instance because the checks became
+  // stricter. Each translation is compared once with each version of the checks, a sermon at a time, so readers do not notice.
+  async function inspect({ pause = 20 } = {}) {
+    const version = createHash('sha256').update((await readFile(checksFile, 'utf8')).replaceAll('\r\n', '\n')).digest('hex').slice(0, 16);
+    const slugs = db.prepare("SELECT DISTINCT slug FROM translation_job WHERE state = 'published' AND slug != ? AND checked IS NOT ?").all(interfaceSlug, version);
+    const find = db.prepare("SELECT lang, changed FROM translation_job WHERE slug = ? AND state = 'published' AND checked IS NOT ?");
+    const mark = db.prepare("UPDATE translation_job SET checked = ? WHERE lang = ? AND slug = ? AND state = 'published' AND changed = ?");
+    const add = db.prepare(`INSERT INTO translation_repair (lang, slug, ids) VALUES (?, ?, ?)
+      ON CONFLICT (lang, slug) DO UPDATE SET ids = excluded.ids, failures = 0, reason = NULL, rejected = NULL WHERE ids != excluded.ids`);
+    const drop = db.prepare('DELETE FROM translation_repair WHERE lang = ? AND slug = ?');
+    let found = 0;
+    for (const { slug } of slugs) {
+      const work = await sourceFor(slug);
+      const hash = work && segmentsHash(work.segments);
+      for (const { lang, changed } of find.all(slug, version)) {
+        const edition = work && await readFile(file(texts, lang, slug), 'utf8').then(JSON.parse).catch(() => null);
+        // A translation of other English than today's cannot be compared.
+        const ids = edition?.sourceHash === hash ? work.segments.filter(({ id, text }) => {
+          const value = segmentIn(edition, id);
+          // correctPassages leaves out a wrong reference on purpose, and readers see the English one.
+          return !(value === null && ['subtitle', 'scripture'].includes(id)) && segmentProblem(languageByCode.get(lang), text, value);
+        }).map(({ id }) => id) : [];
+        if (!mark.run(version, lang, slug, changed).changes) continue; // It was replaced meanwhile.
+        if (ids.length) { add.run(lang, slug, JSON.stringify(ids)); found++; } else drop.run(lang, slug);
+        await sleep(pause);
+      }
+    }
+    return found;
+  }
+
+  // The English to translate again. A short paragraph may be a scrap of the one before it ("…so little of" / "it!"),
+  // which the worker translates as one sentence, so the two go together.
+  function repairSegments(segments, ids) {
+    const wanted = new Set(ids);
+    const scrap = index => /^p\d+$/.test(segments[index]?.id) && segments[index].text.length <= 40;
+    const take = new Set();
+    segments.forEach(({ id }, index) => {
+      if (!wanted.has(id)) return;
+      take.add(index);
+      if (/^p\d+$/.test(id) && scrap(index + 1)) take.add(index + 1);
+      for (let at = index; scrap(at) && /^p\d+$/.test(segments[at - 1]?.id); at--) take.add(at - 1);
+    });
+    return segments.filter((_, index) => take.has(index));
+  }
+
+  const trusted = grant => !grant.anonymous && (grants.isAdmin({ id: grant.account }) || Boolean(isTrusted.get(grant.account)));
+  const openRepairs = `FROM translation_repair WHERE failures < ${maxFailures} AND lease_until <= :now`;
+  const listRepairs = db.prepare(`SELECT * ${openRepairs} AND (reason IS NULL OR changed <= :before) ORDER BY failures, slug, lang`);
+  const reserveRepair = db.prepare('UPDATE translation_repair SET grant = ?, lease = ?, lease_until = ?, changed = ? WHERE lang = ? AND slug = ?');
+
+  // Repairs go only to contributors whose work is published at once. Jobs of one reply share a language.
+  async function claimRepairs(grant, codes, limit, now) {
+    const jobs = [];
+    for (const row of listRepairs.all({ now, before: now - repairPause })) {
+      if (jobs.length >= limit) break;
+      if (!codes.has(row.lang) || (jobs.length && jobs[0].lang !== row.lang)) continue;
+      const work = await sourceFor(row.slug);
+      const segments = work ? repairSegments(work.segments, JSON.parse(row.ids)) : [];
+      if (!segments.length) continue;
+      const lease = randomBytes(24).toString('hex');
+      reserveRepair.run(grant.digest, lease, Date.now() + leaseTime, Date.now(), row.lang, row.slug);
+      jobs.push({ lang: row.lang, slug: row.slug, lease, title: work.title, segments, repair: true });
+    }
+    return jobs;
+  }
+
+  function heldRepair(grant, lang, slug, lease) {
+    if (typeof lease !== 'string') return null;
+    return db.prepare('SELECT * FROM translation_repair WHERE lang = ? AND slug = ? AND lease = ? AND grant = ? AND lease_until > ?').get(lang, slug, lease, grant.digest, Date.now());
+  }
+
+  async function completeRepair(grant, repair, input) {
+    const { lang, slug } = repair;
+    const work = await sourceFor(slug);
+    const edition = await readFile(file(texts, lang, slug), 'utf8').then(JSON.parse).catch(() => null);
+    if (!work || edition?.sourceHash !== segmentsHash(work.segments)) throw fail(409, 'This translation changed while it was being repaired');
+    const segments = repairSegments(work.segments, JSON.parse(repair.ids));
+    const result = checkedSegments(languageByCode.get(lang), segments, input.segments);
+    for (const [id, text] of Object.entries(result)) {
+      if (['title', 'subtitle', 'scripture'].includes(id)) edition[id] = text;
+      else edition.blocks.find(block => block.id === id).text = text;
+    }
+    edition.repaired = { at: new Date().toISOString(), model: input.model, segments: Object.keys(result) };
+    if (!heldRepair(grant, lang, slug, input.lease) || !trusted(grant)) throw fail(409, 'This worker no longer holds the job');
+    await save(file(texts, lang, slug), edition);
+    db.prepare("UPDATE translation_job SET title = ?, subtitle = ?, scripture = ?, changed = ? WHERE lang = ? AND slug = ? AND state = 'published'")
+      .run(edition.title, edition.subtitle ?? null, edition.scripture ?? null, Date.now(), lang, slug);
+    db.prepare('DELETE FROM translation_repair WHERE lang = ? AND slug = ?').run(lang, slug);
+    revisions.delete(lang);
+    return { state: 'published' };
+  }
+
+  // The translated text by id, when every paragraph is there and passes the checks.
+  function checkedSegments(language, segments, given) {
+    const problems = [];
+    const result = {};
+    for (const { id, text } of segments) {
+      const value = Object.hasOwn(given, id) ? given[id] : undefined;
+      const problem = segmentProblem(language, text, value);
+      if (problem) problems.push(`${id}: ${problem}`); else result[id] = value.trim();
+    }
+    if (problems.length || Object.keys(given).length !== segments.length) {
+      throw fail(422, `Rejected ${problems.length} of ${segments.length} segments (${problems.slice(0, 4).join(', ') || 'unexpected segments'})`);
+    }
+    return result;
+  }
+
   function publicLanguage(language, totals = {}) {
     const { code, tag, name, english: englishName, dir } = language;
     return { code, tag, name, english: englishName, dir, ...totals };
@@ -212,7 +333,9 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     const candidates = languages.filter(language => !wanted?.length || wanted.includes(language.code))
       .map(language => ({ language, closed: closed.get(language.code) || 0 }))
       .sort((x, y) => x.language.wave - y.language.wave || x.closed - y.closed);
-    const remaining = candidates.reduce((sum, entry) => sum + Math.max(0, items.length - entry.closed), 0);
+    const codes = new Set(candidates.map(entry => entry.language.code));
+    const repairs = trusted(grant) ? db.prepare('SELECT lang FROM translation_repair WHERE failures < ?').all(maxFailures).filter(row => codes.has(row.lang)).length : 0;
+    const remaining = candidates.reduce((sum, entry) => sum + Math.max(0, items.length - entry.closed), repairs);
     // An empty answer makes a worker ask again soon, and it shows the reason. An error would stop it.
     const none = reason => ({ jobs: [], remaining, language: null, reason });
     limit = Math.min(limit, maxLeases - activeLeases(grant, now));
@@ -222,6 +345,11 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       if (held.leases >= maxAnonymous.leases) return none(`Computers without an account already hold ${maxAnonymous.leases} sermons together, the most at once.`);
       if (held.review >= maxAnonymous.review) return none(`${maxAnonymous.review} translations from computers without an account wait for review, the most allowed.`);
       if (activeLeases(grant, now) >= 2) return none('A computer without an account can hold 2 sermons at once.');
+    }
+    // Errors that readers can see now come first, and take a worker only seconds.
+    if (repairs) {
+      const jobs = await claimRepairs(grant, codes, limit, now);
+      if (jobs.length) return { jobs, remaining, language: languageByCode.get(jobs[0].lang) };
     }
     const blocked = row => row && (['published', 'review'].includes(row.state) || row.failures >= maxFailures ||
       (row.state === 'leased' && row.lease_until > now && (live.has(row.grant) || row.grant?.startsWith('anon:'))));
@@ -278,31 +406,24 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
 
   async function complete(grant, lang, slug, input) {
     const language = languageByCode.get(lang);
-    const job = heldJob(grant, lang, slug, input?.lease);
+    const repair = heldRepair(grant, lang, slug, input?.lease);
+    const job = repair || heldJob(grant, lang, slug, input?.lease);
     if (typeof input.model !== 'string' || !/^[\w./:-]{1,120}$/.test(input.model) || !input.segments || typeof input.segments !== 'object') throw fail(400, 'Invalid translation');
+    if (repair) return completeRepair(grant, repair, input);
     const work = await sourceFor(slug);
     if (!work || segmentsHash(work.segments) !== job.source_hash) throw fail(409, 'The English text changed while this was being translated');
-    const problems = [];
-    const result = {};
-    for (const { id, text } of work.segments) {
-      const value = Object.hasOwn(input.segments, id) ? input.segments[id] : undefined;
-      const problem = segmentProblem(language, text, value);
-      if (problem) problems.push(`${id}: ${problem}`); else result[id] = value.trim();
-    }
-    if (problems.length || Object.keys(input.segments).length !== work.segments.length) {
-      throw fail(422, `Rejected ${problems.length} of ${work.segments.length} segments (${problems.slice(0, 4).join(', ') || 'unexpected segments'})`);
-    }
+    const result = checkedSegments(language, work.segments, input.segments);
     const common = { schemaVersion: 1, id: slug, language: lang, sourceLanguage: 'eng', sourceHash: job.source_hash, method: 'machine', model: input.model, translatedAt: new Date().toISOString() };
     const edition = work.edition ? {
       ...common, title: result.title, subtitle: result.subtitle ?? null, scripture: result.scripture ?? null,
       license: 'https://creativecommons.org/publicdomain/zero/1.0/',
       blocks: work.edition.blocks.map(block => ({ ...block, text: result[block.id] })),
     } : { ...common, title: null, strings: Object.fromEntries(work.segments.map(({ id, text }) => [text, result[id]])) };
-    const publish = !grant.anonymous && (grants.isAdmin({ id: grant.account }) || Boolean(isTrusted.get(grant.account)));
+    const publish = trusted(grant);
     await save(file(publish ? texts : staging, lang, slug), edition);
     // The lease may have lapsed while the file was being written.
     heldJob(grant, lang, slug, input.lease);
-    db.prepare(`UPDATE translation_job SET state = ?, lease = NULL, lease_until = 0, model = ?, title = ?, subtitle = ?, scripture = ?, reason = NULL, rejected = NULL, changed = ?
+    db.prepare(`UPDATE translation_job SET state = ?, lease = NULL, lease_until = 0, model = ?, title = ?, subtitle = ?, scripture = ?, reason = NULL, rejected = NULL, checked = NULL, changed = ?
       WHERE lang = ? AND slug = ?`).run(publish ? 'published' : 'review', input.model, edition.title, edition.subtitle ?? null, edition.scripture ?? null, Date.now(), lang, slug);
     revisions.delete(lang);
     return { state: publish ? 'published' : 'review' };
@@ -338,7 +459,9 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       return json(response, 200, {
         checkedAt: Date.now(), total, contributors,
         languages: list.slice(1).map(language => ({ ...language, ...byLanguage.get(language.code) })),
-        failed: db.prepare('SELECT lang, slug, reason, rejected FROM translation_job WHERE failures >= ? ORDER BY changed DESC LIMIT 100').all(maxFailures)
+        repairs: db.prepare('SELECT lang, count(*) AS count, sum(lease_until > ?) AS active, sum(failures >= ?) AS failed FROM translation_repair GROUP BY lang').all(Date.now(), maxFailures),
+        failed: db.prepare(`SELECT lang, slug, reason, rejected, changed, 0 AS repair FROM translation_job WHERE failures >= :most
+          UNION ALL SELECT lang, slug, reason, rejected, changed, 1 FROM translation_repair WHERE failures >= :most ORDER BY changed DESC LIMIT 100`).all({ most: maxFailures })
           .map(row => ({ ...row, rejected: row.rejected && JSON.parse(row.rejected) })),
       });
     }
@@ -375,11 +498,14 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       const { lang, slug } = input || {};
       if (!languageByCode.has(lang) || !slugPattern.test(slug || '')) throw fail(400, 'Unknown translation');
       await rm(file(texts, lang, slug), { force: true });
-      db.prepare('DELETE FROM translation_job WHERE lang = ? AND slug = ?').run(lang, slug);
+      for (const table of ['translation_job', 'translation_repair']) db.prepare(`DELETE FROM ${table} WHERE lang = ? AND slug = ?`).run(lang, slug);
       revisions.delete(lang);
       return json(response, 200, { removed: true });
     }
-    if (route === 'retry') return json(response, 200, { retried: db.prepare("UPDATE translation_job SET failures = 0 WHERE failures >= ? AND state NOT IN ('published', 'review')").run(maxFailures).changes });
+    if (route === 'retry') {
+      const sermons = db.prepare("UPDATE translation_job SET failures = 0 WHERE failures >= ? AND state NOT IN ('published', 'review')").run(maxFailures).changes;
+      return json(response, 200, { retried: sermons + db.prepare('UPDATE translation_repair SET failures = 0 WHERE failures >= ?').run(maxFailures).changes });
+    }
     throw fail(404, 'Not found');
   }
 
@@ -423,20 +549,27 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       const input = await body(request);
       if (!Array.isArray(input?.leases) || input.leases.length > maxLeases) throw fail(400, 'Invalid leases');
       const renew = db.prepare("UPDATE translation_job SET lease_until = ? WHERE lease = ? AND grant = ? AND state = 'leased' AND lease_until > ?");
+      const renewRepair = db.prepare('UPDATE translation_repair SET lease_until = ? WHERE lease = ? AND grant = ? AND lease_until > ?');
       const now = Date.now();
-      return json(response, 200, { held: input.leases.filter(lease => typeof lease === 'string' && renew.run(now + leaseTime, lease, grant.digest, now).changes) });
+      return json(response, 200, { held: input.leases.filter(lease => typeof lease === 'string' && [renew, renewRepair].some(statement => statement.run(now + leaseTime, lease, grant.digest, now).changes)) });
     }
     const match = /^jobs\/([a-z]{3})\/([a-z0-9-]{1,180})\/(complete|release)$/.exec(route);
     if (!match || !languageByCode.has(match[1])) throw fail(404, 'Not found');
     const [, lang, slug, operation] = match;
     const input = await body(request, 6 * 1024 * 1024);
     if (operation === 'complete') return json(response, 200, await complete(grant, lang, slug, input));
-    heldJob(grant, lang, slug, input?.lease);
+    const repair = heldRepair(grant, lang, slug, input?.lease);
+    if (!repair) heldJob(grant, lang, slug, input?.lease);
     if (grant.anonymous && input.reason) anonymousFailures.set(`${lang}/${slug}`, (anonymousFailures.get(`${lang}/${slug}`) || 0) + 1);
     // A job that keeps failing is set aside for an administrator. Handing one back unfinished is not a failure.
     // The refused text is kept with it, to show whether the model or the check was wrong.
     const { id, text } = input.rejected || {};
     const rejected = input.reason && typeof id === 'string' && typeof text === 'string' ? JSON.stringify({ id: id.slice(0, 40), text: text.slice(0, 4000) }) : null;
+    if (repair) {
+      db.prepare('UPDATE translation_repair SET lease = NULL, lease_until = 0, failures = failures + ?, reason = ?, rejected = ?, changed = ? WHERE lang = ? AND slug = ?')
+        .run(input.reason ? 1 : 0, input.reason ? String(input.reason).slice(0, 300) : repair.reason, rejected ?? repair.rejected, Date.now(), lang, slug);
+      return json(response, 200, { ok: true });
+    }
     db.prepare("UPDATE translation_job SET state = 'open', lease = NULL, lease_until = 0, failures = failures + ?, reason = ?, rejected = ?, changed = ? WHERE lang = ? AND slug = ?")
       .run(input.reason && !grant.anonymous ? 1 : 0, input.reason ? String(input.reason).slice(0, 300) : null, rejected, Date.now(), lang, slug);
     return json(response, 200, { ok: true });
@@ -445,5 +578,5 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
   // Recognises the identity that the site's own worker is about to use.
   const adoptWorker = code => { own.add(`anon:${createHash('sha256').update(code).digest('hex')}`); };
 
-  return { handle, english, adopt, adoptWorker, titles };
+  return { handle, english, adopt, adoptWorker, inspect, titles };
 }

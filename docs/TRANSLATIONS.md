@@ -99,6 +99,10 @@ After three failures a sermon is set aside in that language. A sermon that faile
 
 The scan cut some sentences in two ("…so little of" / "it!"). The worker translates such a scrap with its sentence and divides the result again, so paragraph ids stay the same.
 
+## Repairing published sermons
+
+When the checks in `languages.mjs` change, the site compares every published translation with them once, in the background after it starts. Paragraphs that are refused now go into `translation_repair` and are handed out before new sermons, only to administrators and approved contributors. The sermon stays online, and only those paragraphs are replaced, once the new text passes. After three failures a repair is set aside like a sermon, and the old text stays. `repairs` in `/api/translation/admin/status` shows how many are left in each language.
+
 ## Approving contributors
 
 Anyone with an account can send translations, so work from a new contributor waits. An administrator opens **Translations**, reads samples beside the English, and approves or discards. Approval publishes what is waiting and everything that person sends later. Administrators are the accounts in the `narration_admin` table.

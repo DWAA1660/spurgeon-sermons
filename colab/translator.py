@@ -632,7 +632,8 @@ class Worker:
                 print(f"✗ {language['english']}: {job['title']}: {error}", flush=True)
                 with self.lock:
                     # A model that translates most of a sermon works. A few difficult sermons in a row must not stop it.
-                    self.failures += 0.25 if isinstance(error, ValueError) and getattr(error, "partly", False) else 1
+                    # A repair is only the paragraph that was difficult before.
+                    self.failures += 0.25 if isinstance(error, ValueError) and (getattr(error, "partly", False) or job.get("repair")) else 1
                     failures = self.failures
                 # A model failure counts against the sermon. A lost connection or a stopped worker does not.
                 try:

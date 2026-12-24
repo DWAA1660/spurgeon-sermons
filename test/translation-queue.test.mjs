@@ -248,6 +248,67 @@ test('an account always has the same worker code until it is replaced', async t 
   assert.ok((await claim(next, 1)).jobs.length, 'the leases of the old codes no longer count');
 });
 
+test('bad paragraphs of published sermons are done again while they stay online', async t => {
+  const first = sermon('first', 5);
+  first.blocks[2].text = 'We have had so little of';
+  first.blocks[3].text = 'it!';
+  const { call, db, queue, root } = await site(t, [first, sermon('second')]);
+  const path = join(root, 'library', 'texts', 'spa', 'first.json');
+  const read = async () => JSON.parse(await readFile(path, 'utf8'));
+  const segments = segmentsOf(cleanSermon(first));
+  const store = async (id, change = {}, more = {}) => {
+    const source = cleanSermon(id === 'first' ? first : sermon(id));
+    const text = answer({ segments: segmentsOf(source) });
+    await mkdir(join(path, '..'), { recursive: true });
+    await writeFile(join(path, '..', `${id}.json`), JSON.stringify({ id, language: 'spa', sourceHash: segmentsHash(segmentsOf(source)), model: 'old/model', title: text.title, scripture: text.scripture, subtitle: null,
+      blocks: source.blocks.map(block => ({ ...block, text: change[block.id] ?? text[block.id] })), ...more }));
+  };
+  await store('first', { p1: `${spanish}因为 ${spanish}`.trim(), p3: '¡它!' });
+  await store('second', {}, { scripture: null });
+  await queue.adopt();
+  assert.equal(await queue.inspect({ pause: 0 }), 1);
+  assert.equal(await queue.inspect({ pause: 0 }), 0, 'each translation is compared once');
+  const { code: admin } = await call('code', { as: 2, send: {} });
+  const { code: stranger } = await call('code', { as: 1, send: {} });
+  const claim = code => call('claim', { code, send: { languages: ['spa'] } });
+  assert.equal((await claim(stranger)).jobs[0].slug, interfaceSlug, 'repairs go to approved contributors only');
+  const reply = await claim(admin);
+  const [job] = reply.jobs;
+  assert.deepEqual([job.slug, job.repair, job.segments.map(({ id }) => id), reply.language.code], ['first', true, ['p1', 'p2', 'p3'], 'spa'], 'a scrap comes with its sentence');
+  assert.deepEqual((await claim(admin)).jobs, [], 'nobody else gets it meanwhile');
+  const send = (operation, more, code = admin) => call(`jobs/spa/first/${operation}`, { code, send: { lease: job.lease, model: 'new/model', ...more } });
+  assert.deepEqual((await call('heartbeat', { code: admin, send: { leases: [job.lease] } })).held, [job.lease]);
+  const good = { p1: spanish.repeat(2).trim(), p2: 'Hemos tenido tan', p3: 'poco!' };
+  assert.equal((await send('complete', { segments: { ...good, p1: '因为' } })).status, 422);
+  assert.equal((await send('complete', { segments: { ...good, p4: spanish } })).status, 422, 'only what was asked for');
+  assert.equal((await send('complete', { segments: good }, stranger)).status, 409);
+  assert.match((await read()).blocks[1].text, /因为/, 'the sermon stays online as it was');
+  assert.equal((await send('complete', { segments: good })).state, 'published');
+  const after = await read();
+  assert.deepEqual(after.blocks.map(block => block.text).slice(1, 4), Object.values(good));
+  assert.equal(after.blocks[4].text, answer({ segments }).p4);
+  assert.deepEqual([after.model, after.repaired.model, after.repaired.segments], ['old/model', 'new/model', ['p1', 'p2', 'p3']]);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM translation_repair').get().count, 0);
+  assert.equal(db.prepare("SELECT count(*) AS count FROM translation_job WHERE state = 'published'").get().count, 2);
+  // One that keeps failing is set aside, and its old text stays online.
+  await store('second', { p1: '因为' });
+  db.exec("UPDATE translation_job SET checked = NULL WHERE slug = 'second'");
+  assert.equal(await queue.inspect({ pause: 0 }), 1);
+  for (let round = 0; round < 3; round++) {
+    const [again] = (await claim(admin)).jobs;
+    assert.equal(again.slug, 'second');
+    await call('jobs/spa/second/release', { code: admin, send: { lease: again.lease, reason: 'bad', rejected: { id: 'p1', text: 'x' } } });
+    assert.deepEqual((await claim(admin)).jobs, [], 'not again at once');
+    db.exec('UPDATE translation_repair SET changed = 0');
+  }
+  const status = await call('admin/status', { as: 2 });
+  assert.deepEqual(status.failed.map(({ slug, repair, rejected }) => [slug, repair, rejected.id]), [['second', 1, 'p1']]);
+  assert.equal(status.repairs[0].failed, 1);
+  assert.equal((await claim(admin)).remaining, 0);
+  assert.equal((await call('admin/retry', { as: 2, send: {} })).retried, 1);
+  assert.equal((await claim(admin)).jobs[0].slug, 'second');
+});
+
 test('sermons that failed come after the others, also when they are tried again', async t => {
   const { call } = await site(t, ['one', 'two', 'three'].map(name => sermon(name, 1)));
   const { code } = await call('code', { as: 1, send: {} });

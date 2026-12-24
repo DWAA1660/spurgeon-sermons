@@ -70,7 +70,9 @@ const translation = createTranslationQueue({
   db, root, data, json, body, grants: narration,
   origin: (process.env.SPURGEON_NARRATION_ORIGIN || origin || `http://127.0.0.1:${port}`).replace(/\/$/, ''),
 });
-translation.adopt().catch(error => console.error('Could not list stored translations', error));
+translation.adopt().catch(error => console.error('Could not list stored translations', error))
+  .then(() => translation.inspect()).then(found => found && console.log(`${found} published translations have paragraphs to repair`))
+  .catch(error => console.error('Could not check the published translations', error));
 
 function json(response, status, payload, headers = {}) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers });
