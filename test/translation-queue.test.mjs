@@ -200,7 +200,7 @@ except ValueError as error: out["rejected"] = error.rejected["id"]
 Model.seen.clear()
 try: run("<<p3>>\\n阿们。", "fra", segments[2:])
 except ValueError: pass
-out["hints"] = [text.count("refused because it was not written in French") for text in Model.seen]
+out["hints"] = [text.count("refused because it was not written in French") for text in Model.seen if "<<p3>>" in text]
 print(json.dumps(out))`;
   const pairs = [['will I trust in', 'Him.”'], ['it is the very', 'Word of God.'], ['the communion of the blood of', 'Christ?”'], ['Then it is,', '“Give me Christ or else I die;'], ['since the precept came', 'With a convincing power and light,'], ['It is finished.', 'Amen.']];
   const input = JSON.stringify({ cases: checked, pairs, languages: Object.fromEntries(languages.map(language => [language.code, language])) });
@@ -213,6 +213,41 @@ print(json.dumps(out))`;
   assert.equal(out.rejected, 'p1');
   assert.deepEqual(out.capitals, [true, true, true, false, false, false]);
   assert.deepEqual(out.hints, [0, 1, 1, 1, 1], 'the model is told why its answer was refused');
+});
+
+test('a word with letters of another alphabet is asked for by itself, and the sentence proofread', { skip: !python && 'Python is not installed' }, () => {
+  const script = `
+import json, sys, threading
+sys.path.insert(0, sys.argv[1])
+import translator as t
+languages = json.load(sys.stdin)
+class Gemma:
+    """Writes the same wrong letters every time, unless it is asked for the word alone."""
+    def __init__(self, slip, words, fixed): self.slip, self.words, self.fixed, self.seen = slip, words, fixed, []
+    def ask(self, system, user, *rest, **more):
+        self.seen.append(user)
+        return self.fixed if "Proofread" in user else self.words if "five different" in user else f"<<p1>>\\n{self.slip}"
+def run(code, english, *replies):
+    model = Gemma(*replies)
+    try: return [t.translate_chunk(model, languages[code], "T", [("p1", english)], "", threading.Event())["p1"], model.seen]
+    except ValueError: return [None, model.seen]
+stone = "I have raised my Ebenezer in Your name, for You have helped me until this day."
+slip = "Я воздвиг мой Е벤езер во имя Твое, ибо Ты помогал мне до сего дня."
+good = "Я воздвиг мой Авен-Езер во имя Твое, ибо Ты помогал мне до сего дня."
+king = "It would have stood if he had knocked away Joab and Abishai."
+print(json.dumps({"rus": run("rus", stone, slip, "1. Е벤езер\\n2. Авен-Езер", good), "worse": run("rus", stone, slip, "Авен-Езер", slip)[0], "none": run("rus", stone, slip, "Е벤езер", good)[0],
+    "short": run("rus", stone, slip, "Авен-Езер", "Авен-Езер")[0],
+    "cmn": [text for text in run("cmn", king, "他若除去约押和亚比शै，国度仍会稳固。", "亚比筛", "他若除去约押和亚比筛，国度仍会稳固。")[1] if "Proofread" in text],
+    "marks": t.with_gaps("Latin", "from that moment", "sich vonนั้น Augenblick an")}))`;
+  const out = JSON.parse(execFileSync(python, ['-c', script, fileURLToPath(new URL('../colab', import.meta.url))], { input: JSON.stringify(Object.fromEntries(['rus', 'cmn'].map(code => [code, languageByCode.get(code)]))), encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' } }));
+  const [text, seen] = out.rus;
+  assert.equal(text, 'Я воздвиг мой Авен-Езер во имя Твое, ибо Ты помогал мне до сего дня.');
+  assert.match(seen[0], /Ebenezer is Авен-Езер/, 'the usual spelling of the name is given from the start');
+  const alone = seen.find(user => user.includes('five different'));
+  assert.ok(alone.includes('мой ___ во имя') && !/\p{Script=Hangul}/u.test(alone), 'the wrong letters are not shown again');
+  assert.deepEqual([out.worse, out.none, out.short], [null, null, null], 'nothing is accepted that still fails or lost its text');
+  assert.ok(out.cmn[0].includes('约押和亚比筛，'), 'what stands beside the gap is not doubled');
+  assert.equal(out.marks, 'sich ___ Augenblick an');
 });
 
 test('an account always has the same worker code until it is replaced', async t => {

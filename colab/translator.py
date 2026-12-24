@@ -82,6 +82,8 @@ HINTS = {
     "markup": "it contained markers or tags inside the translation",
     "placeholder": "a placeholder in braces was missing or changed",
 }
+# Names that models misspell with letters of another alphabet, as the usual Bible of the language writes them.
+NAMES = {"rus": {"Ebenezer": "Авен-Езер"}, "cmn": {"Shuhite": "书亚人", "Abishai": "亚比筛"}}
 MARKUP = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\ufffd]|<<|>>|</?[a-z][^>]*>|```", re.I)
 REPEAT = re.compile(r"(.{12,90}?)\1{3,}", re.S)
 MARKER = re.compile(r"<<\s*([a-z]+[0-9]*(?:~[0-9]+)?)\s*>>")
@@ -113,6 +115,31 @@ def strays(script, english, translated):
         translated = re.sub(r"[\u0370-\u03ff\u1f00-\u1fff\u0590-\u05ff]{2,}", "", translated)
     letters = {char for char in set(translated) - set(english) if char > "\u024f" and char.isalpha() and unicodedata.name(char, "").startswith(FOREIGN[script])}
     return re.findall(f"[{''.join(sorted(letters))}]+", translated) if letters else []
+
+
+def with_gaps(script, english, translated):
+    """The translation with ___ for every word that has letters of another alphabet in it ("Е벤езер").
+
+    Some models write those letters again and again, whatever they are told."""
+    runs = {char for word in strays(script, english, translated) for char in word}
+    if not runs:
+        return None
+    # Vowel signs are no letters, but belong to them. Without spaces between words, only the letters themselves are cut out.
+    part = (lambda char: char in runs or unicodedata.category(char)[0] == "M") if script in DENSE or script in ("Thai", "Lao", "Khmer", "Myanmar") else (
+        lambda char: char.isalpha() or unicodedata.category(char)[0] == "M" or char in "-’'")
+    out, at = [], 0
+    while at < len(translated):
+        end = at
+        while end < len(translated) and part(translated[end]):
+            end += 1
+        if end > at:
+            word = translated[at:end]
+            out.append("___" if runs & set(word) else word)
+            at = end
+        else:
+            out.append(translated[at])
+            at += 1
+    return "".join(out)
 
 
 def copied_words(code, english, translated):
@@ -427,6 +454,44 @@ def parse(output, wanted):
     return found
 
 
+def known_names(language, english):
+    """What to tell the model about the names in this text that it is likely to misspell."""
+    names = [f"{word} is {own}" for word, own in NAMES.get(language.get("code"), {}).items() if word in english]
+    return f"\n\nNames in {language['bible']}: {'; '.join(names)}." if names else ""
+
+
+def fill_gaps(model, language, english, answer):
+    """Asks for only the words that had letters of another alphabet in them, and puts them into the answer.
+
+    Asked for several spellings, a model finds the right letters where it otherwise slips every time. Returns None if that fails."""
+    text = with_gaps(language["script"], english, answer)
+    # The gaps must be the only fault: a text mostly in another language cannot be mended.
+    if not text or text.count("___") > 3 or problem(language, english, text):
+        return None
+    system, names = f"You are a translator of Christian literature into {language['english']}.", known_names(language, english)
+    while "___" in text:
+        left, right = text.split("___", 1)
+        shown = text.replace("___", "\0", 1).replace("___", "…").replace("\0", "___")
+        user = (f"English: {english}\n{language['english']}: {shown}\n\nA word was lost at ___. Reply with five different ways to write the missing {language['english']} text, "
+                f"best first, one to a line, in the {language['english']} alphabet only and with nothing else.{names}")
+        output = model.ask(system, user, 0.3, 200)
+        for line in output.splitlines():
+            word = re.sub(r"^\s*(?:\d+[.)]|[-*•])\s+", "", line).strip(" \t\"“”«»„.,;")
+            if word and len(word) <= 40 and not re.search(r"[_<>]", word) and any(map(str.isalpha, word)) and not strays(language["script"], english, word):
+                if language["script"] == "Latin" or not re.search(r"[A-Za-z]", word):
+                    # Some answers repeat the text beside the gap.
+                    word = word[max((n for n in range(1, len(word)) if left.endswith(word[:n])), default=0):] if language.get("code") in UNSPACED else word
+                    text = left + word + right
+                    break
+        else:
+            return None
+    # The word was chosen by itself, so the sentence may not agree with it.
+    user = (f"English: {english}\n{language['english']}: {text}\n\nProofread this translation. Correct wrong grammar, doubled or needless words and misspelt names, and change nothing else. "
+            f"Reply with only the complete corrected {language['english']} text.{names}")
+    fixed = model.ask(system, user, 0.2, min(3000, 200 + len(text) * 2)).strip()
+    return fixed if not problem(language, english, fixed) and 0.7 < len(fixed) / len(text) < 1.3 else None
+
+
 def translate_chunk(model, language, title, chunk, before, cancelled):
     interface = chunk[0][0].startswith("s") and chunk[0][0][1:].isdigit()
     system = (INTERFACE if interface else SYSTEM).format(**language)
@@ -443,6 +508,7 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
         if context and not interface and attempt < 3:  # Some models translate this instead, so the last tries go without.
             intro += f"The preceding English, for context only (do not translate it): …{context[-300:]}\n"
         user = f"{intro}\nTranslate into {language['english']}:\n\n{text}"
+        user += known_names(language, text)
         hints = [f"Your last translation was refused because {hint}." for hint in dict.fromkeys(HINTS[refused[name]] for name, _ in group if refused.get(name) in HINTS)]
         words = list(dict.fromkeys(word for name, _ in group for word in banned.get(name, [])))[:12]
         if words:
@@ -458,7 +524,12 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
         good = {}
         for name, english in group:
             answer = answers.get(name)
-            reason = refused[name] = problem(language, english, answer)
+            reason = problem(language, english, answer)
+            if reason == "script" and attempt >= 2:
+                mended = fill_gaps(model, language, english, answer)
+                if mended:
+                    answer, reason = mended, None
+            refused[name] = reason
             if reason:
                 last = f"{name}: {reason}"
                 rejected = {"id": name, "text": (answer or output)[:4000]}
