@@ -103,6 +103,8 @@ The scan cut some sentences in two ("…so little of" / "it!"). The worker trans
 
 When the checks in `languages.mjs` change, the site compares every published translation with them once, in the background after it starts. Paragraphs that are refused now go into `translation_repair` and are handed out before new sermons, only to administrators and approved contributors. The sermon stays online, and only those paragraphs are replaced, once the new text passes. After three failures a repair is set aside like a sermon, and the old text stays. `repairs` in `/api/translation/admin/status` shows how many are left in each language.
 
+Romanian sermon translations receive a second editing pass against the English, with guidance on Romanian grammar, biblical names, theological vocabulary and natural phrasing. Older machine-translated Romanian editions with matching English source hashes are queued for a complete revision, starting with *A New Song for New Hearts*. They stay available until the revised sermon passes the checks. The edition records its Romanian revision so it is not regenerated again after a restart.
+
 ## Approving contributors
 
 Anyone with an account can send translations, so work from a new contributor waits. An administrator opens **Translations**, reads samples beside the English, and approves or discards. Approval publishes what is waiting and everything that person sends later. Administrators are the accounts in the `narration_admin` table.

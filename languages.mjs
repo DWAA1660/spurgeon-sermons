@@ -78,6 +78,9 @@ export const languages = rows.map(([code, tag, name, english, script, wave, bibl
 export const languageByCode = new Map(languages.map(language => [language.code, language]));
 export const source = { code: 'eng', tag: 'en', name: 'English', english: 'English', script: latin, dir: 'ltr' };
 
+// Romanian editions produced before the source-based proofreading pass need a new translation.
+export const romanianRevision = 1;
+
 const scripts = {
   Japanese: /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu,
 };
@@ -138,6 +141,10 @@ export function segmentProblem(language, english, translated) {
   if (typeof translated !== 'string' || !translated.trim()) return 'empty';
   if (/[\u0000-\u0008\u000b-\u001f\u007f\ufffd]|<<|>>|<\/?[a-z][^>]*>|```/i.test(translated)) return 'markup';
   if (holes(english) !== holes(translated)) return 'placeholder';
+  if (language.code === 'ron') {
+    if (/\b(?:Judaea|Judea)\b/i.test(english) && /(?<!\p{L})jude[țţ]u?(?:lui|l)?(?!\p{L})/iu.test(translated) && !/\b(?:count(?:y|ies)|districts?)\b/i.test(english)) return 'biblical-name';
+    if (/\bO Lord\b/i.test(english) && /\bDomnule\b/i.test(translated)) return 'biblical-address';
+  }
   if (translated.includes('=') && !english.includes('=')) return 'notes'; // "every = jeder"
   if (strays(language, english, translated)) return 'script';
   const length = english.length;

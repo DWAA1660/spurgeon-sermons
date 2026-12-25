@@ -165,6 +165,13 @@ const checked = [
   ['cmn', sentence, '。', 'length'],
   ['spa', sentence, 'El Señor es fiel.', 'length'],
   ['spa', 'The Greek word is λόγος.', 'La palabra griega es λόγος.', null],
+  ['ron', 'All Judea was devastated.', 'Tot Județul a fost devastat.', 'biblical-name'],
+  ['ron', 'All Judea was devastated.', 'Toată Iudeea a fost pustiită.', null],
+  ['ron', 'The people of Judaea.', 'Poporul Județului.', 'biblical-name'],
+  ['ron', 'The people of Judaea.', 'Poporul Iudeei.', null],
+  ['ron', 'Judea is not a county.', 'Iudeea nu este un județ.', null],
+  ['ron', 'O Lord, I will praise You.', 'Domnule, Te voi lăuda.', 'biblical-address'],
+  ['ron', 'O Lord, I will praise You.', 'Doamne, Te voi lăuda.', null],
 ];
 
 test('refrains, names and German words are not mistaken for failures', () => {
@@ -213,6 +220,33 @@ print(json.dumps(out))`;
   assert.equal(out.rejected, 'p1');
   assert.deepEqual(out.capitals, [true, true, true, false, false, false]);
   assert.deepEqual(out.hints, [0, 1, 1, 1, 1], 'the model is told why its answer was refused');
+});
+
+test('Romanian drafts are edited against the original English before submission', { skip: !python && 'Python is not installed' }, () => {
+  const script = `
+import json, sys, threading
+sys.path.insert(0, sys.argv[1])
+import translator as t
+class Model:
+    calls = []
+    def ask(self, system, user, *args):
+        self.calls.append((system, user))
+        if len(self.calls) == 1:
+            return "<<p1>>\\nTe-ai îngrijorat pe mine și mă îmbraci cu milă."
+        return "<<p1>>\\nTe-ai mâniat pe mine și mă mângâi."
+model = Model()
+result = t.translate_chunk(model, json.load(sys.stdin), "A New Song for New Hearts",
+    [("p1", "You were angry with me, and You comfort me.")], "", threading.Event())
+print(json.dumps({"result": result, "calls": model.calls}))
+`;
+  const out = JSON.parse(execFileSync(python, ['-c', script, fileURLToPath(new URL('../colab', import.meta.url))], {
+    input: JSON.stringify(languageByCode.get('ron')), encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+  }));
+  assert.deepEqual(out.result, { p1: 'Te-ai mâniat pe mine și mă mângâi.' });
+  assert.equal(out.calls.length, 2);
+  assert.match(out.calls[0][0], /Iudeea/);
+  assert.match(out.calls[1][1], /English: You were angry with me/);
+  assert.match(out.calls[1][1], /Romanian draft: Te-ai îngrijorat/);
 });
 
 test('a word with letters of another alphabet is asked for by itself, and the sentence proofread', { skip: !python && 'Python is not installed' }, () => {
@@ -342,6 +376,32 @@ test('bad paragraphs of published sermons are done again while they stay online'
   assert.equal((await claim(admin)).remaining, 0);
   assert.equal((await call('admin/retry', { as: 2, send: {} })).retried, 1);
   assert.equal((await claim(admin)).jobs[0].slug, 'second');
+});
+
+test('older Romanian machine editions receive a complete revision once', async t => {
+  const original = sermon('a-new-song-for-new-hearts');
+  const { call, db, queue, root } = await site(t, [original]);
+  const source = cleanSermon(original);
+  const segments = segmentsOf(source);
+  const translated = 'Domnul este adăpostul nostru, iar cel ce se încrede în El nu va fi dat de rușine înaintea vrăjmașilor săi. ';
+  const result = Object.fromEntries(segments.map(({ id, text }) => [id, id === 'title' ? 'O predică' : id === 'scripture' ? 'Ioan 3:16' : translated.repeat(Math.max(1, Math.round(text.length / sentence.length))).trim()]));
+  const folder = join(root, 'library', 'texts', 'ron');
+  const path = join(folder, original.id + '.json');
+  await mkdir(folder, { recursive: true });
+  await writeFile(path, JSON.stringify({ id: original.id, language: 'ron', method: 'machine', sourceHash: segmentsHash(segments), title: result.title, scripture: result.scripture, model: 'old/model', blocks: source.blocks.map(block => ({ ...block, text: result[block.id] })) }));
+  await queue.adopt();
+  assert.equal(await queue.inspect({ pause: 0 }), 1);
+  const { code } = await call('code', { as: 2, send: {} });
+  const { jobs: [job] } = await call('claim', { code, send: { languages: ['ron'] } });
+  assert.equal(job.slug, original.id);
+  assert.equal(job.repair, true);
+  assert.deepEqual(job.segments, segments);
+  const send = { lease: job.lease, model: 'new/model', segments: result };
+  assert.equal((await call(`jobs/ron/${job.slug}/complete`, { code, send })).status, 409);
+  assert.equal((await call(`jobs/ron/${job.slug}/complete`, { code, send: { ...send, romanianRevision: 1 } })).state, 'published');
+  assert.equal(JSON.parse(await readFile(path, 'utf8')).romanianRevision, 1);
+  db.exec("UPDATE translation_job SET checked = NULL");
+  assert.equal(await queue.inspect({ pause: 0 }), 0);
 });
 
 test('sermons that failed come after the others, also when they are tried again', async t => {

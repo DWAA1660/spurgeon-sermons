@@ -36,6 +36,13 @@ VERSION = os.environ.get("SPURGEON_VERSION")
 
 CHUNK = 2200  # English characters per request: long enough for context, short enough to stay accurate.
 PIECE = 2400  # Longer paragraphs are divided at sentence ends.
+ROMANIAN_REVISION = 1
+
+ROMANIAN_STYLE = """Romanian editorial requirements:
+- Write idiomatic standard Romanian with ă, â, î, ș, ț (comma below), correct gender, number, case, articles, clitics and verb agreement. Read the result as spoken Romanian, avoiding English syntax and literal calques.
+- Use Romanian Protestant biblical vocabulary: Domnul, Doamne when addressing God, har, îndreptățire, ispășire, legământ, mântuire, Duhul Sfânt, credincios. Judea/Judaea is Iudeea (e.g. toată Iudeea), distinct from Judah (Iuda). Inflect biblical names according to context.
+- Preserve the meaning of Scripture, including person, number, negation and theological distinctions. "You were angry with me" means "Te-ai mâniat pe mine"; "You comfort me" means "mă mângâi"; "O Lord" when addressing God is "Doamne". Use the appropriate person and number elsewhere.
+- Use natural Romanian quotation marks „…”, and preserve the sermon’s rhetorical force. A title such as "A New Song for New Hearts" is "O cântare nouă pentru inimi noi"."""
 
 SYSTEM = """You are a master translator of Christian literature. You translate the sermons of Charles Haddon Spurgeon (London, 1834-1892) from English into {english} ({name}).
 
@@ -74,6 +81,8 @@ LEFT = re.compile(r"\b(?:every|because|would|could|should|they|which|their|these
 OWN_WORDS = {"deu": "was", "nld": "was", "afr": "was", "ron": "are", "dan": "have", "nob": "have"}  # Also words of that language.
 # What to tell the model about its last answer, by the reason that problem() gave.
 HINTS = {
+    "biblical-name": "Judea is the biblical region Iudeea. Use its appropriate Romanian grammatical form, never județ for the place",
+    "biblical-address": "when speaking to God, O Lord is Doamne; use the proper Romanian vocative",
     "script": "it was not written in {english} throughout. Write every word in {english} and in its own alphabet; do not leave English sentences or letters of other languages in it",
     "untranslated": "English was left in it. Translate every sentence into {english}; do not copy the English",
     "length": "it did not match the text after the marker. Translate exactly that text, all of it, and nothing that comes before or after it",
@@ -156,6 +165,11 @@ def problem(language, english, translated):
         return "markup"
     if sorted(re.findall(r"\{[a-z]+\}", english)) != sorted(re.findall(r"\{[a-z]+\}", translated)):
         return "placeholder"
+    if language.get("code") == "ron":
+        if re.search(r"\b(?:Judaea|Judea)\b", english, re.I) and re.search(r"\bjude[țţ]u?(?:lui|l)?\b", translated, re.I) and not re.search(r"\b(?:count(?:y|ies)|districts?)\b", english, re.I):
+            return "biblical-name"
+        if re.search(r"\bO Lord\b", english, re.I) and re.search(r"\bDomnule\b", translated, re.I):
+            return "biblical-address"
     if "=" in translated and "=" not in english:
         return "notes"
     size, script = len(english), language["script"]
@@ -495,6 +509,9 @@ def fill_gaps(model, language, english, answer):
 def translate_chunk(model, language, title, chunk, before, cancelled):
     interface = chunk[0][0].startswith("s") and chunk[0][0][1:].isdigit()
     system = (INTERFACE if interface else SYSTEM).format(**language)
+    romanian = language.get("code") == "ron" and not interface
+    if romanian:
+        system += "\n\n" + ROMANIAN_STYLE
     joiner = "" if language.get("code") in UNSPACED else " "
     result, last, rejected = {}, "no output", None
     refused, banned = {}, {}  # By segment: why its last answer was refused, and words of another language in its answers.
@@ -572,6 +589,24 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
     if missing:
         error = ValueError(f"{len(missing)} segments failed the checks; last {last}")
         error.rejected, error.partly = rejected, bool(result)
+        raise error
+    if romanian:
+        # Compare the draft against its English source, including errors that length and script checks cannot see.
+        review = ("You are a native Romanian editor of Protestant Christian literature. Compare each draft with its English source. "
+                  "Correct every mistranslation, omitted meaning, biblical name, grammatical error and unnatural expression. "
+                  "Keep the full meaning and voice of the English. Return every marker followed by only the corrected Romanian text.\n\n"
+                  + ROMANIAN_STYLE)
+        pairs = "\n\n".join(f"<<{name}>>\nEnglish: {english}\nRomanian draft: {result[name]}" for name, english in chunk)
+        size = sum(len(text) for text in result.values())
+        for _ in range(2):
+            if cancelled.is_set():
+                raise RuntimeError("cancelled")
+            output = model.ask(review, f"Sermon: {title}\n\n{pairs}", 0.2, min(6000, 200 + size * 2), 200 + size * 3)
+            corrected = parse(output, set(result))
+            if all(not problem(language, english, corrected.get(name)) for name, english in chunk):
+                return corrected
+        error = ValueError("Romanian proofreading did not return a complete valid translation")
+        error.partly = True
         raise error
     return result
 
@@ -690,7 +725,8 @@ class Worker:
             began = time.time()
             try:
                 segments = self.translate(job, language, cancelled)
-                state = self.site.post(f"{path}/complete", {"lease": job["lease"], "model": self.model.label, "segments": segments})["state"]
+                state = self.site.post(f"{path}/complete", {"lease": job["lease"], "model": self.model.label, "segments": segments,
+                                                           **({"romanianRevision": ROMANIAN_REVISION} if job["lang"] == "ron" and job["slug"] != "site-interface" else {})})["state"]
                 with self.lock:
                     self.done += 1
                     self.failures = 0

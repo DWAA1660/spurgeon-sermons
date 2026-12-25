@@ -9,7 +9,7 @@ import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promise
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { cleanSermon, passages, segmentsHash, segmentsOf } from './text-clean.mjs';
-import { languageByCode, languages, segmentProblem, source } from './languages.mjs';
+import { languageByCode, languages, romanianRevision, segmentProblem, source } from './languages.mjs';
 import { workerFiles } from './worker-files.mjs';
 
 const leaseTime = 20 * 60 * 1000;
@@ -185,7 +185,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
   // stricter. Each translation is compared once with each version of the checks, a sermon at a time, so readers do not notice.
   async function inspect({ pause = 20 } = {}) {
     const version = createHash('sha256').update((await readFile(checksFile, 'utf8')).replaceAll('\r\n', '\n')).digest('hex').slice(0, 16);
-    const slugs = db.prepare("SELECT DISTINCT slug FROM translation_job WHERE state = 'published' AND slug != ? AND checked IS NOT ?").all(interfaceSlug, version);
+    const slugs = db.prepare("SELECT DISTINCT slug FROM translation_job WHERE state = 'published' AND slug != ? AND checked IS NOT ? ORDER BY slug != 'a-new-song-for-new-hearts', slug").all(interfaceSlug, version);
     const find = db.prepare("SELECT lang, changed FROM translation_job WHERE slug = ? AND state = 'published' AND checked IS NOT ?");
     const mark = db.prepare("UPDATE translation_job SET checked = ? WHERE lang = ? AND slug = ? AND state = 'published' AND changed = ?");
     const add = db.prepare(`INSERT INTO translation_repair (lang, slug, ids) VALUES (?, ?, ?)
@@ -198,7 +198,9 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       for (const { lang, changed } of find.all(slug, version)) {
         const edition = work && await readFile(file(texts, lang, slug), 'utf8').then(JSON.parse).catch(() => null);
         // A translation of other English than today's cannot be compared.
+        const reviseRomanian = lang === 'ron' && edition?.method === 'machine' && edition.romanianRevision !== romanianRevision;
         const ids = edition?.sourceHash === hash ? work.segments.filter(({ id, text }) => {
+          if (reviseRomanian) return true;
           const value = segmentIn(edition, id);
           // correctPassages leaves out a wrong reference on purpose, and readers see the English one.
           return !(value === null && ['subtitle', 'scripture'].includes(id)) && segmentProblem(languageByCode.get(lang), text, value);
@@ -228,7 +230,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
 
   const trusted = grant => !grant.anonymous && (grants.isAdmin({ id: grant.account }) || Boolean(isTrusted.get(grant.account)));
   const openRepairs = `FROM translation_repair WHERE failures < ${maxFailures} AND lease_until <= :now`;
-  const listRepairs = db.prepare(`SELECT * ${openRepairs} AND (reason IS NULL OR changed <= :before) ORDER BY failures, slug, lang`);
+  const listRepairs = db.prepare(`SELECT * ${openRepairs} AND (reason IS NULL OR changed <= :before) ORDER BY failures, NOT (lang = 'ron' AND slug = 'a-new-song-for-new-hearts'), slug, lang`);
   const reserveRepair = db.prepare('UPDATE translation_repair SET grant = ?, lease = ?, lease_until = ?, changed = ? WHERE lang = ? AND slug = ?');
 
   // Repairs go only to contributors whose work is published at once. Jobs of one reply share a language.
@@ -258,12 +260,14 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     const edition = await readFile(file(texts, lang, slug), 'utf8').then(JSON.parse).catch(() => null);
     if (!work || edition?.sourceHash !== segmentsHash(work.segments)) throw fail(409, 'This translation changed while it was being repaired');
     const segments = repairSegments(work.segments, JSON.parse(repair.ids));
+    if (lang === 'ron' && input.romanianRevision !== romanianRevision) throw fail(409, 'Update the Romanian translation worker before repairing this sermon');
     const result = checkedSegments(languageByCode.get(lang), segments, input.segments);
     for (const [id, text] of Object.entries(result)) {
       if (['title', 'subtitle', 'scripture'].includes(id)) edition[id] = text;
       else edition.blocks.find(block => block.id === id).text = text;
     }
     edition.repaired = { at: new Date().toISOString(), model: input.model, segments: Object.keys(result) };
+    if (lang === 'ron' && segments.length === work.segments.length) edition.romanianRevision = romanianRevision;
     if (!heldRepair(grant, lang, slug, input.lease) || !trusted(grant)) throw fail(409, 'This worker no longer holds the job');
     await save(file(texts, lang, slug), edition);
     db.prepare("UPDATE translation_job SET title = ?, subtitle = ?, scripture = ?, changed = ? WHERE lang = ? AND slug = ? AND state = 'published'")
@@ -414,6 +418,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     if (!work || segmentsHash(work.segments) !== job.source_hash) throw fail(409, 'The English text changed while this was being translated');
     const result = checkedSegments(language, work.segments, input.segments);
     const common = { schemaVersion: 1, id: slug, language: lang, sourceLanguage: 'eng', sourceHash: job.source_hash, method: 'machine', model: input.model, translatedAt: new Date().toISOString() };
+    if (lang === 'ron' && work.edition && input.romanianRevision === romanianRevision) common.romanianRevision = romanianRevision;
     const edition = work.edition ? {
       ...common, title: result.title, subtitle: result.subtitle ?? null, scripture: result.scripture ?? null,
       license: 'https://creativecommons.org/publicdomain/zero/1.0/',
