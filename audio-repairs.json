@@ -1,0 +1,23 @@
+{
+  "healing-for-the-wounded": {
+    "date": "2026-12-25",
+    "description": "Replaced a looping passage and restored the missing narration at the end of paragraph 16 and the start of paragraph 17 using the original Qwen narrator reference. Retimed the subsequent paragraph markers.",
+    "sourceHash": "c933f84383c9698ff43a1fa314db63db8f79b38d2c71901c5aca518159f1f678",
+    "referenceHash": "5268f87cea9fb3503e4dad2871a635d49c0764e7365706ed4842d5af56ddb85a",
+    "strategy": "local-qwen-phrase-splice",
+    "previousEdition": "b8e68e1ea1708407e0ee",
+    "previousAudioHash": "b739a7494c9c4b55b6a981ddc32b4dc8570fbeffe2c21360c51b892baedd36a3",
+    "anchors": [
+      "p16",
+      "p17"
+    ],
+    "originalStartSeconds": 1065.18,
+    "originalEndSeconds": 1122.62,
+    "replacementSeconds": 28.23,
+    "edition": "63ee6cc53b5478de3a45",
+    "audioHash": "de7de3859a18e68dfe3442960c310d50c6c926da4ecf254bff3b83292462d769",
+    "seconds": 2394.49,
+    "s3Key": "api/c/spurgeon-sermons/volume-01/healing-for-the-wounded/qwen3-base.mp3",
+    "verification": "Local transcription matched the repaired phrases and their adjoining original narration; decoded the completed MP3 without errors and verified the published S3 SHA-256."
+  }
+}
