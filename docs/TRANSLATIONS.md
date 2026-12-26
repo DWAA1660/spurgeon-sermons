@@ -105,6 +105,8 @@ When the checks in `languages.mjs` change, the site compares every published tra
 
 Romanian sermon translations receive a second editing pass against the English, with guidance on Romanian grammar, biblical names, theological vocabulary and natural phrasing. Older machine-translated Romanian editions with matching English source hashes are queued for a complete revision, starting with *A New Song for New Hearts*. They stay available until the revised sermon passes the checks. The edition records its Romanian revision so it is not regenerated again after a restart.
 
+A repair of more than 12 paragraphs is a revision of a whole sermon. At most 4 of those are handed out at once while new sermons are waiting, so they do not hold up the other languages; with nothing new left they may take every worker. Small repairs still go first. Workers that do not announce the current Romanian revision get no Romanian repairs. Romanian proofreading keeps every paragraph that passes, and a sermon fails only when more than half the text of one part could not be proofread.
+
 ## Approving contributors
 
 Anyone with an account can send translations, so work from a new contributor waits. An administrator opens **Translations**, reads samples beside the English, and approves or discards. Approval publishes what is waiting and everything that person sends later. Administrators are the accounts in the `narration_admin` table.

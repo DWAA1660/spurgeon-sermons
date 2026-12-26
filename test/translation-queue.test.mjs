@@ -235,9 +235,22 @@ class Model:
             return "<<p1>>\\nTe-ai îngrijorat pe mine și mă îmbraci cu milă."
         return "<<p1>>\\nTe-ai mâniat pe mine și mă mângâi."
 model = Model()
-result = t.translate_chunk(model, json.load(sys.stdin), "A New Song for New Hearts",
+language = json.load(sys.stdin)
+result = t.translate_chunk(model, language, "A New Song for New Hearts",
     [("p1", "You were angry with me, and You comfort me.")], "", threading.Event())
-print(json.dumps({"result": result, "calls": model.calls}))
+class Slips:
+    """Drafts both paragraphs well, and spoils the second one whenever it proofreads."""
+    def __init__(self, spoil): self.spoil, self.asked = spoil, []
+    def ask(self, system, user, *args):
+        names = [name for name in ("p1", "p2") if f"<<{name}>>" in user]
+        if "Romanian draft:" not in user: return "\\n".join(f"<<{name}>>\\nDomnul este bun." for name in names)
+        self.asked.append(names)
+        return "\\n".join(f"<<{name}>>\\n" + ("主" if name in self.spoil else "Bun este Domnul.") for name in names)
+def slips(*spoil):
+    model = Slips(spoil)
+    try: return [t.translate_chunk(model, language, "T", [("p1", "The Lord is good."), ("p2", "The Lord is good.")], "", threading.Event()), model.asked]
+    except ValueError as error: return [str(error), model.asked]
+print(json.dumps({"result": result, "calls": model.calls, "one": slips("p2"), "both": slips("p1", "p2")}))
 `;
   const out = JSON.parse(execFileSync(python, ['-c', script, fileURLToPath(new URL('../colab', import.meta.url))], {
     input: JSON.stringify(languageByCode.get('ron')), encoding: 'utf8', env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
@@ -247,6 +260,8 @@ print(json.dumps({"result": result, "calls": model.calls}))
   assert.match(out.calls[0][0], /Iudeea/);
   assert.match(out.calls[1][1], /English: You were angry with me/);
   assert.match(out.calls[1][1], /Romanian draft: Te-ai îngrijorat/);
+  assert.deepEqual(out.one, [{ p1: 'Bun este Domnul.', p2: 'Domnul este bun.' }, [['p1', 'p2'], ['p2'], ['p2']]], 'one paragraph does not cost the sermon');
+  assert.match(out.both[0], /proofreading/);
 });
 
 test('a word with letters of another alphabet is asked for by itself, and the sentence proofread', { skip: !python && 'Python is not installed' }, () => {
@@ -315,6 +330,31 @@ test('an account always has the same worker code until it is replaced', async t 
   for (const old of [code, earlier]) assert.equal((await claim(old, 1)).status, 401);
   assert.equal((await claim(other, 1)).status, 200);
   assert.ok((await claim(next, 1)).jobs.length, 'the leases of the old codes no longer count');
+});
+
+test('revisions of whole sermons leave most workers to new sermons', async t => {
+  const long = Array.from({ length: 6 }, (_, index) => sermon(`long${index}`, 15));
+  const { call, db, queue, root } = await site(t, [...long, sermon('new1'), sermon('new2')]);
+  const folder = join(root, 'library', 'texts', 'spa');
+  await mkdir(folder, { recursive: true });
+  for (const entry of long) {
+    const source = cleanSermon(entry);
+    const text = answer({ segments: segmentsOf(source) });
+    await writeFile(join(folder, `${entry.id}.json`), JSON.stringify({ id: entry.id, language: 'spa', sourceHash: segmentsHash(segmentsOf(source)), model: 'old/model', title: text.title, scripture: text.scripture, subtitle: null,
+      blocks: source.blocks.map(block => ({ ...block, text: entry.id === 'long5' && block.id !== 'p1' ? text[block.id] : '因为' })) }));
+  }
+  await queue.adopt();
+  assert.equal(await queue.inspect({ pause: 0 }), 6);
+  const { code } = await call('code', { as: 2, send: {} });
+  const order = [];
+  for (let turn = 0; turn < 9; turn++) order.push((await call('claim', { code, send: { languages: ['spa'] } })).jobs[0]?.slug);
+  assert.equal(order[0], 'long5', 'a small repair comes first');
+  assert.deepEqual(order.slice(1, 5), ['long0', 'long1', 'long2', 'long3'], 'four revisions at once');
+  assert.deepEqual(order.slice(5, 8), [interfaceSlug, 'new1', 'new2'], 'then new sermons');
+  assert.equal(order[8], 'long4', 'with nothing new left, revisions take every worker');
+  const person = (await call('admin/status', { as: 2 })).contributors.find(({ id }) => id === 2);
+  assert.equal(person.active, 9, 'repairs count as in progress');
+  assert.equal(db.prepare('SELECT count(*) AS count FROM translation_repair').get().count, 6);
 });
 
 test('bad paragraphs of published sermons are done again while they stay online', async t => {
@@ -392,7 +432,8 @@ test('older Romanian machine editions receive a complete revision once', async t
   await queue.adopt();
   assert.equal(await queue.inspect({ pause: 0 }), 1);
   const { code } = await call('code', { as: 2, send: {} });
-  const { jobs: [job] } = await call('claim', { code, send: { languages: ['ron'] } });
+  assert.equal((await call('claim', { code, send: { languages: ['ron'] } })).jobs[0].slug, interfaceSlug, 'an older worker is not given work that the site would refuse');
+  const { jobs: [job] } = await call('claim', { code, send: { languages: ['ron'], romanianRevision: 1 } });
   assert.equal(job.slug, original.id);
   assert.equal(job.repair, true);
   assert.deepEqual(job.segments, segments);

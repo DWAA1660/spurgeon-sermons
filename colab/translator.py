@@ -596,18 +596,24 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
                   "Correct every mistranslation, omitted meaning, biblical name, grammatical error and unnatural expression. "
                   "Keep the full meaning and voice of the English. Return every marker followed by only the corrected Romanian text.\n\n"
                   + ROMANIAN_STYLE)
-        pairs = "\n\n".join(f"<<{name}>>\nEnglish: {english}\nRomanian draft: {result[name]}" for name, english in chunk)
-        size = sum(len(text) for text in result.values())
-        for _ in range(2):
-            if cancelled.is_set():
-                raise RuntimeError("cancelled")
-            output = model.ask(review, f"Sermon: {title}\n\n{pairs}", 0.2, min(6000, 200 + size * 2), 200 + size * 3)
-            corrected = parse(output, set(result))
-            if all(not problem(language, english, corrected.get(name)) for name, english in chunk):
-                return corrected
-        error = ValueError("Romanian proofreading did not return a complete valid translation")
-        error.partly = True
-        raise error
+        proofread = {}
+        for attempt in range(3):
+            waiting = [(name, english) for name, english in chunk if name not in proofread]
+            # What is left after two tries goes one paragraph at a time. What passed is kept.
+            for group in ([[pair] for pair in waiting] if attempt == 2 else [waiting] if waiting else []):
+                if cancelled.is_set():
+                    raise RuntimeError("cancelled")
+                pairs = "\n\n".join(f"<<{name}>>\nEnglish: {english}\nRomanian draft: {result[name]}" for name, english in group)
+                size = sum(len(result[name]) for name, _ in group)
+                output = model.ask(review, f"Sermon: {title}\n\n{pairs}", 0.2 + 0.15 * attempt, min(6000, 200 + 24 * len(group) + size * 2), 200 + 30 * len(group) + size * 3)
+                corrected = parse(output, {name for name, _ in group})
+                proofread.update((name, corrected[name]) for name, english in group if not problem(language, english, corrected.get(name)))
+        # A draft passed all the checks too, so a paragraph or two that could not be proofread do not cost the whole sermon.
+        if sum(len(english) for name, english in chunk if name in proofread) * 2 < sum(len(english) for _, english in chunk):
+            error = ValueError("Romanian proofreading did not return a complete valid translation")
+            error.partly = True
+            raise error
+        result.update(proofread)
     return result
 
 
@@ -693,7 +699,7 @@ class Worker:
                     return
                 self.left -= 1
             try:
-                reply = self.site.post("claim", {"limit": 1, "version": VERSION, **({"languages": self.languages} if self.languages else {})})
+                reply = self.site.post("claim", {"limit": 1, "version": VERSION, "romanianRevision": ROMANIAN_REVISION, **({"languages": self.languages} if self.languages else {})})
             except Refused as error:
                 self.stop(GIVE_UP if error.status == 401 else 1, f"Could not claim a sermon: {error}")
                 return
@@ -742,9 +748,9 @@ class Worker:
                     # A repair is only the paragraph that was difficult before.
                     self.failures += 0.25 if isinstance(error, ValueError) and (getattr(error, "partly", False) or job.get("repair")) else 1
                     failures = self.failures
-                # A model failure counts against the sermon. A lost connection or a stopped worker does not.
+                # A model failure counts against the sermon. A lost connection, a stopped worker or a site in trouble (5xx) does not.
                 try:
-                    self.site.post(f"{path}/release", {"lease": job["lease"], **({"reason": str(error), "rejected": getattr(error, "rejected", None)} if isinstance(error, (ValueError, Refused)) else {})})
+                    self.site.post(f"{path}/release", {"lease": job["lease"], **({"reason": str(error), "rejected": getattr(error, "rejected", None)} if isinstance(error, ValueError) or isinstance(error, Refused) and error.status < 500 else {})})
                 except (Refused, OSError):
                     pass
                 if failures >= 6:

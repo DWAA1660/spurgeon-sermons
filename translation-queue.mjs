@@ -17,6 +17,8 @@ const repairPause = 10 * 60 * 1000; // Before a repair that failed is handed out
 const maxFailures = 3;
 const maxLeases = 500; // For one account, on all its computers together.
 // Together, workers without an account can hold and submit this much. More waits until an administrator has reviewed it.
+const mostRepaired = 12; // Paragraphs.
+const maxRevisions = 4;
 const maxAnonymous = { leases: 40, review: 1000, failures: 2 };
 export const interfaceSlug = 'site-interface';
 const slugPattern = /^[a-z0-9-]{1,180}$/;
@@ -230,11 +232,17 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
 
   const trusted = grant => !grant.anonymous && (grants.isAdmin({ id: grant.account }) || Boolean(isTrusted.get(grant.account)));
   const openRepairs = `FROM translation_repair WHERE failures < ${maxFailures} AND lease_until <= :now`;
-  const listRepairs = db.prepare(`SELECT * ${openRepairs} AND (reason IS NULL OR changed <= :before) ORDER BY failures, NOT (lang = 'ron' AND slug = 'a-new-song-for-new-hearts'), slug, lang`);
+  // A repair of more paragraphs than this is a revision of a whole sermon, which takes as long as a new one.
+  const wholeSermon = `json_array_length(ids) > ${mostRepaired}`;
+  const busyRevisions = db.prepare(`SELECT count(*) AS count FROM translation_repair WHERE lease_until > ? AND ${wholeSermon}`);
+  const listRepairs = db.prepare(`SELECT * ${openRepairs} AND (reason IS NULL OR changed <= :before) ORDER BY ${wholeSermon}, failures, NOT (lang = 'ron' AND slug = 'a-new-song-for-new-hearts'), slug, lang`);
   const reserveRepair = db.prepare('UPDATE translation_repair SET grant = ?, lease = ?, lease_until = ?, changed = ? WHERE lang = ? AND slug = ?');
 
   // Repairs go only to contributors whose work is published at once. Jobs of one reply share a language.
-  async function claimRepairs(grant, codes, limit, now) {
+  // Only so many revisions of whole sermons (`revisionsLeft`) are handed out at once, or they would keep every worker from new sermons.
+  async function claimRepairs(grant, wanted, limit, now, revisionsLeft, revision) {
+    // An older worker, which the launcher goes back to when a new version fails, cannot do Romanian: its work would be refused.
+    const codes = new Set([...wanted].filter(code => code !== 'ron' || revision === romanianRevision));
     const jobs = [];
     for (const row of listRepairs.all({ now, before: now - repairPause })) {
       if (jobs.length >= limit) break;
@@ -242,6 +250,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       const work = await sourceFor(row.slug);
       const segments = work ? repairSegments(work.segments, JSON.parse(row.ids)) : [];
       if (!segments.length) continue;
+      if (JSON.parse(row.ids).length > mostRepaired && revisionsLeft-- <= 0) break;
       const lease = randomBytes(24).toString('hex');
       reserveRepair.run(grant.digest, lease, Date.now() + leaseTime, Date.now(), row.lang, row.slug);
       jobs.push({ lang: row.lang, slug: row.slug, lease, title: work.title, segments, repair: true });
@@ -352,7 +361,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     }
     // Errors that readers can see now come first, and take a worker only seconds.
     if (repairs) {
-      const jobs = await claimRepairs(grant, codes, limit, now);
+      const jobs = await claimRepairs(grant, codes, limit, now, maxRevisions - busyRevisions.get(now).count, input?.romanianRevision);
       if (jobs.length) return { jobs, remaining, language: languageByCode.get(jobs[0].lang) };
     }
     const blocked = row => row && (['published', 'review'].includes(row.state) || row.failures >= maxFailures ||
@@ -381,6 +390,11 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
         jobs.push({ lang: language.code, slug, lease, title: work.title, segments: work.segments });
       }
       if (jobs.length) return { jobs, remaining, language };
+    }
+    // With no new sermon to do, the revisions may take every worker.
+    if (repairs) {
+      const jobs = await claimRepairs(grant, codes, limit, now, Infinity, input?.romanianRevision);
+      if (jobs.length) return { jobs, remaining, language: languageByCode.get(jobs[0].lang) };
     }
     return none(`No sermon is free in ${wanted?.length ? 'the chosen languages' : 'any language'} now.`);
   }
@@ -456,6 +470,10 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
           sum(state = 'review') AS review, sum(state = 'published') AS published, sum(state = 'leased' AND lease_until > ?) AS active, max(changed) AS changed
         FROM translation_job JOIN account ON account.id = owner LEFT JOIN translation_trust ON translation_trust.account = account.id
         GROUP BY account.id ORDER BY review DESC, changed DESC`).all(Date.now()).map(row => ({ ...row, trusted: Boolean(row.trusted) || grants.isAdmin({ id: row.id }) }));
+      // Repairs are work in progress too.
+      const repairing = db.prepare(`SELECT count(*) AS count FROM translation_repair WHERE lease_until > ?
+        AND grant IN (SELECT digest FROM narration_grant WHERE account = ? UNION ALL SELECT digest FROM background_grant WHERE account = ?)`);
+      for (const person of contributors) person.active += repairing.get(Date.now(), person.id, person.id).count;
       for (const [id, { email, where }] of groups) {
         const { jobs, ...totals } = db.prepare(`SELECT count(*) AS jobs, sum(state = 'review') AS review, sum(state = 'published') AS published, sum(state = 'leased' AND lease_until > ?) AS active, max(changed) AS changed
           FROM translation_job WHERE ${where}`).get(Date.now());
