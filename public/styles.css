@@ -514,6 +514,10 @@ h2.sub { font-size: 1.15rem; margin: 0 0 10px; }
 .language-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 16px 24px; }
 .language-row { display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 4px 10px; }
 .language-row .meter { grid-column: 1 / -1; }
+.leaderboard { list-style: none; margin: 0; padding: 0; }
+.leaderboard li { display: grid; grid-template-columns: 2.2em 1fr auto; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); font-size: .95rem; }
+.leaderboard .rank { color: var(--muted); font-variant-numeric: tabular-nums; }
+.leaderboard .is-you { font-weight: 700; }
 .sample { max-height: 60vh; overflow-y: auto; }
 .sample p { margin: 0 0 4px; }
 .sample p.small { margin-bottom: 14px; }

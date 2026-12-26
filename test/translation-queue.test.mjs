@@ -110,6 +110,12 @@ test('translations are leased once, checked, reviewed and published', async t =>
   assert.deepEqual((await call('titles/spa')).titles.first, ['Un sermón', 'Juan 3:16', null]);
   assert.equal((await call('languages')).languages.find(entry => entry.code === 'spa').sermons, 1);
 
+  // Anyone can see the leaderboard, but no address.
+  const { status: open, ...board } = await call('leaderboard');
+  assert.equal(open, 200);
+  assert.deepEqual(board, { contributors: [{ rank: 1, name: 'o•••', sermons: 1, you: false }], withoutAccount: 0 });
+  assert.equal((await call('leaderboard', { as: 1 })).contributors[0].you, true);
+
   // Stored files are enough to rebuild the index after a restore, and are searchable in their language.
   db.exec('DELETE FROM translation_job');
   await queue.adopt();

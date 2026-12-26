@@ -1202,9 +1202,10 @@ async function languageSheet() {
 async function translationsView(_, current) {
   document.title = 'Translations · Spurgeon’s Sermons';
   main.innerHTML = `${pageHead('Translations', 'An open AI model, running on GPUs lent by volunteers, translates every sermon.')}<div data-translations></div>`;
-  const [{ total, languages }, status] = await Promise.all([
+  const [{ total, languages }, status, board] = await Promise.all([
     S.content(`/api/translation/languages?at=${Date.now()}`).catch(() => languageList()),
     email ? S.request('/api/translation/admin/status').catch(() => null) : null,
+    S.request('/api/translation/leaderboard').catch(() => null),
   ]);
   if (current !== renderId) return;
   const target = $('[data-translations]');
@@ -1218,6 +1219,9 @@ async function translationsView(_, current) {
       <div class="btn-row">${email ? `<button type="button" class="btn primary" data-action="translation-code" data-verbatim>Show my worker code</button><a class="btn ghost" href="/api/translation/notebook" download>${icon('download')} Download the Colab notebook</a><button type="button" class="btn ghost" data-action="translation-replace" data-verbatim>Replace my code</button>` : '<a class="btn primary" href="#account">Sign in to help</a>'}<button type="button" class="btn ghost" data-action="anonymous-worker" data-verbatim>Help without an account</button></div></section>`}
     ${status && !native ? `<section class="panel" data-verbatim><h2>Background workers</h2><p class="muted">Install a worker on computers you manage. It starts with the computer, shows no window and needs no one signed in.</p>
       <div class="btn-row"><button type="button" class="btn primary" data-action="background-code">Show the commands</button></div></section>` : ''}
+    ${board?.contributors.length ? `<section class="panel"><h2>Leaderboard</h2><p class="muted small">Published translations by each volunteer. Names are shortened for privacy.</p>
+      <ol class="leaderboard" data-verbatim>${board.contributors.map(person => `<li${person.you ? ' class="is-you"' : ''}><span class="rank">${person.rank}</span><span><bdi>${escape(person.name)}</bdi>${person.you ? ' <span class="pill">You</span>' : ''}</span><strong>${person.sermons.toLocaleString()} ${person.sermons === 1 ? 'sermon' : 'sermons'}</strong></li>`).join('')}</ol>
+      ${board.withoutAccount ? `<p class="muted small">Computers without an account translated another ${board.withoutAccount.toLocaleString()}.</p>` : ''}</section>` : ''}
     <section class="panel"><h2>Progress</h2><div class="language-list">${translated.map(entry => `<div class="language-row"><span><strong data-verbatim lang="${entry.tag}" dir="${entry.dir}">${escape(entry.name)}</strong> <small class="muted" data-verbatim>${escape(entry.english)}</small></span><small>${entry.sermons.toLocaleString()} of ${total.toLocaleString()}</small>${progressBar(entry.sermons, total)}</div>`).join('')}</div></section>`;
 }
 
@@ -1515,11 +1519,11 @@ function legalShell(title, body) {
 }
 function privacyView() {
   document.title = 'Privacy policy · Spurgeon’s Sermons';
-  legalShell('Privacy policy', `<p class="muted">Last updated 21 December 2026</p>
+  legalShell('Privacy policy', `<p class="muted">Last updated 25 December 2026</p>
     <p>Spurgeon’s Sermons is a free library of Charles Haddon Spurgeon’s sermons, available on the web and as a mobile app. This policy explains what information the service handles.</p>
     <h2>Without an account</h2><p>You can listen and read without an account. Your progress, saved sermons, notes, queue and settings are stored only on your device.</p>
     <h2>With an account</h2><p>If you create an account we store your email address, a salted and hashed password (never the password itself), sign-in sessions, and the library activity you choose to sync: listening positions, finished and saved sermons, your queue, private notes, playback settings and daily listening totals. This is used only to sync your library between your devices.</p>
-    <h2>If you contribute GPU time</h2><p>We link the worker code, claimed jobs and the recordings and translations you submit to your account so we can coordinate and review the work. Administrators can see your email address beside your contributions. Deleting your account removes that link. Submitted recordings and translations can remain in the public-domain collection.</p>
+    <h2>If you contribute GPU time</h2><p>We link the worker code, claimed jobs and the recordings and translations you submit to your account so we can coordinate and review the work. Administrators can see your email address beside your contributions. The public leaderboard shows the first one or two letters of it and how many of your translations are published. Deleting your account removes that link. Submitted recordings and translations can remain in the public-domain collection.</p>
     <h2>What we don’t do</h2><p>We do not show ads, sell data, use third-party analytics or tracking, or share your information with anyone. Searches are processed on our server and are not stored with your account.</p>
     <h2>Server logs</h2><p>Like any web service, our host may briefly keep technical logs such as IP addresses to keep the service secure and working.</p>
     <h2>Deleting your data</h2><p>You can export your data or delete your account at any time from the Account page. Deleting your account immediately removes your email, password, sessions and all synced activity from our server. See <a href="/delete-account">deleting your account</a>.</p>

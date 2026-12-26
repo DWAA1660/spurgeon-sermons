@@ -324,6 +324,21 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     };
   }
 
+  // The public leaderboard. It must not give away an account number or an address: a full name before the @ often does.
+  const ranking = db.prepare(`SELECT account.id, account.email, count(*) AS sermons FROM translation_job JOIN account ON account.id = owner
+    WHERE state = 'published' AND slug != ? GROUP BY account.id ORDER BY sermons DESC, account.id LIMIT 100`);
+  const withoutAccount = db.prepare("SELECT count(*) AS count FROM translation_job WHERE state = 'published' AND slug != ? AND owner IS NULL AND grant LIKE 'anon:%'");
+  function leaderboard(account) {
+    const rows = ranking.all(interfaceSlug);
+    return {
+      contributors: rows.map(({ id, email, sermons }) => {
+        const [name] = email.split('@');
+        return { rank: rows.findIndex(row => row.sermons === sermons) + 1, name: `${name.slice(0, name.length > 3 ? 2 : 1)}•••`, sermons, you: id === account?.id };
+      }),
+      withoutAccount: withoutAccount.get(interfaceSlug).count,
+    };
+  }
+
   function titles(lang) {
     if (!revisions.has(lang)) {
       const rows = db.prepare("SELECT slug, title, scripture, subtitle FROM translation_job WHERE lang = ? AND state = 'published' AND slug != ?").all(lang, interfaceSlug);
@@ -538,6 +553,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       const { total, languages: list } = await summary();
       return json(response, 200, { total, languages: list }, { 'Cache-Control': 'public, max-age=60' });
     }
+    if (route === 'leaderboard' && request.method === 'GET') return json(response, 200, leaderboard(account), { 'Cache-Control': 'no-store' });
     const list = /^titles\/([a-z]{3})$/.exec(route);
     if (list && request.method === 'GET') {
       if (!languageByCode.has(list[1])) throw fail(404, 'Unknown language');

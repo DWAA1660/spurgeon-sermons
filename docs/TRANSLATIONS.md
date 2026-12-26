@@ -111,6 +111,10 @@ A repair of more than 12 paragraphs is a revision of a whole sermon. At most 4 o
 
 Anyone with an account can send translations, so work from a new contributor waits. An administrator opens **Translations**, reads samples beside the English, and approves or discards. Approval publishes what is waiting and everything that person sends later. Administrators are the accounts in the `narration_admin` table.
 
+## Leaderboard
+
+The Translations page shows everyone how many published translations each account made. `GET /api/translation/leaderboard` gives only the first one or two letters of an address, never the address or the account number. Computers without an account are counted together.
+
 ## Publishing to S3
 
 Store the key in an AWS profile (`aws configure --profile helloao`, or `~/.aws/credentials`). Never put it in this repository.
