@@ -243,9 +243,9 @@ class Slips:
     def __init__(self, spoil): self.spoil, self.asked = spoil, []
     def ask(self, system, user, *args):
         names = [name for name in ("p1", "p2") if f"<<{name}>>" in user]
-        if "Romanian draft:" not in user: return "\\n".join(f"<<{name}>>\\nDomnul este bun." for name in names)
+        if "Romanian draft" not in user: return "\\n".join(f"<<{name}>>\\nDomnul este bun." for name in names)
         self.asked.append(names)
-        return "\\n".join(f"<<{name}>>\\n" + ("主" if name in self.spoil else "Bun este Domnul.") for name in names)
+        return "\\n".join(f"<<{name}>>\\n" + ("主" if name in self.spoil else "English: The Lord is good.\\nRomanian draft: Bun este Domnul.") for name in names)
 def slips(*spoil):
     model = Slips(spoil)
     try: return [t.translate_chunk(model, language, "T", [("p1", "The Lord is good."), ("p2", "The Lord is good.")], "", threading.Event()), model.asked]
@@ -258,8 +258,8 @@ print(json.dumps({"result": result, "calls": model.calls, "one": slips("p2"), "b
   assert.deepEqual(out.result, { p1: 'Te-ai mâniat pe mine și mă mângâi.' });
   assert.equal(out.calls.length, 2);
   assert.match(out.calls[0][0], /Iudeea/);
-  assert.match(out.calls[1][1], /English: You were angry with me/);
-  assert.match(out.calls[1][1], /Romanian draft: Te-ai îngrijorat/);
+  assert.match(out.calls[1][1], /\[p1\] You were angry with me/);
+  assert.match(out.calls[1][1], /Romanian draft to correct:\n\n<<p1>>\nTe-ai îngrijorat/);
   assert.deepEqual(out.one, [{ p1: 'Bun este Domnul.', p2: 'Domnul este bun.' }, [['p1', 'p2'], ['p2'], ['p2']]], 'one paragraph does not cost the sermon');
   assert.match(out.both[0], /proofreading/);
 });

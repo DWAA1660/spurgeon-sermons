@@ -594,7 +594,8 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
         # Compare the draft against its English source, including errors that length and script checks cannot see.
         review = ("You are a native Romanian editor of Protestant Christian literature. Compare each draft with its English source. "
                   "Correct every mistranslation, omitted meaning, biblical name, grammatical error and unnatural expression. "
-                  "Keep the full meaning and voice of the English. Return every marker followed by only the corrected Romanian text.\n\n"
+                  "Keep the full meaning and voice of the English. Return every marker such as <<p12>>, each followed by only the corrected Romanian text. "
+                  "Never repeat the English or write labels.\n\n"
                   + ROMANIAN_STYLE)
         proofread = {}
         for attempt in range(3):
@@ -603,10 +604,12 @@ def translate_chunk(model, language, title, chunk, before, cancelled):
             for group in ([[pair] for pair in waiting] if attempt == 2 else [waiting] if waiting else []):
                 if cancelled.is_set():
                     raise RuntimeError("cancelled")
-                pairs = "\n\n".join(f"<<{name}>>\nEnglish: {english}\nRomanian draft: {result[name]}" for name, english in group)
+                # The English stands apart: with a pair under each marker, Gemma answered with the pair, English and all.
+                pairs = ("English source:\n\n" + "\n\n".join(f"[{name}] {english}" for name, english in group)
+                         + "\n\nRomanian draft to correct:\n\n" + "\n\n".join(f"<<{name}>>\n{result[name]}" for name, _ in group))
                 size = sum(len(result[name]) for name, _ in group)
                 output = model.ask(review, f"Sermon: {title}\n\n{pairs}", 0.2 + 0.15 * attempt, min(6000, 200 + 24 * len(group) + size * 2), 200 + 30 * len(group) + size * 3)
-                corrected = parse(output, {name for name, _ in group})
+                corrected = {name: re.split(r"\bRomanian(?: draft)?(?: to correct)?:\s*", text)[-1].strip() for name, text in parse(output, {name for name, _ in group}).items()}
                 proofread.update((name, corrected[name]) for name, english in group if not problem(language, english, corrected.get(name)))
         # A draft passed all the checks too, so a paragraph or two that could not be proofread do not cost the whole sermon.
         if sum(len(english) for name, english in chunk if name in proofread) * 2 < sum(len(english) for _, english in chunk):
