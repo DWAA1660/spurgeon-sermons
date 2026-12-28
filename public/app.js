@@ -709,6 +709,9 @@ function homeView() {
       <div><p class="eyebrow">${new Date().toLocaleDateString(locale.tag, { weekday: 'long', month: 'long', day: 'numeric' })}</p><h1>${greeting()}</h1></div>
       ${!email && !native ? `<a class="btn ghost sm" href="#account">${icon('sync')} Sign in to sync</a>` : !email ? `<a class="btn ghost sm" href="#account">${icon('user')} Sign in</a>` : ''}
     </header>
+    <section class="panel mission"><h2>Every sermon, free for everyone</h2>
+      <p>With open AI models and computers lent by volunteers, this project is translating and narrating every published sermon of Charles Spurgeon, and giving it all to the public domain. Anyone may read, hear, copy and share it freely.</p>
+      <p class="muted small" data-mission-progress></p><a class="link" href="#translations">See progress or help</a></section>
     ${continuing.length ? `<section class="block"><div class="block-head"><h2>Continue listening</h2><a class="link" href="#library">See all</a></div><div class="cards scroller">${continuing.map(item => card(item)).join('')}</div></section>` : ''}
     <div class="home-grid">
       ${sermonOfDay}
@@ -731,6 +734,12 @@ function homeView() {
       <div class="chips">${popular.map(book => `<a class="chip" href="#book/${slugBook(book)}">${escape(book)}</a>`).join('')}</div></section>
     ${recentDone.length ? `<section class="block"><div class="block-head"><h2>Recently finished</h2><a class="link" href="#library/finished">See all</a></div><div data-list="recent"></div></section>` : ''}
     ${!continuing.length && !st.finished ? `<section class="panel welcome"><h2>Welcome</h2><p>All ${items.length.toLocaleString()} of Spurgeon’s published sermons, read aloud. Your place in every sermon is saved automatically. ${native ? '' : 'Sign in to keep your progress on every device.'}</p><div class="btn-row"><a class="btn primary" href="#volume/1">Start with Volume 1</a><a class="btn ghost" href="#browse">Browse the library</a></div></section>` : ''}`;
+  const missionProgress = $('[data-mission-progress]');
+  languageList().then(({ languages }) => {
+    const translated = languages.filter(entry => entry.code !== 'eng' && entry.sermons);
+    const count = translated.reduce((sum, entry) => sum + entry.sermons, 0);
+    missionProgress.textContent = [listenable.length && `${listenable.length.toLocaleString()} sermons narrated in English`, count && `${count.toLocaleString()} translations published in ${translated.length} languages`].filter(Boolean).join(' · ');
+  });
   mountList($('[data-list="upnext"]'), upNext);
   if (volumeNext) mountList($('[data-list="volnext"]'), [volumeNext.id], { volume: false });
   mountList($('[data-list="recent"]'), recentDone);
@@ -1222,7 +1231,7 @@ async function translationsView(_, current) {
     ${board?.contributors.length ? `<section class="panel"><h2>Leaderboard</h2><p class="muted small">Published translations by each volunteer. Names are shortened for privacy.</p>
       <ol class="leaderboard" data-verbatim>${board.contributors.map(person => `<li${person.you ? ' class="is-you"' : ''}><span class="rank">${person.rank}</span><span><bdi>${escape(person.name)}</bdi>${person.you ? ' <span class="pill">You</span>' : ''}</span><strong>${person.sermons.toLocaleString()} ${person.sermons === 1 ? 'sermon' : 'sermons'}</strong></li>`).join('')}</ol>
       ${board.withoutAccount ? `<p class="muted small">Computers without an account translated another ${board.withoutAccount.toLocaleString()}.</p>` : ''}</section>` : ''}
-    <section class="panel"><h2>Progress</h2><div class="language-list">${translated.map(entry => `<div class="language-row"><span><strong data-verbatim lang="${entry.tag}" dir="${entry.dir}">${escape(entry.name)}</strong> <small class="muted" data-verbatim>${escape(entry.english)}</small></span><small>${entry.sermons.toLocaleString()} of ${total.toLocaleString()}</small>${progressBar(entry.sermons, total)}</div>`).join('')}</div></section>`;
+    <section class="panel"><h2>Progress</h2><div class="language-list">${translated.map(entry => `<div class="language-row"><span><strong data-verbatim lang="${entry.tag}" dir="${entry.dir}">${escape(entry.name)}</strong> <small class="muted" data-verbatim>${escape(entry.english)}</small></span><small>${entry.sermons.toLocaleString()} of ${total.toLocaleString()}</small>${progressBar(entry.sermons, total)}${entry.improving ? `<small class="muted improving">${entry.improving.toLocaleString()} are being improved</small>` : ''}</div>`).join('')}</div></section>`;
 }
 
 async function translationSample(account) {

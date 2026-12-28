@@ -1,5 +1,7 @@
 # Spurgeon's Sermons
 
+This project translates and narrates every published sermon of C. H. Spurgeon for the public domain.
+
 A listening library for every published sermon of C. H. Spurgeon, with a responsive website, an installable web app and an Android app. Every sermon has a full narration and its transcript. Listeners can browse by volume, Scripture or year, search the full text, and follow along with the reading. They can also save sermons, mark them finished, keep timestamped notes, build an Up Next queue, set the speed and a sleep timer, and download sermons for offline listening. Progress is saved to the second. A free account syncs it across devices.
 
 ## Run the website

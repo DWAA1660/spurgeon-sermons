@@ -339,28 +339,35 @@ test('an account always has the same worker code until it is replaced', async t 
 });
 
 test('revisions of whole sermons leave most workers to new sermons', async t => {
-  const long = Array.from({ length: 6 }, (_, index) => sermon(`long${index}`, 15));
-  const { call, db, queue, root } = await site(t, [...long, sermon('new1'), sermon('new2')]);
+  const long = Array.from({ length: 14 }, (_, index) => sermon(`long${String(index).padStart(2, '0')}`, 15));
+  const { call, data, db, queue, root } = await site(t, [...long, sermon('new1'), sermon('new2')]);
   const folder = join(root, 'library', 'texts', 'spa');
   await mkdir(folder, { recursive: true });
   for (const entry of long) {
     const source = cleanSermon(entry);
     const text = answer({ segments: segmentsOf(source) });
     await writeFile(join(folder, `${entry.id}.json`), JSON.stringify({ id: entry.id, language: 'spa', sourceHash: segmentsHash(segmentsOf(source)), model: 'old/model', title: text.title, scripture: text.scripture, subtitle: null,
-      blocks: source.blocks.map(block => ({ ...block, text: entry.id === 'long5' && block.id !== 'p1' ? text[block.id] : '因为' })) }));
+      blocks: source.blocks.map(block => ({ ...block, text: entry.id === 'long05' && block.id !== 'p1' ? text[block.id] : '因为' })) }));
   }
   await queue.adopt();
-  assert.equal(await queue.inspect({ pause: 0 }), 6);
+  assert.equal(await queue.inspect({ pause: 0 }), 14);
+  assert.equal((await call('languages')).languages.find(entry => entry.code === 'spa').improving, 13);
   const { code } = await call('code', { as: 2, send: {} });
   const order = [];
-  for (let turn = 0; turn < 9; turn++) order.push((await call('claim', { code, send: { languages: ['spa'] } })).jobs[0]?.slug);
-  assert.equal(order[0], 'long5', 'a small repair comes first');
-  assert.deepEqual(order.slice(1, 5), ['long0', 'long1', 'long2', 'long3'], 'four revisions at once');
-  assert.deepEqual(order.slice(5, 8), [interfaceSlug, 'new1', 'new2'], 'then new sermons');
-  assert.equal(order[8], 'long4', 'with nothing new left, revisions take every worker');
+  for (let turn = 0; turn < 17; turn++) order.push((await call('claim', { code, send: { languages: ['spa'] } })).jobs[0]?.slug);
+  assert.equal(order[0], 'long05', 'a small repair comes first');
+  assert.deepEqual(order.slice(1, 13), long.map(({ id }) => id).filter(id => id !== 'long05').slice(0, 12), 'twelve revisions at once');
+  assert.deepEqual(order.slice(13, 16), [interfaceSlug, 'new1', 'new2'], 'then new sermons');
+  assert.equal(order[16], 'long13', 'with nothing new left, revisions take every worker');
   const person = (await call('admin/status', { as: 2 })).contributors.find(({ id }) => id === 2);
-  assert.equal(person.active, 9, 'repairs count as in progress');
-  assert.equal(db.prepare('SELECT count(*) AS count FROM translation_repair').get().count, 6);
+  assert.equal(person.active, 17, 'repairs count as in progress');
+  assert.equal(db.prepare('SELECT count(*) AS count FROM translation_repair').get().count, 14);
+
+  // Romanian revisions that failed under the faulty worker get new tries when the site starts; later failures do not.
+  const add = db.prepare("INSERT INTO translation_repair (lang, slug, ids, failures, reason, changed) VALUES (?, ?, '[]', 3, 'bad', ?)");
+  for (const [lang, slug, day] of [['ron', 'old', 25], ['ron', 'late', 27], ['spa', 'old', 25]]) add.run(lang, slug, Date.UTC(2026, 11, day));
+  createTranslationQueue({ db, root, data, origin: 'https://example.test', grants: {} });
+  assert.deepEqual(db.prepare("SELECT lang, slug FROM translation_repair WHERE failures = 0 AND slug IN ('old', 'late')").all().map(row => ({ ...row })), [{ lang: 'ron', slug: 'old' }]);
 });
 
 test('bad paragraphs of published sermons are done again while they stay online', async t => {

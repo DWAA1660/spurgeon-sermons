@@ -18,7 +18,7 @@ const maxFailures = 3;
 const maxLeases = 500; // For one account, on all its computers together.
 // Together, workers without an account can hold and submit this much. More waits until an administrator has reviewed it.
 const mostRepaired = 12; // Paragraphs.
-const maxRevisions = 4;
+const maxRevisions = 12;
 const maxAnonymous = { leases: 40, review: 1000, failures: 2 };
 export const interfaceSlug = 'site-interface';
 const slugPattern = /^[a-z0-9-]{1,180}$/;
@@ -124,6 +124,10 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
     const edition = await english(slug);
     return edition && { segments: segmentsOf(edition), title: edition.title, edition };
   }
+
+  // Until this time the workers had a fault that made them fail nearly every Romanian revision. Those get new tries;
+  // one that fails later has a later `changed`, and stays set aside.
+  db.prepare("UPDATE translation_repair SET failures = 0, reason = NULL, rejected = NULL WHERE lang = 'ron' AND failures > 0 AND changed < ?").run(Date.UTC(2026, 11, 26, 3));
 
   // Files restored from a backup, or copied from another server, are listed without redoing the work.
   async function adopt() {
@@ -235,6 +239,7 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
   // A repair of more paragraphs than this is a revision of a whole sermon, which takes as long as a new one.
   const wholeSermon = `json_array_length(ids) > ${mostRepaired}`;
   const busyRevisions = db.prepare(`SELECT count(*) AS count FROM translation_repair WHERE lease_until > ? AND ${wholeSermon}`);
+  const revisionsByLanguage = db.prepare(`SELECT lang, count(*) AS count FROM translation_repair WHERE ${wholeSermon} GROUP BY lang`);
   const listRepairs = db.prepare(`SELECT * ${openRepairs} AND (reason IS NULL OR changed <= :before) ORDER BY ${wholeSermon}, failures, NOT (lang = 'ron' AND slug = 'a-new-song-for-new-hearts'), slug, lang`);
   const reserveRepair = db.prepare('UPDATE translation_repair SET grant = ?, lease = ?, lease_until = ?, changed = ? WHERE lang = ? AND slug = ?');
 
@@ -313,12 +318,13 @@ export function createTranslationQueue({ db, root, data, origin, json, body, gra
       if (!byLanguage.has(row.lang)) byLanguage.set(row.lang, {});
       byLanguage.get(row.lang)[row.state] = row.count;
     }
+    const improving = new Map(revisionsByLanguage.all().map(row => [row.lang, row.count]));
     const interfaces = new Set(db.prepare("SELECT lang FROM translation_job WHERE slug = ? AND state = 'published'").all(interfaceSlug).map(row => row.lang));
     return {
       total,
       languages: [
         publicLanguage(source, { sermons: total, interface: true }),
-        ...languages.map(language => publicLanguage(language, { sermons: byLanguage.get(language.code)?.published || 0, interface: interfaces.has(language.code), wave: language.wave })),
+        ...languages.map(language => publicLanguage(language, { sermons: byLanguage.get(language.code)?.published || 0, interface: interfaces.has(language.code), wave: language.wave, improving: improving.get(language.code) || 0 })),
       ],
       byLanguage,
     };
